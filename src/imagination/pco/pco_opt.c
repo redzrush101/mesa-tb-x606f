@@ -679,16 +679,6 @@ bool pco_dce(pco_shader *shader)
    return progress;
 }
 
-static inline bool only_uncollated_elems(pco_instr *vec)
-{
-   pco_foreach_instr_src (psrc, vec) {
-      if (pco_ref_get_chans(*psrc) > 1)
-         return false;
-   }
-
-   return true;
-}
-
 /**
  * \brief Shrinks vectors with unused components.
  *
@@ -700,52 +690,71 @@ bool pco_shrink_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func (vec, func) {
-         if (vec->op != PCO_OP_VEC)
-            continue;
-
-         /* Can't shrink if has collated elems. */
-         if (!only_uncollated_elems(vec))
-            continue;
-
-         pco_ref *pdest = &vec->dest[0];
-         unsigned chans_used = 0;
-         unsigned chans = pco_ref_get_chans(*pdest);
-         pco_foreach_instr_in_func_from (instr, vec) {
+      /* Visit each use once rather than walking the rest of the function
+       * for every VEC. Record reads before shortening any source list so
+       * earlier producers see the same prefixes as in the original IR.
+       */
+      unsigned *used = rzalloc_array(func, unsigned, func->next_ssa);
+      pco_foreach_instr_in_func_rev (instr, func) {
+         pco_foreach_instr_src_ssa (src, instr) {
+            unsigned width = pco_ref_get_chans(*src);
             if (instr->op == PCO_OP_COMP) {
-               pco_ref src = instr->src[0];
-               if (!pco_ref_is_ssa(src))
-                  continue;
-
-               if (src.val != pdest->val)
-                  continue;
-
-               unsigned offset = pco_ref_get_imm(instr->src[1]);
-               chans_used = MAX2(chans_used, offset);
-
-               continue;
+               width = pco_ref_get_imm(instr->src[1]) + 1;
+            } else if (pco_instr_has_rpt(instr)) {
+               width = MAX2(width, pco_instr_get_rpt(instr));
             }
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == pdest->val) {
-                  chans_used = MAX2(chans_used, pco_ref_get_chans(*psrc) - 1);
-               }
-            }
+            used[src->val] = MAX2(used[src->val], width);
          }
 
-         ++chans_used;
-         assert(chans_used <= chans);
-
-         /* Whole vec used, skip. */
-         if (chans_used == chans)
+         if (instr->op != PCO_OP_VEC || !pco_ref_is_ssa(instr->dest[0]))
             continue;
 
-         /* Update the vec. */
-         vec->num_srcs = chans_used;
-         *pdest = pco_ref_chans(*pdest, chans_used);
+         pco_instr *vec = instr;
+         pco_ref *pdest = &vec->dest[0];
+         unsigned chans = pco_ref_get_chans(*pdest);
+         unsigned src_chans_total = 0;
+         pco_foreach_instr_src (psrc, vec)
+            src_chans_total += pco_ref_get_chans(*psrc);
+         ASSERTED bool src_sum_matches_dest = src_chans_total == chans;
+         assert(src_sum_matches_dest);
+
+         unsigned chans_used = used[pdest->val];
+         assert(chans_used <= chans);
+
+         /* Whole vec is unused or fully used, skip. DCE removes unused vecs. */
+         if (chans_used == 0 || chans_used >= chans)
+            continue;
+
+         /* PCO SSA vector references denote a prefix of the defined vector.
+          * Drop only complete trailing sources, never part of a source: a
+          * partial source reference would not preserve the collated layout
+          * expected by RA and the comp-only pass. Defer in-source truncation
+          * until comp lookup, expansion and coalescing understand prefixes.
+          */
+         unsigned new_num_srcs = 0;
+         unsigned kept_chans = 0;
+         for (unsigned s = 0; s < vec->num_srcs && kept_chans < chans_used;
+              s++) {
+            kept_chans += pco_ref_get_chans(vec->src[s]);
+            new_num_srcs++;
+         }
+
+         assert(new_num_srcs <= vec->num_srcs);
+         assert(kept_chans >= chans_used);
+         assert(kept_chans <= chans);
+
+         if (kept_chans == chans)
+            continue;
+
+         vec->num_srcs = new_num_srcs;
+         *pdest = pco_ref_chans(*pdest, kept_chans);
+         assert(new_num_srcs > 0);
+         assert(pco_ref_get_chans(*pdest) == kept_chans);
 
          progress = true;
       }
+
+      ralloc_free(used);
    }
 
    return progress;
@@ -756,65 +765,60 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func (vec, func) {
-         if (vec->op != PCO_OP_VEC)
+      struct vec_use {
+         pco_instr *vec;
+         unsigned num_comps;
+      } *uses = rzalloc_array(func, struct vec_use, func->next_ssa);
+
+      /* SSA definitions precede their uses. Remember scalar-only VECs, then
+       * disqualify a candidate on its first non-COMP use. Channel offsets
+       * only index source slots directly when all the sources are scalar.
+       */
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP) {
+            pco_ref src = instr->src[0];
+            if (pco_ref_is_ssa(src))
+               uses[src.val].num_comps++;
+            continue;
+         }
+
+         pco_foreach_instr_src_ssa (src, instr)
+            uses[src->val].vec = NULL;
+
+         if (instr->op != PCO_OP_VEC || !pco_ref_is_ssa(instr->dest[0]))
             continue;
 
-         bool used_by_noncomps = false;
-         pco_ref dest = vec->dest[0];
-
-         struct util_dynarray comps = UTIL_DYNARRAY_INIT;
-
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               if (instr->src[0].val == dest.val) {
-                  util_dynarray_append(&comps, instr);
-               }
-
-               continue;
-            }
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == dest.val) {
-                  used_by_noncomps = true;
-                  break;
-               }
-            }
-
-            if (used_by_noncomps)
+         bool all_scalar = true;
+         pco_foreach_instr_src (src, instr) {
+            if (!pco_ref_is_scalar(*src)) {
+               all_scalar = false;
                break;
+            }
          }
+         if (all_scalar)
+            uses[instr->dest[0].val].vec = instr;
+      }
 
-         if (used_by_noncomps) {
-            util_dynarray_fini(&comps);
+      pco_foreach_instr_in_func_safe (comp, func) {
+         if (comp->op != PCO_OP_COMP || !pco_ref_is_ssa(comp->src[0]))
             continue;
-         }
 
-         /* Has collated vec, skip. */
-         /* TODO: support this. */
-         if (vec->num_srcs != util_dynarray_num_elements(&comps, pco_instr *)) {
-            util_dynarray_fini(&comps);
+         const struct vec_use *use = &uses[comp->src[0].val];
+         pco_instr *vec = use->vec;
+         if (!vec || use->num_comps != vec->num_srcs)
             continue;
-         }
 
-         util_dynarray_foreach (&comps, pco_instr *, _comp) {
-            pco_instr *comp = *_comp;
-            pco_ref dest = comp->dest[0];
-            assert(pco_ref_is_ssa(dest));
-
-            unsigned offset = pco_ref_get_imm(comp->src[1]);
-            assert(offset < vec->num_srcs);
-
-            pco_builder b =
-               pco_builder_create(func, pco_cursor_before_instr(comp));
-            pco_mov(&b, comp->dest[0], vec->src[offset]);
-
-            pco_instr_delete(comp);
-         }
-
-         util_dynarray_fini(&comps);
+         assert(pco_ref_get_chans(vec->dest[0]) == vec->num_srcs);
+         unsigned offset = pco_ref_get_imm(comp->src[1]);
+         assert(offset < vec->num_srcs);
+         assert(pco_ref_is_ssa(comp->dest[0]));
+         pco_builder b = pco_builder_create(func, pco_cursor_before_instr(comp));
+         pco_mov(&b, comp->dest[0], vec->src[offset]);
+         pco_instr_delete(comp);
          progress = true;
       }
+
+      ralloc_free(uses);
    }
 
    return progress;

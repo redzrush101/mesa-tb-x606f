@@ -42,6 +42,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
 
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
+   pco_validate_shader(shader, "after vec passes");
    PCO_PASS(_, shader, pco_opt);
 
    do {

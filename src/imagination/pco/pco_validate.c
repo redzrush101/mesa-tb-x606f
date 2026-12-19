@@ -11,6 +11,7 @@
  */
 
 #include "pco.h"
+#include "pco_builder.h"
 #include "pco_internal.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -157,8 +158,15 @@ static void pco_validate_ssa(struct val_state *state)
       ssa_writes = rzalloc_array_size(NULL,
                                       sizeof(*ssa_writes),
                                       BITSET_WORDS(func->next_ssa));
+      unsigned *ssa_chans = rzalloc_array_size(NULL,
+                                               sizeof(*ssa_chans),
+                                               func->next_ssa);
+      bool *ssa_is_vec = rzalloc_array_size(NULL,
+                                            sizeof(*ssa_is_vec),
+                                            func->next_ssa);
 
-      /* Ensure sources have been defined before they're used. */
+      /* Ensure sources have been defined before they're used and that no
+       * source reads more channels than its SSA producer defines. */
       pco_foreach_instr_in_func (instr, func) {
          state->cf_node = &instr->parent_block->cf_node;
          state->instr = instr;
@@ -168,6 +176,40 @@ static void pco_validate_ssa(struct val_state *state)
             PCO_ASSERT(state,
                        BITSET_TEST(ssa_writes, psrc->val),
                        "SSA source used before being defined");
+            PCO_ASSERT(state,
+                       ssa_chans[psrc->val] != 0,
+                       "SSA source was not assigned a channel width");
+
+            const unsigned def_chans = ssa_chans[psrc->val];
+            if (instr->op == PCO_OP_COMP && psrc == &instr->src[0]) {
+               const unsigned offset = pco_ref_get_imm(instr->src[1]);
+               PCO_ASSERT(state,
+                          offset < def_chans,
+                          "COMP component %u exceeds SSA width %u",
+                          offset,
+                          def_chans);
+            } else {
+               unsigned read_chans = pco_ref_get_chans(*psrc);
+               /* Match pco_shrink_vecs(): only VEC definitions are
+                * candidates for prefix shrinking, and repeat instructions
+                * conservatively charge the repeat width against such a
+                * producer. Ops with repeat semantics on scalar definitions
+                * (for example pck/unpck) still read just the referenced
+                * channel count.
+                */
+               if (ssa_is_vec[psrc->val] && pco_instr_has_rpt(instr)) {
+                  const unsigned rpt = pco_instr_get_rpt(instr);
+                  PCO_ASSERT(state,
+                             rpt > 0,
+                             "Repeat count must be positive");
+                  read_chans = MAX2(read_chans, rpt);
+               }
+               PCO_ASSERT(state,
+                          read_chans <= def_chans,
+                          "SSA source width %u exceeds producer width %u",
+                          read_chans,
+                          def_chans);
+            }
          }
 
          /* Ensure destinations are only defined once. */
@@ -178,12 +220,28 @@ static void pco_validate_ssa(struct val_state *state)
                        !BITSET_TEST(ssa_writes, pdest->val),
                        "SSA destination defined to more than once");
             BITSET_SET(ssa_writes, pdest->val);
+            ssa_chans[pdest->val] = pco_ref_get_chans(*pdest);
+            ssa_is_vec[pdest->val] = instr->op == PCO_OP_VEC;
+         }
+
+         if (instr->op == PCO_OP_VEC && instr->num_dests > 0) {
+            const unsigned dest_chans = pco_ref_get_chans(instr->dest[0]);
+            unsigned src_chans = 0;
+            pco_foreach_instr_src (psrc, instr)
+               src_chans += pco_ref_get_chans(*psrc);
+            PCO_ASSERT(state,
+                       src_chans == dest_chans,
+                       "VEC source channel sum %u != dest width %u",
+                       src_chans,
+                       dest_chans);
          }
 
          state->instr = NULL;
          state->cf_node = NULL;
       }
 
+      ralloc_free(ssa_is_vec);
+      ralloc_free(ssa_chans);
       ralloc_free(ssa_writes);
 
       state->func = NULL;
