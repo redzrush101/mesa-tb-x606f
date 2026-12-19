@@ -138,16 +138,19 @@ libpowervr_compiler = static_library(
 subdir('uscgen')
 
 if with_tests
-  test(
-    'pco_vec_passes',
-    executable(
-      'pco_vec_passes',
-      ['tests/vec_passes.c', pco_builder_ops_h, pco_common_h, pco_ops_h],
-      include_directories : [inc_imagination, inc_include, inc_src],
-      dependencies : [dep_csbgen, idep_nir, idep_mesautil],
-      link_with : [libpowervr_compiler, libpowervr_common],
-      c_args : [no_override_init_args, '-Wno-psabi'],
-    ),
-    suite : ['imagination'],
-  )
+  foreach pco_test : ['vec_passes', 'cf_passes']
+    pco_test_name = 'pco_' + pco_test
+    test(
+      pco_test_name,
+      executable(
+        pco_test_name,
+        ['tests' / (pco_test + '.c'), pco_builder_ops_h, pco_common_h, pco_ops_h],
+        include_directories : [inc_imagination, inc_include, inc_src],
+        dependencies : [dep_csbgen, idep_nir, idep_mesautil],
+        link_with : [libpowervr_compiler, libpowervr_common],
+        c_args : [no_override_init_args, '-Wno-psabi'],
+      ),
+      suite : ['imagination'],
+    )
+  endforeach
 endif

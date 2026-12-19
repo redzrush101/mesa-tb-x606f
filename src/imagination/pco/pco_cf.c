@@ -236,10 +236,10 @@ static inline void lower_if(pco_if *pif, pco_func *func)
    /* If we only have an else body, invert the condition and bodies. */
    bool invert_cond = false;
    if (!has_then && has_else) {
-      struct list_head temp;
-      memcpy(&temp, &pif->then_body, sizeof(pif->then_body));
-      memcpy(&pif->then_body, &pif->else_body, sizeof(pif->else_body));
-      memcpy(&pif->else_body, &pif->then_body, sizeof(pif->then_body));
+      list_splicetail(&pif->else_body, &pif->then_body);
+      list_inithead(&pif->else_body);
+      pco_foreach_cf_node_in_if_then (node, pif)
+         node->flag = PCO_CF_NODE_FLAG_IF_THEN;
       invert_cond = true;
 
       has_then = true;

@@ -321,6 +321,12 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
                                       sizeof(*multi_uses),
                                       BITSET_WORDS(func->next_ssa));
 
+      /* A structured condition is a use we cannot replace with a MOV
+       * destination. Keep the condition's definition live across this pass.
+       */
+      pco_foreach_ssa_if_in_func (pif, func)
+         BITSET_SET(multi_uses, pif->cond.val);
+
       pco_foreach_instr_in_func_safe_rev (instr, func) {
          pco_foreach_instr_src_ssa (psrc, instr) {
             if (BITSET_TEST(multi_uses, psrc->val) || uses[psrc->val].instr) {
