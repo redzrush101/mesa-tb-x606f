@@ -606,32 +606,20 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
    VkResult result;
 
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
+   load_op->clears_loads_state.rta_load_clear = rp_info->rstate->layers > 1;
 
    assert(dr_info->hw_render.color_init_count <=
           PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS);
    for (unsigned i = 0; i < dr_info->hw_render.color_init_count; i++) {
       const struct pvr_renderpass_colorinit *color_init =
          &dr_info->hw_render.color_init[i];
-      const struct pvr_image *image;
 
       assert(color_init->index < rp_info->attachment_count);
-      load_op->clears_loads_state.dest_vk_format[i] =
-         rp_info->attachments[color_init->index]->vk.view_format;
+      const struct pvr_image_view *view = rp_info->attachments[color_init->index];
+      load_op->clears_loads_state.dest_vk_format[i] = view->vk.view_format;
 
-      image = pvr_image_view_get_image(rp_info->attachments[color_init->index]);
-      if (image->vk.samples > VK_SAMPLE_COUNT_1_BIT)
+      if (view->vk.image->samples > VK_SAMPLE_COUNT_1_BIT)
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
-
-      if (rp_info->attachments[color_init->index]->vk.view_type ==
-             VK_IMAGE_VIEW_TYPE_2D &&
-          image->vk.image_type == VK_IMAGE_TYPE_3D) {
-         load_op->clears_loads_state.rt_2d_view_3d_mask |= BITFIELD_BIT(i);
-      }
-
-      if (dr_info->hw_render.view_mask == 1 &&
-          rp_info->attachments[color_init->index]->vk.layer_count > 1) {
-         load_op->clears_loads_state.rta_load_clear = true;
-      }
 
       switch (color_init->op) {
       case VK_ATTACHMENT_LOAD_OP_CLEAR:
@@ -639,6 +627,8 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
          break;
       case VK_ATTACHMENT_LOAD_OP_LOAD:
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
+         if (pvr_image_view_is_3d_slice(view))
+            load_op->clears_loads_state.rt_2d_view_3d_mask |= BITFIELD_BIT(i);
          break;
       case VK_ATTACHMENT_LOAD_OP_DONT_CARE:
       case VK_ATTACHMENT_LOAD_OP_NONE:

@@ -750,9 +750,7 @@ static VkResult pvr_setup_texture_state_words(
                                 plane->layer_size * view_index);
    }
 
-   if ((image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
-        image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
-       image->vk.image_type == VK_IMAGE_TYPE_3D) {
+   if (pvr_image_view_is_3d_slice(image_view)) {
       descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
          fui(image_view->vk.base_array_layer + view_index);
    }

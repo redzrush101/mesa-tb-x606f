@@ -1298,8 +1298,13 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
       b.shader->info.fs.uses_sample_shading = msaa;
 
       shared_regs = ALIGN_POT(shared_regs, 4);
+      nir_def *layer = load_op->clears_loads_state.rta_load_clear
+                          ? nir_load_layer_id(&b)
+                          : NULL;
 
       u_foreach_bit (rt_idx, load_op->clears_loads_state.rt_load_mask) {
+         const bool sample_3d = load_op->clears_loads_state.rt_2d_view_3d_mask &
+                                BITFIELD_BIT(rt_idx);
          nir_def *tex_state = nir_load_preamble(&b, 4, 32, .base = shared_regs);
          nir_def *tex_meta = nir_load_preamble(&b, PCO_IMAGE_META_COUNT, 32, .base = (shared_regs + ROGUE_NUM_TEXSTATE_DWORDS));
          shared_regs += sizeof(struct pvr_image_descriptor) / sizeof(uint32_t);
@@ -1315,16 +1320,15 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          assert(var);
          unsigned chans = glsl_get_vector_elements(var->type);
 
-         /* If this is for a rta then need to load the rta index and override
-          * the texture address to the required layer.
+         /* A layered 2D surface selects a layer by changing its address.
+          * Twiddled 3D surfaces instead select the Z coordinate below.
           */
          nir_def *addr_override = NULL;
-         if (load_op->clears_loads_state.rta_load_clear) {
-            nir_def *array_index = nir_load_layer_id(&b);
+         if (layer && !sample_3d) {
             nir_def *array_stride =
                nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
 
-            nir_def *array_offset = nir_imul(&b, array_index, array_stride);
+            nir_def *array_offset = nir_imul(&b, layer, array_stride);
 
             nir_def *base_addr = usclib_tex_state_address(&b, tex_state);
             nir_def *base_addr_lo = nir_channel(&b, base_addr, 0);
@@ -1351,10 +1355,12 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             .addr_hi = addr_override ? nir_channel(&b, addr_override, 1) : NULL,
          };
 
-         if (load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx)) {
+         if (sample_3d) {
             params.sampler_dim = GLSL_SAMPLER_DIM_3D;
             params.coords = nir_pad_vector(&b, params.coords, 3);
             nir_def *z_slice = nir_channel(&b, tex_meta, PCO_IMAGE_META_Z_SLICE);
+            if (layer)
+               z_slice = nir_fadd(&b, z_slice, nir_i2f32(&b, layer));
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
          }
 
