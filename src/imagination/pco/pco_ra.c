@@ -255,8 +255,11 @@ static bool preproc_vecs(pco_func *func)
                    expand_shared_wide_vecs(func, defs, multi_use_elems, num_ssas);
    ralloc_free(mem_ctx);
 
-   if (expanded)
-      pco_index(func->parent_shader, false);
+   /* Narrow copies insert instructions but keep the SSA namespace intact.
+    * Liveness must still see monotonically ordered instruction indices.
+    */
+   if (expanded || progress)
+      pco_index(func->parent_shader, !expanded);
 
    return progress || expanded;
 }
@@ -556,7 +559,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
    /* Collect used bit sizes. */
    uint8_t used_bits = 0;
+#ifndef NDEBUG
+   unsigned next_index = 0;
+#endif
    pco_foreach_instr_in_func (instr, func) {
+#ifndef NDEBUG
+      assert(instr->index == next_index && "RA requires instruction order");
+      ++next_index;
+#endif
       pco_foreach_instr_dest_ssa (pdest, instr) {
          used_bits |= (1 << pdest->bits);
       }

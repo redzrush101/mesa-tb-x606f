@@ -16,8 +16,8 @@
       }                                                                        \
    } while (0)
 
-int
-main(void)
+static void
+test_shared_vector(unsigned chans)
 {
    struct pvr_device_info dev;
    struct pvr_device_runtime_info runtime = { 0 };
@@ -35,39 +35,47 @@ main(void)
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(entry));
 
    pco_ref pieces[6];
-   for (unsigned i = 0; i < ARRAY_SIZE(pieces); ++i) {
+   CHECK(chans <= ARRAY_SIZE(pieces));
+   for (unsigned i = 0; i < chans; ++i) {
       pieces[i] = pco_ref_new_ssa32(func);
       pco_mbyp(&b, pieces[i], pco_ref_hwreg(i, PCO_REG_CLASS_CONST));
    }
-   pco_ref wide = pco_ref_new_ssa(func, 32, ARRAY_SIZE(pieces));
-   pco_vec(&b, wide, ARRAY_SIZE(pieces), pieces);
+   pco_ref shared = pco_ref_new_ssa(func, 32, chans);
+   pco_vec(&b, shared, chans, pieces);
    pco_ref y = pco_ref_new_ssa32(func);
    pco_ref z = pco_ref_new_ssa32(func);
    pco_instr *write_y = pco_mbyp(&b, y, pco_zero);
    pco_instr *write_z = pco_mbyp(&b, z, pco_one);
-   pco_ref a = pco_ref_new_ssa(func, 32, ARRAY_SIZE(pieces) + 1);
-   pco_ref c = pco_ref_new_ssa(func, 32, ARRAY_SIZE(pieces) + 1);
-   pco_ref a_sources[] = { wide, y };
-   pco_ref c_sources[] = { wide, z };
+   pco_ref a = pco_ref_new_ssa(func, 32, chans + 1);
+   pco_ref c = pco_ref_new_ssa(func, 32, chans + 1);
+   pco_ref a_sources[] = { shared, y };
+   pco_ref c_sources[] = { shared, z };
    pco_vec(&b, a, ARRAY_SIZE(a_sources), a_sources);
    pco_vec(&b, c, ARRAY_SIZE(c_sources), c_sources);
    pco_ref read_a = pco_ref_new_ssa32(func);
    pco_ref read_c = pco_ref_new_ssa32(func);
-   pco_comp(&b, read_a, a, pco_ref_val16(ARRAY_SIZE(pieces)));
-   pco_comp(&b, read_c, c, pco_ref_val16(ARRAY_SIZE(pieces)));
+   pco_comp(&b, read_a, a, pco_ref_val16(chans));
+   pco_comp(&b, read_c, c, pco_ref_val16(chans));
    pco_instr *out_a =
       pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), read_a);
    pco_instr *out_c =
       pco_mbyp(&b, pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT), read_c);
 
    CHECK(pco_ra(shader));
-   /* Wide shared sources are expanded. Each following scalar belongs to
-    * its logical vector component, even if a previous source must be copied.
+   /* Narrow shared sources are copied; wide sources are expanded. The
+    * following scalar still belongs to the same logical vector component.
     */
    CHECK(pco_refs_are_equal(write_y->dest[0], out_a->src[0], true));
    CHECK(pco_refs_are_equal(write_z->dest[0], out_c->src[0], true));
 
    ralloc_free(shader);
    ralloc_free(ctx);
+}
+
+int
+main(void)
+{
+   test_shared_vector(6);
+   test_shared_vector(2);
    return EXIT_SUCCESS;
 }
