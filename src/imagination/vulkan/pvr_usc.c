@@ -38,10 +38,9 @@
  * \param data Shader data.
  * \return The finalized PCO shader.
  */
-static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+static pco_shader *
+build_shader_from_lowered_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
-   pco_preprocess_nir(ctx, nir, data);
-   pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
@@ -50,6 +49,14 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    pco_encode_ir(ctx, shader);
 
    return shader;
+}
+
+static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+{
+   pco_preprocess_nir(ctx, nir, data);
+   pco_lower_nir(ctx, nir, data);
+
+   return build_shader_from_lowered_nir(ctx, nir, data);
 }
 
 /**
@@ -85,7 +92,7 @@ nir_shader *pvr_usc_fs_pfo_passthrough_nir(pco_ctx *ctx)
  * \return The end-of-tile shader.
  */
 pco_shader *pvr_usc_eot(pco_ctx *ctx,
-                        struct pvr_eot_props *props,
+                        const struct pvr_eot_props *props,
                         const struct pvr_device_info *dev_info)
 {
    nir_builder b =
@@ -95,8 +102,7 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
                                      props->emit_count,
                                      props->shared_words ? "sh" : "imm");
 
-   /* TODO: tile buffer support. */
-
+   bool needs_lowering = props->shared_words;
    nir_intrinsic_instr *last_emit = NULL;
    for (unsigned u = 0; u < props->emit_count; ++u) {
       if (u > 0)
@@ -104,6 +110,7 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
 
       if (props->tile_buffer_addrs[u]) {
          uint64_t tile_buffer_addr = props->tile_buffer_addrs[u];
+         needs_lowering = true;
 
          unsigned data_size =
             (PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 0U) *
@@ -167,6 +174,7 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
       }
 
       if (props->rta_element_stride[u]) {
+         needs_lowering = true;
          nir_def *state =
             nir_umad64_32(&b,
                           nir_imm_int(&b, props->rta_element_stride[u]),
@@ -184,13 +192,20 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
    assert(last_emit);
    nir_intrinsic_set_freep(last_emit, true);
 
-   /* Just return. */
-   nir_jump(&b, nir_jump_return);
-
    pco_data data = {
       .fs.uses.olchk_skip = true,
    };
-   return build_shader(ctx, b.shader, &data);
+
+   if (needs_lowering) {
+      nir_jump(&b, nir_jump_return);
+      return build_shader(ctx, b.shader, &data);
+   }
+
+   /* Immediate PBE state emits only scalar constants, WOP and EMITPIX
+    * in a single block. It needs no preprocessing or lowering. Keep
+    * normal postprocessing, including constant CSE and rematerialization.
+    */
+   return build_shader_from_lowered_nir(ctx, b.shader, &data);
 }
 
 /**
