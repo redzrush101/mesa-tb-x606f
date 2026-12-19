@@ -1012,8 +1012,7 @@ void pvr_render_state_cleanup(struct pvr_device *device,
       return;
 
    for (uint32_t i = 0; i < rstate->render_count; i++) {
-      pvr_spm_finish_bgobj_state(device,
-                                 &rstate->spm_bgobj_state_per_render[i]);
+      pvr_spm_finish_bgobj_state(&rstate->spm_bgobj_state_per_render[i]);
 
       pvr_spm_finish_eot_state(device, &rstate->spm_eot_state_per_render[i]);
    }

@@ -75,7 +75,7 @@ struct pvr_spm_eot_state {
 };
 
 struct pvr_spm_bgobj_state {
-   struct pvr_bo *consts_buffer;
+   struct pvr_suballoc_bo *consts_buffer;
 
    /* TODO: Make this struct pvr_pds_upload? */
    struct pvr_suballoc_bo *pds_texture_data_upload;
@@ -96,8 +96,7 @@ void pvr_spm_scratch_buffer_release(struct pvr_device *device,
 void pvr_spm_finish_eot_state(struct pvr_device *device,
                               struct pvr_spm_eot_state *spm_eot_state);
 
-void pvr_spm_finish_bgobj_state(struct pvr_device *device,
-                                struct pvr_spm_bgobj_state *spm_bgobj_state);
+void pvr_spm_finish_bgobj_state(struct pvr_spm_bgobj_state *spm_bgobj_state);
 
 #ifdef PVR_PER_ARCH
 

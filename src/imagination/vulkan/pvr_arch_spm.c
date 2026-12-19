@@ -610,14 +610,14 @@ pvr_spm_setup_texture_state_words(struct pvr_device *device,
 /* FIXME: Can we dedup this with pvr_load_op_pds_data_create_and_upload() ? */
 static VkResult
 pvr_pds_bgnd_program_create_and_upload(struct pvr_device *device,
-                                       const struct pvr_bo *consts_buffer,
+                                       pvr_dev_addr_t consts_addr,
                                        uint32_t const_shared_regs,
                                        struct pvr_pds_upload *pds_upload_out)
 {
    VkResult result;
 
    struct pdsc_texture_uniform_arguments args = {
-      .buffer_addr = consts_buffer->vma->dev_addr.addr,
+      .buffer_addr = consts_addr.addr,
       .buffer_count = const_shared_regs,
    };
 
@@ -660,7 +660,6 @@ VkResult pvr_arch_spm_init_bgobj_state(
    struct pvr_spm_per_load_program_state *load_program_state;
    struct pvr_pds_upload pds_texture_data_upload;
    struct pvr_sampler_descriptor *descriptor;
-   uint64_t consts_buffer_size;
    uint32_t dword_count;
    uint32_t *mem_ptr;
    VkResult result;
@@ -685,18 +684,21 @@ VkResult pvr_arch_spm_init_bgobj_state(
 
    const uint32_t spm_load_program_idx = pvr_uscgen_spm_load_index(&props);
 
-   consts_buffer_size = PVR_DW_TO_BYTES(pvr_uscgen_spm_load_data_size(&props));
+   const uint32_t const_shared_regs = pvr_uscgen_spm_load_data_size(&props);
+   const uint32_t consts_buffer_size = PVR_DW_TO_BYTES(const_shared_regs);
 
-   result = pvr_bo_alloc(device,
-                         device->heaps.general_heap,
-                         consts_buffer_size,
-                         sizeof(uint32_t),
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &spm_bgobj_state->consts_buffer);
+   /* Preamble addresses can leave gaps between sampler, texture, and tile
+    * buffer entries. Clear unused words when recycling upload storage.
+    */
+   result = pvr_bo_suballoc(&device->suballoc_general,
+                           consts_buffer_size,
+                           sizeof(uint32_t),
+                           true,
+                           &spm_bgobj_state->consts_buffer);
    if (result != VK_SUCCESS)
       return result;
 
-   mem_ptr = spm_bgobj_state->consts_buffer->bo->map;
+   mem_ptr = pvr_bo_suballoc_get_map_addr(spm_bgobj_state->consts_buffer);
 
    for (unsigned u = 0; u < hw_render->tile_buffers_count; ++u) {
       unsigned tile_buffer_addr_location = pvr_uscgen_spm_buffer_data(u, true);
@@ -761,11 +763,11 @@ VkResult pvr_arch_spm_init_bgobj_state(
    load_program_state =
       &device->spm_load_state.load_program[spm_load_program_idx];
 
-   result =
-      pvr_pds_bgnd_program_create_and_upload(device,
-                                             spm_bgobj_state->consts_buffer,
-                                             consts_buffer_size,
-                                             &pds_texture_data_upload);
+   result = pvr_pds_bgnd_program_create_and_upload(
+      device,
+      spm_bgobj_state->consts_buffer->dev_addr,
+      const_shared_regs,
+      &pds_texture_data_upload);
    if (result != VK_SUCCESS)
       goto err_free_consts_buffer;
 
@@ -814,7 +816,7 @@ VkResult pvr_arch_spm_init_bgobj_state(
    return VK_SUCCESS;
 
 err_free_consts_buffer:
-   pvr_bo_free(device, spm_bgobj_state->consts_buffer);
+   pvr_bo_suballoc_free(spm_bgobj_state->consts_buffer);
 
    return result;
 }
