@@ -43,6 +43,13 @@ struct vec_override {
    unsigned offset;
 };
 
+static inline const struct vec_override *
+get_vec_override(const struct vec_override *overrides, unsigned ssa)
+{
+   const struct vec_override *override = &overrides[ssa];
+   return pco_ref_is_null(override->ref) ? NULL : override;
+}
+
 enum pco_ra_ctx_state {
    PCO_RA_CTX_STATE_OPTIMAL,
    PCO_RA_CTX_STATE_MAXIMUM,
@@ -581,8 +588,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    BITSET_WORD *comps =
       rzalloc_array_size(ra_regs, sizeof(*comps), BITSET_WORDS(num_ssas));
 
-   /* Overrides for vector coalescing. */
-   struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
+   /* SSA indices were compacted before allocation. Store the override in
+    * its SSA slot instead of looking it up in a hash table.
+    */
+   struct vec_override *overrides =
+      rzalloc_array(ra_regs, struct vec_override, num_ssas);
    pco_foreach_instr_in_func_rev (instr, func) {
       if (instr->op != PCO_OP_VEC)
          continue;
@@ -594,8 +604,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       pco_ref dest = instr->dest[0];
       unsigned offset = 0;
 
-      struct vec_override *src_override =
-         _mesa_hash_table_u64_search(overrides, dest.val);
+      const struct vec_override *src_override =
+         dest.val < num_ssas ? get_vec_override(overrides, dest.val) : NULL;
 
       if (src_override) {
          dest = src_override->ref;
@@ -609,14 +619,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           * can be used in this way? */
 
          if (pco_ref_is_ssa(*psrc)) {
-            if (_mesa_hash_table_u64_search(overrides, psrc->val)) {
+            if (get_vec_override(overrides, psrc->val)) {
                BITSET_SET(comps, psrc->val);
             } else {
-               struct vec_override *elem_override =
-                  rzalloc_size(overrides, sizeof(*elem_override));
-               elem_override->ref = dest;
-               elem_override->offset = offset;
-               _mesa_hash_table_u64_insert(overrides, psrc->val, elem_override);
+               overrides[psrc->val] =
+                  (struct vec_override){ .ref = dest, .offset = offset };
             }
          }
 
@@ -649,8 +656,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       assert(pco_ref_is_ssa(src));
       assert(pco_ref_is_ssa(dest));
 
-      struct vec_override *vec_override =
-         _mesa_hash_table_u64_search(overrides, src.val);
+      const struct vec_override *vec_override =
+         get_vec_override(overrides, src.val);
 
       if (vec_override) {
          src = vec_override->ref;
@@ -661,11 +668,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          comp_dep_head[dest.val] = ~0U;
       }
 
-      struct vec_override *src_override =
-         rzalloc_size(overrides, sizeof(*src_override));
-      src_override->ref = src;
-      src_override->offset = offset;
-      _mesa_hash_table_u64_insert(overrides, dest.val, src_override);
+      overrides[dest.val] =
+         (struct vec_override){ .ref = src, .offset = offset };
    }
 
    /* Allocate classes. */
@@ -678,7 +682,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             continue;
 
          /* Skip if collated. */
-         if (_mesa_hash_table_u64_search(overrides, pdest->val))
+         if (get_vec_override(overrides, pdest->val))
             continue;
 
          struct ra_class *ra_class = ra_alloc_contig_reg_class(ra_regs, chans);
@@ -724,8 +728,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const struct vec_override *coalesced_dest = NULL;
       pco_foreach_instr_dest_ssa (pdest, instr) {
          pco_ref dest = *pdest;
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, dest.val);
+         const struct vec_override *override =
+            get_vec_override(overrides, dest.val);
 
          if (override) {
             if (!coalesced_dest)
@@ -750,8 +754,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       pco_foreach_instr_src_ssa (psrc, instr) {
          pco_ref src = *psrc;
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, src.val);
+         const struct vec_override *override =
+            get_vec_override(overrides, src.val);
 
          if (coalesced_dest && comp_dep_head && comp_dep_head[src.val]) {
             struct comp_lifetime_dep dep = {
@@ -832,8 +836,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (!pco_ref_is_ssa(dest))
          continue;
 
-      struct vec_override *vec_override =
-         _mesa_hash_table_u64_search(overrides, src_vec.val);
+      const struct vec_override *vec_override =
+         get_vec_override(overrides, src_vec.val);
 
       /* Already taken care of. */
       if (vec_override) {
@@ -978,16 +982,21 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                 live_ranges[u].start,
                 live_ranges[u].end);
 
-      if (_mesa_hash_table_u64_num_entries(overrides)) {
-         printf("RA overrides:\n");
-         hash_table_u64_foreach (overrides, entry) {
-            struct vec_override *override = entry.data;
-            printf("  %%%" PRIu64 ": ref = ", entry.key);
-            pco_print_ref(func->parent_shader, override->ref);
-            printf(", offset = %u\n", override->offset);
+      bool printed_overrides = false;
+      for (unsigned ssa = 0; ssa < num_ssas; ++ssa) {
+         const struct vec_override *override = get_vec_override(overrides, ssa);
+         if (!override)
+            continue;
+         if (!printed_overrides) {
+            printf("RA overrides:\n");
+            printed_overrides = true;
          }
-         printf("\n");
+         printf("  %%%u: ref = ", ssa);
+         pco_print_ref(func->parent_shader, override->ref);
+         printf(", offset = %u\n", override->offset);
       }
+      if (printed_overrides)
+         printf("\n");
    }
 
    /* Replace vars with allocated registers. */
@@ -1005,14 +1014,15 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          pco_builder b =
             pco_builder_create(func, pco_cursor_before_instr(instr));
 
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, instr->dest[0].val);
+         unsigned dest_id = instr->dest[0].val;
+         const struct vec_override *override =
+            dest_id < num_ssas ? get_vec_override(overrides, dest_id) : NULL;
 
          unsigned offset = override ? override->offset : 0;
 
          unsigned temp_dest_base =
             override ? ra_get_node_reg(ra_graph, override->ref.val)
-                     : ra_get_node_reg(ra_graph, instr->dest[0].val);
+                     : ra_get_node_reg(ra_graph, dest_id);
 
          struct util_dynarray copies = UTIL_DYNARRAY_INIT;
 
@@ -1021,17 +1031,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
          pco_foreach_instr_src (psrc, instr) {
-            if (!pco_ref_is_ssa(*psrc) ||
-                !_mesa_hash_table_u64_search(overrides, psrc->val) ||
-                BITSET_TEST(comps, psrc->val)) {
+            const struct vec_override *src_override =
+               pco_ref_is_ssa(*psrc) ? get_vec_override(overrides, psrc->val)
+                                     : NULL;
+            if (!src_override || BITSET_TEST(comps, psrc->val)) {
                unsigned chans = pco_ref_get_chans(*psrc);
 
                unsigned temp_src_base = ~0U;
                if (pco_ref_is_ssa(*psrc)) {
                   temp_src_base = ra_get_node_reg(ra_graph, psrc->val);
 
-                  struct vec_override *src_override =
-                     _mesa_hash_table_u64_search(overrides, psrc->val);
                   if (src_override) {
                      temp_src_base =
                         ra_get_node_reg(ra_graph, src_override->ref.val);
@@ -1129,8 +1138,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, pdest->val);
+         const struct vec_override *override =
+            get_vec_override(overrides, pdest->val);
 
          unsigned val = ra_get_node_reg(ra_graph, pdest->val);
          unsigned dest_temps = val + pco_ref_get_chans(*pdest);
@@ -1155,8 +1164,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_src_ssa (psrc, instr) {
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, psrc->val);
+         const struct vec_override *override =
+            get_vec_override(overrides, psrc->val);
 
          unsigned val =
             override
