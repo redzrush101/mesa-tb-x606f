@@ -535,6 +535,59 @@ static void add_live_range_interferences(struct ra_graph *graph,
    ralloc_free(intervals);
 }
 
+static void
+add_live_dwords(int64_t *deltas, struct live_range range, unsigned dwords)
+{
+   if (range.start >= range.end)
+      return;
+
+   deltas[range.start] += dwords;
+   deltas[range.end] -= dwords;
+}
+
+/* Every nonempty half-open interval containing the same instruction point
+ * interferes with every other interval at that point. Count the contiguous
+ * dwords those nodes need. Ignore point writes and explicit interference so
+ * the sum is only a lower bound, independent of the allocation order.
+ */
+static bool
+live_dwords_exceed_budget(pco_func *func,
+                          const struct live_range *ranges,
+                          const struct vec_override *overrides,
+                          unsigned num_ssas,
+                          unsigned num_vars,
+                          unsigned budget)
+{
+   const unsigned num_instr = func->next_instr;
+   int64_t *deltas = calloc((size_t)num_instr + 1, sizeof(*deltas));
+   if (!deltas)
+      return false;
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (dest, instr) {
+         if (!get_vec_override(overrides, dest->val))
+            add_live_dwords(deltas, ranges[dest->val], pco_ref_get_chans(*dest));
+      }
+   }
+
+   /* Virtual registers and reserved vertex-input nodes are scalar. */
+   for (unsigned v = num_ssas; v < num_vars; ++v)
+      add_live_dwords(deltas, ranges[v], 1);
+
+   int64_t live = 0;
+   bool impossible = false;
+   for (unsigned i = 0; i < num_instr; ++i) {
+      live += deltas[i];
+      if (live > budget) {
+         impossible = true;
+         break;
+      }
+   }
+
+   free(deltas);
+   return impossible;
+}
+
 /**
  * \brief Performs register allocation on a function.
  *
@@ -709,8 +762,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* Assign registers to classes. */
+   unsigned max_class_width = 0;
    hash_table_u64_foreach (ra_classes, entry) {
       const unsigned stride = entry.key;
+      max_class_width = MAX2(max_class_width, stride);
       struct ra_class *ra_class = entry.data;
 
       for (unsigned t = 0; t < ctx->allocable_temps - (stride - 1); ++t)
@@ -906,6 +961,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
+   bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
+   const unsigned budget = ctx->allocable_temps + ctx->allocable_vtxins;
+   /* Keep the precheck off the common narrow classes. Wide classes already
+    * account for at least half the small preferred allocation budget.
+    */
+   if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !force_spill &&
+       max_class_width >= DIV_ROUND_UP(budget, 2) &&
+       live_dwords_exceed_budget(func, live_ranges, overrides,
+                                 num_ssas, num_vars, budget)) {
+      ralloc_free(ra_regs);
+      return false;
+   }
+
    add_live_range_interferences(ra_graph, live_ranges, num_vars);
 
    pco_foreach_instr_in_func_rev (vec, func) {
@@ -933,7 +1001,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    bool allocated = ra_allocate(ra_graph);
-   bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
       ralloc_free(ra_regs);
       return false;

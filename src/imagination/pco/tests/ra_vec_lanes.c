@@ -72,10 +72,70 @@ test_shared_vector(unsigned chans)
    ralloc_free(ctx);
 }
 
+static unsigned
+test_pressure(pco_ctx *ctx, unsigned narrow_count, bool expire_wide)
+{
+   nir_shader nir = {
+      .info.stage = MESA_SHADER_FRAGMENT,
+      .info.internal = true,
+   };
+   pco_shader *shader = pco_shader_create(ctx, &nir, NULL);
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *entry = pco_block_create(func);
+   entry->cf_node.parent = &func->cf_node;
+   list_addtail(&entry->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(entry));
+
+   pco_ref pieces[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(pieces); ++i) {
+      pieces[i] = pco_ref_new_ssa32(func);
+      pco_mbyp(&b, pieces[i], pco_ref_hwreg(i, PCO_REG_CLASS_CONST));
+   }
+   pco_ref wide = pco_ref_new_ssa(func, 32, ARRAY_SIZE(pieces));
+   pco_vec(&b, wide, ARRAY_SIZE(pieces), pieces);
+   pco_ref lane = pco_ref_new_ssa32(func);
+   pco_comp(&b, lane, wide, pco_ref_val16(4));
+
+   pco_ref output = pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT);
+   if (expire_wide)
+      pco_mbyp(&b, output, lane);
+
+   pco_ref narrow[9];
+   CHECK(narrow_count <= ARRAY_SIZE(narrow));
+   for (unsigned i = 0; i < narrow_count; ++i) {
+      narrow[i] = pco_ref_new_ssa32(func);
+      pco_mbyp(&b, narrow[i], pco_ref_hwreg(i, PCO_REG_CLASS_CONST));
+   }
+   if (!expire_wide)
+      pco_mbyp(&b, output, lane);
+
+   for (unsigned i = 0; i < narrow_count; ++i)
+      pco_mbyp(&b, output, narrow[i]);
+
+   CHECK(pco_ra(shader));
+   CHECK(func->temps <= rogue_get_temps(ctx->dev_info));
+   unsigned temps = func->temps;
+   ralloc_free(shader);
+   return temps;
+}
+
 int
 main(void)
 {
    test_shared_vector(6);
    test_shared_vector(2);
+
+   struct pvr_device_info dev;
+   struct pvr_device_runtime_info runtime = { 0 };
+   CHECK(pvr_device_info_init_public_name(&dev, "ge8320"));
+   CHECK(rogue_get_optimal_temps(&dev) == 24);
+   pco_ctx *ctx = pco_ctx_create(&dev, &runtime, NULL);
+
+   /* Account for the wide vector just once and only while it is live. */
+   CHECK(test_pressure(ctx, 8, false) == 24);
+   CHECK(test_pressure(ctx, 9, false) == 25);
+   CHECK(test_pressure(ctx, 9, true) < 24);
+
+   ralloc_free(ctx);
    return EXIT_SUCCESS;
 }
