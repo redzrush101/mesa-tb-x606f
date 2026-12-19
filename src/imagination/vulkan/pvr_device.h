@@ -267,8 +267,10 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate);
+void pvr_rstate_ref(struct pvr_render_state *rstate);
+
+void pvr_rstate_entry_release(struct pvr_device *device,
+                              struct pvr_render_state *rstate);
 
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
                              uint32_t render_targets_count);

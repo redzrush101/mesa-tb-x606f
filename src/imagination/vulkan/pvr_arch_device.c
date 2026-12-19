@@ -943,9 +943,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
                              rstate,
                              &device->render_states,
                              link) {
-      pvr_render_state_cleanup(device, pAllocator, rstate);
       list_del(&rstate->link);
 
+      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
       vk_free(&device->vk.alloc, rstate);
    }
    simple_mtx_unlock(&device->rs_mtx);

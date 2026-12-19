@@ -131,6 +131,9 @@ struct pvr_color_attachment_output_map {
 };
 
 struct pvr_dynamic_render_info {
+   /* Number of command-buffer owners referencing this render instance. */
+   uint32_t ref_count;
+
    /* Inputs */
    struct pvr_render_pass_attachment *attachments;
    uint32_t attachment_count;
@@ -149,7 +152,7 @@ struct pvr_sub_cmd_gfx {
    struct pvr_renderpass_hwsetup_render *hw_render;
    uint32_t attachment_count;
 
-   const struct pvr_render_state *rstate;
+   struct pvr_render_state *rstate;
 
    struct pvr_render_job job;
 

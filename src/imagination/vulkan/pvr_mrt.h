@@ -229,7 +229,6 @@ VkResult
       PVR_PER_ARCH(load_op_shader_generate)
 
 VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
-                                          const VkAllocationCallbacks *alloc,
                                           struct pvr_load_op_state **state);
 
 #   define pvr_arch_mrt_load_ops_setup PVR_PER_ARCH(mrt_load_ops_setup)

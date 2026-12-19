@@ -940,19 +940,23 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
       prev_sub_cmd = cmd_buffer->state.current_sub_cmd;
 
       result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
          return;
+      }
    }
 
    if (prev_sub_cmd) {
       result =
          pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, prev_sub_cmd->type);
-      assert(result == VK_SUCCESS);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
 
       if (prev_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
-         cmd_buffer->state.current_sub_cmd->gfx.dr_info =
-            prev_sub_cmd->gfx.dr_info;
-         prev_sub_cmd->gfx.dr_info = NULL;
+         assert(cmd_buffer->state.current_sub_cmd->gfx.dr_info ==
+                cmd_buffer->state.render_pass_info.dr_info);
 
          /* Use existing render setup, but load color attachments from HW
           * BGOBJ.

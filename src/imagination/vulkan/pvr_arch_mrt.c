@@ -485,8 +485,8 @@ pvr_needs_output_register_writes(const struct usc_mrt_setup *setup)
 }
 
 static inline VkResult
-pvr_mrt_add_missing_output_register_write(struct usc_mrt_setup *setup,
-                                          const VkAllocationCallbacks *alloc)
+pvr_mrt_add_missing_output_register_write(struct pvr_device *device,
+                                          struct usc_mrt_setup *setup)
 {
    const uint32_t last = setup->num_render_targets;
    struct usc_mrt_resource *mrt_resources;
@@ -497,14 +497,16 @@ pvr_mrt_add_missing_output_register_write(struct usc_mrt_setup *setup,
    setup->num_render_targets++;
 
    mrt_resources =
-      vk_realloc(alloc,
+      vk_realloc(&device->vk.alloc,
                  setup->mrt_resources,
                  setup->num_render_targets * sizeof(*mrt_resources),
                  8U,
                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
 
-   if (!mrt_resources)
+   if (!mrt_resources) {
+      setup->num_render_targets--;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    setup->mrt_resources = mrt_resources;
 
@@ -523,13 +525,13 @@ pvr_mrt_add_missing_output_register_write(struct usc_mrt_setup *setup,
 }
 
 VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
-                                     const VkAllocationCallbacks *alloc,
                                      struct pvr_load_op_state **load_op_state)
 {
    const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_dynamic_render_info *dr_info =
       state->render_pass_info.dr_info;
    struct pvr_device *device = cmd_buffer->device;
+   const VkAllocationCallbacks *alloc = &device->vk.alloc;
    VkResult result = VK_SUCCESS;
 
    if (dr_info->mrt_setup->num_tile_buffers) {
@@ -545,7 +547,7 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
       return VK_SUCCESS;
 
    result =
-      pvr_mrt_add_missing_output_register_write(dr_info->mrt_setup, alloc);
+      pvr_mrt_add_missing_output_register_write(device, dr_info->mrt_setup);
    if (result != VK_SUCCESS)
       return result;
 

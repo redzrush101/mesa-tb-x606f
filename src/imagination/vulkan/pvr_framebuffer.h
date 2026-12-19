@@ -38,6 +38,13 @@ struct pvr_render_state {
    uint32_t height;
    uint32_t layers;
 
+   /* Dynamic-rendering states are reference counted and owned by the
+    * command buffers that reference them. Framebuffer states are embedded
+    * in the framebuffer allocation and are not reference counted.
+    */
+   bool is_dynamic;
+   uint32_t ref_count;
+
    uint32_t width_alignment;
    uint32_t height_alignment;
 

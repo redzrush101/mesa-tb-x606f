@@ -60,6 +60,7 @@
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
@@ -160,31 +161,42 @@ err_release_lock:
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate)
 {
+   assert(rstate);
+   assert(!rstate->is_dynamic);
+
+   rstate->is_dynamic = true;
+   p_atomic_set(&rstate->ref_count, 1);
+
    simple_mtx_lock(&device->rs_mtx);
    list_addtail(&rstate->link, &device->render_states);
    simple_mtx_unlock(&device->rs_mtx);
 }
 
-void pvr_rstate_entry_remove(struct pvr_device *device,
-                             const struct pvr_render_state *rstate)
+void pvr_rstate_ref(struct pvr_render_state *rstate)
 {
+   if (!rstate || !rstate->is_dynamic)
+      return;
+
+   assert(p_atomic_read(&rstate->ref_count) > 0);
+   p_atomic_inc(&rstate->ref_count);
+}
+
+void pvr_rstate_entry_release(struct pvr_device *device,
+                              struct pvr_render_state *rstate)
+{
+   if (!rstate || !rstate->is_dynamic)
+      return;
+
+   assert(p_atomic_read(&rstate->ref_count) > 0);
+   if (!p_atomic_dec_zero(&rstate->ref_count))
+      return;
+
    simple_mtx_lock(&device->rs_mtx);
-   assert(rstate);
-
-   list_for_each_entry_safe (struct pvr_render_state,
-                             entry,
-                             &device->render_states,
-                             link) {
-      if (entry != rstate)
-         continue;
-
-      pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
-      list_del(&entry->link);
-
-      vk_free(&device->vk.alloc, entry);
-   }
-
+   list_delinit(&rstate->link);
    simple_mtx_unlock(&device->rs_mtx);
+
+   pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
+   vk_free(&device->vk.alloc, rstate);
 }
 
 VkResult pvr_AllocateMemory(VkDevice _device,

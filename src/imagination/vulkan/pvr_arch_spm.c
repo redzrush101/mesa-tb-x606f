@@ -568,6 +568,7 @@ VkResult pvr_arch_spm_init_eot_state(
       &pds_eot_program);
    if (result != VK_SUCCESS) {
       pvr_bo_suballoc_free(spm_eot_state->usc_eot_program);
+      spm_eot_state->usc_eot_program = NULL;
       return result;
    }
 

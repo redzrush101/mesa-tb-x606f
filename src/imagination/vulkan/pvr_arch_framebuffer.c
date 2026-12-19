@@ -156,34 +156,25 @@ pvr_arch_render_state_setup(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_release_scratch_buffer;
 
+   uint32_t initialized_render_count = 0;
    for (uint32_t i = 0; i < render_count; i++) {
       result = pvr_arch_spm_init_eot_state(device,
                                            &spm_eot_state_per_render[i],
                                            rstate,
                                            &renders[i]);
       if (result != VK_SUCCESS)
-         goto err_finish_eot_state;
+         goto err_finish_partial_states;
 
       result = pvr_arch_spm_init_bgobj_state(device,
                                              &spm_bgobj_state_per_render[i],
                                              rstate,
                                              &renders[i]);
-      if (result != VK_SUCCESS)
-         goto err_finish_bgobj_state;
+      if (result != VK_SUCCESS) {
+         pvr_spm_finish_eot_state(device, &spm_eot_state_per_render[i]);
+         goto err_finish_partial_states;
+      }
 
-      continue;
-
-err_finish_bgobj_state:
-      pvr_spm_finish_eot_state(device, &spm_eot_state_per_render[i]);
-
-      for (uint32_t j = 0; j < i; j++)
-         pvr_spm_finish_bgobj_state(device, &spm_bgobj_state_per_render[j]);
-
-err_finish_eot_state:
-      for (uint32_t j = 0; j < i; j++)
-         pvr_spm_finish_eot_state(device, &spm_eot_state_per_render[j]);
-
-      goto err_free_ppp_state_bo;
+      initialized_render_count++;
    }
 
    rstate->render_count = render_count;
@@ -192,7 +183,12 @@ err_finish_eot_state:
 
    return VK_SUCCESS;
 
-err_free_ppp_state_bo:
+err_finish_partial_states:
+   for (uint32_t j = 0; j < initialized_render_count; j++) {
+      pvr_spm_finish_bgobj_state(device, &spm_bgobj_state_per_render[j]);
+      pvr_spm_finish_eot_state(device, &spm_eot_state_per_render[j]);
+   }
+
    pvr_bo_suballoc_free(rstate->ppp_state_bo);
 
 err_release_scratch_buffer:
