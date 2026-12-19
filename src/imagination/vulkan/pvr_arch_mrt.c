@@ -854,30 +854,24 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_dynamic_render_info *dr_info =
       state->render_pass_info.dr_info;
    struct pvr_device *device = cmd_buffer->device;
-   VkResult result = VK_SUCCESS;
 
-   if (dr_info->mrt_setup->num_tile_buffers) {
-      result = pvr_device_tile_buffer_ensure_cap(
-         device,
-         dr_info->mrt_setup->num_tile_buffers);
-
-      if (result != VK_SUCCESS)
-         return result;
-   }
+   /* CmdBeginRendering already ensured this capacity. Expanding the MRT
+    * setup changes attachment slots, not the tile-buffer count.
+    */
+   assert(dr_info->mrt_setup->num_tile_buffers ==
+          dr_info->hw_render.tile_buffers_count);
 
    if (!pvr_rendering_info_needs_load(dr_info))
       return VK_SUCCESS;
 
-   result =
+   VkResult result =
       pvr_mrt_add_missing_output_register_write(device, dr_info->mrt_setup);
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_mrt_load_op_state_create(device,
-                                         &state->render_pass_info,
-                                         load_op_state);
-
-   return result;
+   return pvr_mrt_load_op_state_create(device,
+                                       &state->render_pass_info,
+                                       load_op_state);
 }
 
 static VkResult pvr_pds_fragment_program_create_and_upload(
