@@ -79,6 +79,17 @@ void pvr_arch_pbe_get_src_format_and_gamma(VkFormat vk_format,
    }
 }
 
+void pvr_arch_pbe_pack_empty_state(
+   uint32_t words[static const ROGUE_NUM_PBESTATE_STATE_WORDS])
+{
+   STATIC_ASSERT(ROGUE_NUM_PBESTATE_STATE_WORDS == 2);
+
+   words[0] = 0;
+   pvr_csb_pack (&words[1], PBESTATE_STATE_WORD1, state) {
+      state.emptytile = true;
+   }
+}
+
 void pvr_arch_pbe_pack_state(
    const struct pvr_device_info *dev_info,
    const struct pvr_pbe_surf_params *surface_params,
@@ -100,11 +111,7 @@ void pvr_arch_pbe_pack_state(
    pbe_reg_words[2] = 0;
 
    if (surface_params->z_only_render) {
-      pbe_cs_words[0] = 0;
-
-      pvr_csb_pack (&pbe_cs_words[1], PBESTATE_STATE_WORD1, state) {
-         state.emptytile = true;
-      }
+      pvr_arch_pbe_pack_empty_state(pbe_cs_words);
 
       pbe_reg_words[0] = 0;
       pbe_reg_words[1] = 0;

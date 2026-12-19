@@ -34,7 +34,6 @@
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
-#include "pdsc/programs/pdsc_pixel_event.h"
 #include "pdsc/programs/pdsc_texture_uniform.h"
 
 struct pvr_spm_scratch_buffer {
@@ -367,47 +366,6 @@ static uint64_t pvr_spm_setup_pbe_eight_dword_write(
 }
 
 /**
- * \brief Create and upload the EOT PDS program.
- *
- * Essentially DOUTU the USC EOT shader.
- */
-/* TODO: See if we can dedup this with
- * pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload().
- */
-static VkResult pvr_pds_pixel_event_program_create_and_upload(
-   struct pvr_device *device,
-   const struct pvr_suballoc_bo *usc_eot_program,
-   uint32_t usc_temp_count,
-   struct pvr_pds_upload *const pds_upload_out)
-{
-   pdsc_program *pixel_event = device->pdsc_precomp_programs.pixel_event_eor;
-   VkResult result;
-
-   result =
-      pvr_gpu_upload_pds(device,
-                         pdsc_program_data(pixel_event),
-                         pdsc_program_data_size(pixel_event) / sizeof(uint32_t),
-                         4,
-                         NULL,
-                         0,
-                         0,
-                         4,
-                         pds_upload_out);
-   if (result != VK_SUCCESS)
-      return result;
-
-   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload_out->pvr_bo);
-   pdsc_patch_pixel_event(pixel_event,
-                          usc_temp_count,
-                          usc_eot_program->dev_addr.addr,
-                          0,
-                          NULL,
-                          pds_data);
-
-   return VK_SUCCESS;
-}
-
-/**
  * \brief Sets up the End of Tile (EOT) program for SPM.
  *
  * This sets up an EOT program to store the render pass'es on-chip and
@@ -561,11 +519,11 @@ VkResult pvr_arch_spm_init_eot_state(
    if (result != VK_SUCCESS)
       return result;
 
-   result = pvr_pds_pixel_event_program_create_and_upload(
-      device,
-      spm_eot_state->usc_eot_program,
-      usc_temp_count,
-      &pds_eot_program);
+   result = pvr_gpu_upload_eot_pds(device,
+                                   spm_eot_state->usc_eot_program,
+                                   usc_temp_count,
+                                   4,
+                                   &pds_eot_program);
    if (result != VK_SUCCESS) {
       pvr_bo_suballoc_free(spm_eot_state->usc_eot_program);
       spm_eot_state->usc_eot_program = NULL;

@@ -114,6 +114,11 @@ struct pvr_pbe_render_params {
 
 #ifdef PVR_PER_ARCH
 
+void PVR_PER_ARCH(pbe_pack_empty_state)(
+   uint32_t words[static const ROGUE_NUM_PBESTATE_STATE_WORDS]);
+
+#   define pvr_arch_pbe_pack_empty_state PVR_PER_ARCH(pbe_pack_empty_state)
+
 void PVR_PER_ARCH(pbe_pack_state)(
    const struct pvr_device_info *dev_info,
    const struct pvr_pbe_surf_params *surface_params,

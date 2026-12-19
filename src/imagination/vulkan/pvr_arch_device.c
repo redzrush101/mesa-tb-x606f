@@ -35,6 +35,7 @@
 #include "pvr_free_list.h"
 #include "pvr_instance.h"
 #include "pvr_debug.h"
+#include "pvr_job_common.h"
 #include "pvr_job_render.h"
 #include "pvr_macros.h"
 #include "pvr_mrt.h"
@@ -492,6 +493,40 @@ static void pvr_finish_null_pages(struct pvr_device *device)
    pvr_bo_free(device, device->null_state.zero_bo);
 }
 
+static void pvr_device_init_empty_eot(struct pvr_device *device)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   uint32_t state_words[ROGUE_NUM_PBESTATE_STATE_WORDS];
+   struct pvr_eot_props props = {
+      .emit_count = 1,
+      .state_words = state_words,
+   };
+
+   pvr_arch_pbe_pack_empty_state(state_words);
+   pco_shader *shader = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
+   const uint32_t usc_temps = pco_shader_data(shader)->common.temps;
+   const uint32_t alignment = MAX2(4, pvr_get_slc_cache_line_size(dev_info));
+
+   VkResult result = pvr_gpu_upload_usc(device,
+                                       pco_shader_binary_data(shader),
+                                       pco_shader_binary_size(shader),
+                                       alignment,
+                                       &device->empty_eot.usc);
+   ralloc_free(shader);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = pvr_gpu_upload_eot_pds(device,
+                                   device->empty_eot.usc,
+                                   usc_temps,
+                                   16,
+                                   &device->empty_eot.pds);
+   if (result != VK_SUCCESS) {
+      pvr_bo_suballoc_free(device->empty_eot.usc);
+      device->empty_eot.usc = NULL;
+   }
+}
+
 static VkResult pvr_device_dummy_rt_init(struct pvr_device *device)
 {
    VkResult result;
@@ -513,6 +548,9 @@ static VkResult pvr_device_dummy_rt_init(struct pvr_device *device)
    if (result != VK_SUCCESS)
       goto err_render_target_dataset_destroy;
 
+   /* The per-job path remains available if these optional uploads fail. */
+   pvr_device_init_empty_eot(device);
+
    return VK_SUCCESS;
 
 err_render_target_dataset_destroy:
@@ -523,6 +561,8 @@ err_render_target_dataset_destroy:
 
 static void pvr_device_dummy_rt_finish(struct pvr_device *device)
 {
+   pvr_bo_suballoc_free(device->empty_eot.pds.pvr_bo);
+   pvr_bo_suballoc_free(device->empty_eot.usc);
    pvr_bo_suballoc_free(device->dummy_rt.ppp_state_bo);
    pvr_render_target_dataset_destroy(device->dummy_rt.rt_dataset);
 }

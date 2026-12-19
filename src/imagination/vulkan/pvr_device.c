@@ -42,6 +42,7 @@
 
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
+#include "pdsc/programs/pdsc_pixel_event.h"
 #include "pvr_bo.h"
 #include "vk_debug_utils.h"
 #include "pvr_buffer.h"
@@ -962,6 +963,35 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
       pds_upload_out->code_size = 0;
    }
 
+   return VK_SUCCESS;
+}
+
+VkResult pvr_gpu_upload_eot_pds(struct pvr_device *device,
+                                const struct pvr_suballoc_bo *usc,
+                                uint32_t usc_temps,
+                                uint32_t alignment,
+                                struct pvr_pds_upload *upload)
+{
+   pdsc_program *program = device->pdsc_precomp_programs.pixel_event_eor;
+   VkResult result =
+      pvr_gpu_upload_pds(device,
+                         pdsc_program_data(program),
+                         pdsc_program_data_size(program) / sizeof(uint32_t),
+                         alignment,
+                         NULL,
+                         0,
+                         0,
+                         alignment,
+                         upload);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pdsc_patch_pixel_event(program,
+                          usc_temps,
+                          usc->dev_addr.addr,
+                          0,
+                          NULL,
+                          pvr_bo_suballoc_get_map_addr(upload->pvr_bo));
    return VK_SUCCESS;
 }
 
