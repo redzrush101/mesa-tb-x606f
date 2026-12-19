@@ -804,13 +804,15 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
       nir_def *t11 = nir_channel(b, &raw->def, 12 + c);
 
       ge8320_swap(b, swap_u, &t00, &t10);
-      ge8320_swap(b, swap_u, &t01, &t11);
-      ge8320_swap(b, swap_v, &t00, &t01);
-      ge8320_swap(b, swap_v, &t10, &t11);
-
       nir_def *top = ge8320_mix(b, t00, t10, fx);
+
+      ge8320_swap(b, swap_u, &t01, &t11);
       nir_def *bottom = ge8320_mix(b, t01, t11, fx);
 
+      /* Both taps in a row always swap together on the V axis. Interpolate
+       * the same two horizontal tap pairs first, then swap their results.
+       */
+      ge8320_swap(b, swap_v, &top, &bottom);
       comps[c] = ge8320_mix(b, top, bottom, fy);
    }
 
