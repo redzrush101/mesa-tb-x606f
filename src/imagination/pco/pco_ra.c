@@ -87,36 +87,14 @@ static bool vec_has_repeated_ssas(pco_instr *vec)
    return false;
 }
 
-static void pco_extend_live_range(pco_ref origin,
-                                  pco_ref current_ref,
-                                  pco_instr *current_instr,
-                                  struct hash_table_u64 *overrides,
-                                  struct live_range *live_ranges)
-{
-   pco_foreach_instr_in_func_from (instr, current_instr) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (current_ref.val != psrc->val)
-            continue;
-
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            struct vec_override *override =
-               _mesa_hash_table_u64_search(overrides, pdest->val);
-
-            if (override) {
-               live_ranges[origin.val].end =
-                  MAX2(live_ranges[origin.val].end,
-                       live_ranges[override->ref.val].end);
-               break;
-            }
-
-            live_ranges[origin.val].end =
-               MAX2(live_ranges[origin.val].end, instr->index);
-         }
-
-         break;
-      }
-   }
-}
+/* A value selected from one vector can feed an instruction which writes
+ * into another coalesced vector. The former vector must also live through
+ * the latter's last use.
+ */
+struct comp_lifetime_dep {
+   unsigned other;
+   unsigned next;
+};
 
 typedef struct _pco_use {
    pco_instr *instr;
@@ -500,6 +478,53 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
    pco_index(func->parent_shader, false);
 }
 
+struct live_interval {
+   unsigned var;
+   struct live_range range;
+};
+
+static int compare_live_interval(const void *p, const void *q)
+{
+   const struct live_interval *a = p;
+   const struct live_interval *b = q;
+   if (a->range.start != b->range.start)
+      return a->range.start < b->range.start ? -1 : 1;
+
+   return (a->var > b->var) - (a->var < b->var);
+}
+
+/* Once ranges are sorted, a later start at or beyond this range's end
+ * also rules out all following ranges. A point range can still interfere
+ * when another value is live across it (for example a dead result write).
+ */
+static void add_live_range_interferences(struct ra_graph *graph,
+                                         const struct live_range *live_ranges,
+                                         unsigned num_vars)
+{
+   struct live_interval *intervals =
+      ralloc_array(graph, struct live_interval, num_vars);
+   unsigned count = 0;
+   for (unsigned i = 0; i < num_vars; ++i) {
+      if (live_ranges[i].start == ~0U)
+         continue;
+      assert(live_ranges[i].end != ~0U);
+      intervals[count++] = (struct live_interval){ i, live_ranges[i] };
+   }
+
+   qsort(intervals, count, sizeof(*intervals), compare_live_interval);
+   for (unsigned i = 0; i < count; ++i) {
+      const struct live_interval *a = &intervals[i];
+      for (unsigned j = i + 1; j < count; ++j) {
+         const struct live_interval *b = &intervals[j];
+         if (b->range.start >= a->range.end)
+            break;
+         if (a->range.start < b->range.end)
+            ra_add_node_interference(graph, a->var, b->var);
+      }
+   }
+   ralloc_free(intervals);
+}
+
 /**
  * \brief Performs register allocation on a function.
  *
@@ -600,6 +625,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   /* Track component writes whose source vector has its own live range.
+    * A zero head means untracked; ~0U ends a tracked dependency chain.
+    */
+   unsigned *comp_dep_head = NULL;
+   struct util_dynarray comp_deps;
+   util_dynarray_init(&comp_deps, ra_regs);
+
    /* Overrides for vector component uses. */
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
@@ -623,6 +655,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (vec_override) {
          src = vec_override->ref;
          offset += vec_override->offset;
+      } else {
+         if (!comp_dep_head)
+            comp_dep_head = rzalloc_array(ra_regs, unsigned, num_ssas);
+         comp_dep_head[dest.val] = ~0U;
       }
 
       struct vec_override *src_override =
@@ -685,13 +721,17 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       live_ranges[u].start = ~0U;
 
    pco_foreach_instr_in_func (instr, func) {
+      const struct vec_override *coalesced_dest = NULL;
       pco_foreach_instr_dest_ssa (pdest, instr) {
          pco_ref dest = *pdest;
          struct vec_override *override =
             _mesa_hash_table_u64_search(overrides, dest.val);
 
-         if (override)
+         if (override) {
+            if (!coalesced_dest)
+               coalesced_dest = override;
             dest = override->ref;
+         }
 
          live_ranges[dest.val].start =
             MIN2(live_ranges[dest.val].start, instr->index);
@@ -712,6 +752,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          pco_ref src = *psrc;
          struct vec_override *override =
             _mesa_hash_table_u64_search(overrides, src.val);
+
+         if (coalesced_dest && comp_dep_head && comp_dep_head[src.val]) {
+            struct comp_lifetime_dep dep = {
+               .other = coalesced_dest->ref.val,
+               .next = comp_dep_head[src.val],
+            };
+            util_dynarray_append(&comp_deps, dep);
+            comp_dep_head[src.val] =
+               util_dynarray_num_elements(&comp_deps, struct comp_lifetime_dep);
+         }
 
          if (override)
             src = override->ref;
@@ -792,8 +842,23 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
       }
 
-      pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
+      /* Ordinary reads were already accounted for when mapping the
+       * component to its vector. Apply additional extensions in the
+       * original component order, when their target lifetimes are known.
+       */
+      unsigned i = comp_dep_head[dest.val];
+      assert(i);
+      while (i != ~0U) {
+         const struct comp_lifetime_dep *dep =
+            util_dynarray_element(&comp_deps, struct comp_lifetime_dep, i - 1);
+         live_ranges[src_vec.val].end =
+            MAX2(live_ranges[src_vec.val].end, live_ranges[dep->other].end);
+         i = dep->next;
+      }
    }
+
+   util_dynarray_fini(&comp_deps);
+   ralloc_free(comp_dep_head);
 
    /* Extend lifetimes of vars in loops. */
    pco_foreach_loop_in_func (loop, func) {
@@ -827,17 +892,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
-   /* Build interference graph from overlapping live ranges. */
-   for (unsigned var0 = 0; var0 < num_vars; ++var0) {
-      for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
-         /* If the live ranges overlap, the register nodes interfere. */
-         if ((live_ranges[var0].start != ~0U && live_ranges[var1].end != ~0U) &&
-             !(live_ranges[var0].start >= live_ranges[var1].end ||
-               live_ranges[var1].start >= live_ranges[var0].end)) {
-            ra_add_node_interference(ra_graph, var0, var1);
-         }
-      }
-   }
+   add_live_range_interferences(ra_graph, live_ranges, num_vars);
 
    pco_foreach_instr_in_func_rev (vec, func) {
       if (vec->op != PCO_OP_VEC)
