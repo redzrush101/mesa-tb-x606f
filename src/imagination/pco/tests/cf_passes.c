@@ -138,11 +138,64 @@ test_else_only(bool predicated)
    ralloc_free(shader);
 }
 
+static void
+test_hw_comp_if_use(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_COMPUTE };
+   pco_shader *shader = pco_shader_create(NULL, &nir, NULL);
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *entry = make_block(func, &func->cf_node, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(entry));
+
+   pco_ref input = pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 2);
+   pco_ref cond = pco_ref_new_ssa32(func);
+   pco_ref part = pco_ref_new_ssa32(func);
+   pco_comp(&b, cond, input, pco_ref_val16(1));
+   pco_comp(&b, part, cond, pco_ref_val16(0));
+   pco_instr *read = pco_mbyp(&b, pco_ref_new_vreg(func), pco_ref_neg(part));
+
+   add_if(func, cond, pco_ref_new_vreg(func));
+
+   CHECK(pco_opt(shader));
+   CHECK(ssa_defined(func, cond) && !ssa_defined(func, part));
+   CHECK(pco_refs_are_equal(
+      read->src[0], pco_ref_neg(pco_ref_hwreg(9, PCO_REG_CLASS_TEMP)), false));
+
+   ralloc_free(shader);
+}
+
+static void
+test_modifier_use_order(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_COMPUTE };
+   pco_shader *shader = pco_shader_create(NULL, &nir, NULL);
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *entry = make_block(func, &func->cf_node, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(entry));
+
+   pco_ref base_a = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref base_b = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref neg = pco_ref_new_ssa32(func);
+   pco_ref floor = pco_ref_new_ssa32(func);
+   pco_fneg(&b, neg, base_a);
+   pco_fflr(&b, floor, base_b);
+   pco_instr *use = pco_fadd(&b, pco_ref_new_ssa32(func), neg, floor);
+
+   CHECK(pco_opt(shader));
+   /* Both modifiers compete for src0. The later definition wins. */
+   CHECK(pco_refs_are_equal(use->src[0], pco_ref_flr(base_b), false));
+   CHECK(use->src[1].val == neg.val && pco_ref_is_ssa(use->src[1]));
+
+   ralloc_free(shader);
+}
+
 int
 main(void)
 {
    test_if_uses();
    test_else_only(true);
    test_else_only(false);
+   test_modifier_use_order();
+   test_hw_comp_if_use();
    return EXIT_SUCCESS;
 }

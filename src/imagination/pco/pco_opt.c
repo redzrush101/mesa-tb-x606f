@@ -33,95 +33,106 @@ struct pco_opt_ctx {
    struct util_dynarray mods;
 };
 
-/**
- * \brief Prepares modifiers and their users for propagation.
- *
- * Instructions with commutative sources may use a modifier in the source which
- * can't have said modifier applied to it, e.g. fadd can have {abs,neg,flr} set
- * in src0, but src1 only supports abs.
- *
- * \param[in,out] shader PCO shader.
- * \param[in,out] ctx Shared optimization context.
- * \return True if any instructions were modified.
+struct prep_mod {
+   unsigned order;
+   enum pco_op op;
+};
+
+static bool
+prep_mod_use(pco_instr *instr, enum pco_op op, unsigned src)
+{
+   const unsigned other = 1 - src;
+   bool can_apply, can_swap;
+
+   switch (op) {
+   case PCO_OP_FNEG:
+      can_apply = pco_instr_src_has_neg(instr, src);
+      can_swap = pco_instr_src_has_neg(instr, other);
+      break;
+
+   case PCO_OP_FABS:
+      can_apply = pco_instr_src_has_abs(instr, src);
+      can_swap = pco_instr_src_has_abs(instr, other);
+      break;
+
+   case PCO_OP_FFLR:
+      can_apply = pco_instr_src_has_flr(instr, src);
+      can_swap = pco_instr_src_has_flr(instr, other);
+      break;
+
+   default:
+      UNREACHABLE("");
+   }
+
+   if (can_apply || !can_swap)
+      return false;
+
+   pco_ref tmp = instr->src[src];
+   instr->src[src] = instr->src[other];
+   instr->src[other] = tmp;
+   return true;
+}
+
+/* Place modifiers on compatible operands of commutative instructions.
+ * Apply competing modifiers in definition order, as with a forward
+ * walk over the modifier definitions and their consumers.
  */
-static inline bool pco_opt_prep_mods(pco_shader *shader,
-                                     struct pco_opt_ctx *ctx)
+static bool
+prep_mod_consumers(pco_func *func, const struct prep_mod *mods)
+{
+   bool progress = false;
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL)
+         continue;
+
+      assert(instr->num_srcs == 2);
+      const struct prep_mod *match[2];
+      for (unsigned s = 0; s < 2; ++s) {
+         pco_ref src = instr->src[s];
+         match[s] = pco_ref_is_ssa(src) && mods[src.val].order
+                       ? &mods[src.val] : NULL;
+      }
+
+      if (match[0] == match[1])
+         continue;
+
+      unsigned first = 0;
+      if (!match[0] || (match[1] && match[1]->order < match[0]->order))
+         first = 1;
+      bool swapped = prep_mod_use(instr, match[first]->op, first);
+      progress |= swapped;
+
+      unsigned second = 1 - first;
+      if (match[second])
+         progress |= prep_mod_use(instr, match[second]->op,
+                                  swapped ? first : second);
+   }
+
+   return progress;
+}
+
+static bool pco_opt_prep_mods(pco_shader *shader, struct pco_opt_ctx *ctx)
 {
    bool progress = false;
 
    util_dynarray_init(&ctx->mods, ctx->mem_ctx);
 
-   /* TODO: support for more modifiers/ops. */
-   /* TODO: support cases where > 1 modifier can be applied (e.g. .abs.neg),
-    * and where modifiers might need to be applied on more than one source.
-    */
    pco_foreach_func_in_shader (func, shader) {
+      struct prep_mod *mods = NULL;
+      unsigned order = 0;
+
       pco_foreach_instr_in_func_safe (mod, func) {
          if (mod->op != PCO_OP_FNEG && mod->op != PCO_OP_FABS &&
              mod->op != PCO_OP_FFLR)
             continue;
 
-         pco_foreach_instr_in_func_from (instr, mod) {
-            if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL)
-               continue;
-
-            pco_ref *match_src = NULL;
-            pco_ref *other_src = NULL;
-            pco_foreach_instr_src (psrc, instr) {
-               if (!pco_ref_is_ssa(*psrc) || psrc->val != mod->dest[0].val)
-                  other_src = psrc;
-               else
-                  match_src = psrc;
-            }
-
-            /* Instruction doesn't use the mod. */
-            if (!match_src)
-               continue;
-
-            /* Mod used in *both* sources; swapping would do nothing. */
-            if (!other_src)
-               continue;
-
-            unsigned match_src_index = match_src - instr->src;
-            unsigned other_src_index = other_src - instr->src;
-
-            bool match_has_mod = false;
-            bool other_has_mod = false;
-
-            switch (mod->op) {
-            case PCO_OP_FNEG:
-               match_has_mod = pco_instr_src_has_neg(instr, match_src_index);
-               other_has_mod = pco_instr_src_has_neg(instr, other_src_index);
-               break;
-
-            case PCO_OP_FABS:
-               match_has_mod = pco_instr_src_has_abs(instr, match_src_index);
-               other_has_mod = pco_instr_src_has_abs(instr, other_src_index);
-               break;
-
-            case PCO_OP_FFLR:
-               match_has_mod = pco_instr_src_has_flr(instr, match_src_index);
-               other_has_mod = pco_instr_src_has_flr(instr, other_src_index);
-               break;
-
-            default:
-               UNREACHABLE("");
-            }
-
-            /* Source can already have the mod set. */
-            if (match_has_mod)
-               continue;
-
-            /* Other source can't have the mod set either. */
-            if (!other_has_mod)
-               continue;
-
-            /* Swap the sources. */
-            pco_ref tmp = *match_src;
-            *match_src = *other_src;
-            *other_src = tmp;
-
-            progress = true;
+         if (pco_ref_is_ssa(mod->dest[0])) {
+            if (!mods)
+               mods = rzalloc_array(ctx->mem_ctx, struct prep_mod,
+                                    func->next_ssa);
+            mods[mod->dest[0].val] =
+               (struct prep_mod){ .order = ++order, .op = mod->op };
          }
 
          /* Rewrite the mod op to a mov. */
@@ -149,6 +160,11 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
          pco_instr_delete(mod);
 
          progress = true;
+      }
+
+      if (mods) {
+         progress |= prep_mod_consumers(func, mods);
+         ralloc_free(mods);
       }
    }
 
@@ -472,74 +488,63 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
    return progress;
 }
 
-/**
- * \brief Tries to propagate a comp instruction referencing hw registers.
- *
- * \param[in] src Source to match for replacement.
- * \param[in] repl Replacement hw register reference.
- * \param[in] from Instruction to try and propagate from.
- * \return True if propagation was successful.
+/* Propagate hardware components in SSA definition order. Once a COMP
+ * finds a physical source, its later users can read that component
+ * directly, including another COMP which reads this result.
  */
-static inline bool try_prop_hw_comp(pco_ref src, pco_ref repl, pco_instr *from)
+static bool pco_opt_prop_hw_comps(pco_shader *shader)
 {
    bool progress = false;
 
-   pco_foreach_instr_in_func_from (instr, from) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (psrc->val != src.val)
-            continue;
-
-         /* Propagate the source. */
-         pco_ref _repl = repl;
-         if (psrc->flr)
-            _repl = pco_ref_flr(_repl);
-         else if (psrc->abs)
-            _repl = pco_ref_abs(_repl);
-
-         _repl.neg ^= psrc->neg;
-
-         /* TODO: types? */
-         *psrc = _repl;
-
-         progress = true;
-      }
-   }
-
-   return progress;
-}
-
-/**
- * \brief Pass to propagate comp instructions referencing hw registers.
- *
- * \param[in,out] shader PCO shader.
- * \return True if any hw reg propagations were performed.
- */
-static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
-{
-   bool progress = false;
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func_safe (instr, func) {
-         if (instr->op != PCO_OP_COMP)
-            continue;
+      pco_ref *replacements = NULL;
+      BITSET_WORD *conditions = NULL;
 
-         pco_ref vec_src = instr->src[0];
-         if (pco_ref_is_ssa(vec_src))
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (replacements) {
+            pco_foreach_instr_src_ssa (src, instr) {
+               pco_ref repl = replacements[src->val];
+               if (pco_ref_is_null(repl))
+                  continue;
+
+               if (src->flr)
+                  repl = pco_ref_flr(repl);
+               else if (src->abs)
+                  repl = pco_ref_abs(repl);
+               repl.neg ^= src->neg;
+               *src = repl;
+            }
+         }
+
+         if (instr->op != PCO_OP_COMP || pco_ref_is_ssa(instr->src[0]))
             continue;
 
          pco_ref dest = instr->dest[0];
          assert(pco_ref_is_ssa(dest));
 
+         if (!replacements) {
+            replacements = rzalloc_array(func, pco_ref, func->next_ssa);
+            conditions = rzalloc_array(replacements, BITSET_WORD,
+                                       BITSET_WORDS(func->next_ssa));
+            pco_foreach_ssa_if_in_func (pif, func)
+               BITSET_SET(conditions, pif->cond.val);
+         }
+
          unsigned offset = pco_ref_get_imm(instr->src[1]);
+         pco_ref repl = pco_ref_offset(pco_ref_chans(instr->src[0], 1), offset);
+         replacements[dest.val] = repl;
 
-         /* Construct a replacement scalar reference. */
-         pco_ref repl = vec_src;
-         repl = pco_ref_chans(repl, 1);
-         repl = pco_ref_offset(repl, offset);
-
-         progress |= try_prop_hw_comp(dest, repl, instr);
+         /* Keep a definition for a structured if condition. */
+         if (BITSET_TEST(conditions, dest.val)) {
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_before_instr(instr));
+            pco_mov(&b, dest, repl);
+         }
 
          pco_instr_delete(instr);
+         progress = true;
       }
+      ralloc_free(replacements);
    }
 
    return progress;
