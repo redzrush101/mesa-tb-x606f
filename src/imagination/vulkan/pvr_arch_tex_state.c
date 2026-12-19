@@ -26,6 +26,7 @@
 
 #include "hwdef/rogue_hw_defs.h"
 #include "pco/pco_common.h"
+#include "pco/pco_data.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
@@ -109,6 +110,61 @@ static uint32_t setup_pck_info(VkFormat vk_format)
       pck_info |= PVR_PCK_INFO_UNORM_BIT;
 
    return pck_info;
+}
+
+static uint32_t setup_ge8320_tex_meta(const struct pvr_device_info *dev_info,
+                                      const struct pvr_image_descriptor *state)
+{
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 word0;
+   struct ROGUE_TEXSTATE_IMAGE_WORD1 word1 = {0};
+   struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 stride_word1 = {0};
+   uint32_t meta = 0;
+   bool snorm_format;
+   bool border;
+
+   if (!PVR_HAS_FEATURE(dev_info, sampler_snorm_raw_filter) &&
+       !PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta))
+      return 0;
+
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(&state->words[0], &word0);
+   if (word0.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE)
+      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&state->words[1],
+                                               &stride_word1);
+   else
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(&state->words[1], &word1);
+
+   /* The shader condition has always read the border bit from descriptor bit
+    * 58, including for STRIDE images where it is reserved and zero. */
+   border = (state->words[1] >> 58) & 1;
+
+   snorm_format = word0.texformat == ROGUE_TEXSTATE_FORMAT_S8 ||
+                  word0.texformat == ROGUE_TEXSTATE_FORMAT_S8S8 ||
+                  word0.texformat == ROGUE_TEXSTATE_FORMAT_S8S8S8S8 ||
+                  word0.texformat == ROGUE_TEXSTATE_FORMAT_S16 ||
+                  word0.texformat == ROGUE_TEXSTATE_FORMAT_S16S16 ||
+                  word0.texformat == ROGUE_TEXSTATE_FORMAT_S16S16S16S16;
+   if (snorm_format)
+      meta |= PCO_IMAGE_PCK_SNORM_FORMAT;
+   if (word0.textype == ROGUE_TEXSTATE_TEXTYPE_2D)
+      meta |= PCO_IMAGE_PCK_TEXTYPE_2D;
+   if (word0.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE)
+      meta |= PCO_IMAGE_PCK_TEXTYPE_STRIDE;
+   if (word0.smpcnt == 0)
+      meta |= PCO_IMAGE_PCK_SMPCNT_ZERO;
+   if ((word0.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE
+           ? stride_word1.num_mip_levels
+           : word1.num_mip_levels) == 1)
+      meta |= PCO_IMAGE_PCK_SINGLE_MIP;
+   if (!border)
+      meta |= PCO_IMAGE_PCK_NO_BORDER;
+   if ((uint32_t)word0.texformat ==
+       (uint32_t)ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA) {
+      meta |= PCO_IMAGE_PCK_ETC2_RGB8A1;
+   }
+   if ((meta & (PCO_IMAGE_PCK_SNORM_FORMAT | PCO_IMAGE_PCK_ETC2_RGB8A1)) != 0)
+      meta |= PCO_GE8320_TEX_FIXUP;
+
+   return meta;
 }
 
 VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
@@ -321,7 +377,9 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    state->meta[PCO_IMAGE_META_LAYER_SIZE] = info->layer_size;
    state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = info->buffer_elems;
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
-   state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
+   state->meta[PCO_IMAGE_META_PCK_INFO] =
+      setup_pck_info(info->format) |
+      setup_ge8320_tex_meta(dev_info, state);
 
    /* Cube sampling views also carry the 2D image state of a single face.
     * The compiler uses it to emulate VK_EXT_non_seamless_cube_map on cores

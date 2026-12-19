@@ -242,6 +242,57 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }
 
+   /* Cache the GE8320 workaround eligibility predicates in the sampler meta
+    * word so shaders don't have to decode the full descriptor per fragment.
+    */
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 hw_word0;
+   uint32_t meta = sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP];
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0],
+                                       &hw_word0);
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_snorm_raw_filter)) {
+      bool normalized = !hw_word0.non_normalized_coords;
+      bool addr_u_ok = hw_word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_REPEAT ||
+                       hw_word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_FLIP ||
+                       hw_word0.addrmode_u ==
+                          ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      bool addr_v_ok = hw_word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_REPEAT ||
+                       hw_word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_FLIP ||
+                       hw_word0.addrmode_v ==
+                          ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+
+      if (normalized)
+         meta |= PCO_SAMPLER_NORMALIZED;
+      if (hw_word0.anisoctl == ROGUE_TEXSTATE_ANISOCTL_DISABLED &&
+          hw_word0.magfilter == ROGUE_TEXSTATE_FILTER_LINEAR &&
+          hw_word0.minfilter == ROGUE_TEXSTATE_FILTER_LINEAR &&
+          (normalized ? addr_u_ok && addr_v_ok
+                      : hw_word0.addrmode_u ==
+                              ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE &&
+                           hw_word0.addrmode_v ==
+                              ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE))
+         meta |= PCO_SAMPLER_SNORM_RAW_FILTER;
+   }
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, sampler_etc2_border_meta)) {
+      if ((meta & PCO_SAMPLER_BORDER_PUNCHTHROUGH) &&
+          (hw_word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER ||
+           hw_word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER) &&
+          hw_word0.anisoctl == ROGUE_TEXSTATE_ANISOCTL_DISABLED &&
+          hw_word0.magfilter == hw_word0.minfilter)
+         meta |= PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK;
+      if (!hw_word0.mipfilter)
+         meta |= PCO_SAMPLER_MIPFILTER_POINT;
+      if (hw_word0.maxlod < 32)
+         meta |= PCO_SAMPLER_MAXLOD_LT_HALF;
+   }
+
+   if (meta & (PCO_SAMPLER_SNORM_RAW_FILTER |
+               PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK))
+      meta |= PCO_GE8320_TEX_FIXUP;
+
+   sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] = meta;
+
 #ifndef NDEBUG
    /* YUV plane addresses are stored in the sampler on rogue. We need to add
     * them whilst writing descriptor sets. We assert here that none of the
@@ -258,8 +309,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    /* Setup gather sampler. */
 
-   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
-   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0], &word0);
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0 = hw_word0;
    word0.mipfilter = false;
    word0.minfilter = ROGUE_TEXSTATE_FILTER_LINEAR;
    word0.magfilter = ROGUE_TEXSTATE_FILTER_LINEAR;

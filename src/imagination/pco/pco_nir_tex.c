@@ -503,18 +503,6 @@ ge8320_max_lod(nir_builder *b, nir_def *smp_state)
                   nir_ishl_imm(b, nir_iand_imm(b, word1, 0x1), 9));
 }
 
-static nir_def *
-ge8320_any_of(nir_builder *b, nir_def *value, const unsigned *set,
-              unsigned count)
-{
-   nir_def *result = nir_imm_bool(b, false);
-
-   for (unsigned u = 0; u < count; u++)
-      result = nir_ior(b, result, nir_ieq_imm(b, value, set[u]));
-
-   return result;
-}
-
 /* The mirrored-repeat footprint order is reversed only on NPOT axes using
  * ROGUE_TEXSTATE_ADDRMODE_FLIP. */
 static nir_def *
@@ -688,85 +676,46 @@ lower_tex_gather(nir_builder *b,
    return result;
 }
 
+static inline nir_def *
+meta_has(nir_builder *b, nir_def *meta, unsigned bit)
+{
+   return nir_ine_imm(b, nir_iand_imm(b, meta, bit), 0);
+}
+
+static nir_def *
+ge8320_any_workaround_cond(nir_builder *b, nir_def *tex_meta, nir_def *smp_meta)
+{
+   nir_def *img = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+
+   return meta_has(b, nir_iand(b, img, smp_meta), PCO_GE8320_TEX_FIXUP);
+}
+
 /* GE8320 SNORM filtered-lookup reconstruction: raw-tap mode returns exact
  * point-converted texels, so the scoped case below reconstructs the bilinear
  * result from four tap-major raw taps.  REPEAT/CLAMP_TO_EDGE wrap exactly;
  * MIRRORED_REPEAT exchanges the odd-period NPOT taps (see adjust_ge8320_gather).
  * CLAMP_TO_BORDER and MIRROR_CLAMP_TO_EDGE stay on the native path.  The native
  * lookup stays outside the divergent branch so implicit derivatives are safe.
+ *
+ * The format/filter/address/mip eligibility is precomputed in the image and
+ * sampler metadata words so the common path only tests two cached flags.
  */
 static nir_def *
-ge8320_snorm_raw_cond(nir_builder *b, nir_def *tex_state, nir_def *smp_state)
+ge8320_snorm_raw_cond(nir_builder *b, nir_def *tex_meta, nir_def *smp_meta)
 {
-   static const unsigned snorm_formats[] = {
-      ROGUE_TEXSTATE_FORMAT_S8, ROGUE_TEXSTATE_FORMAT_S8S8,
-      ROGUE_TEXSTATE_FORMAT_S8S8S8S8, ROGUE_TEXSTATE_FORMAT_S16,
-      ROGUE_TEXSTATE_FORMAT_S16S16, ROGUE_TEXSTATE_FORMAT_S16S16S16S16,
-   };
-   static const unsigned normalized_addrmodes[] = {
-      ROGUE_TEXSTATE_ADDRMODE_REPEAT, ROGUE_TEXSTATE_ADDRMODE_FLIP,
-      ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE,
-   };
-   nir_def *word0 = nir_channel(b, tex_state, 0);
-   nir_def *word1 = nir_channel(b, tex_state, 1);
-   nir_def *word3 = nir_channel(b, tex_state, 3);
-   nir_def *format = ge8320_tex_format(b, tex_state);
-   nir_def *textype = nir_iand_imm(b, word0, 0x7);
-   /* ROGUE_TEXSTATE_IMAGE_WORD0.smpcnt is at bits 62..63. */
-   nir_def *smpcnt = nir_ubitfield_extract_imm(b, word1, 30, 2);
-   nir_def *mipcnt = ge8320_mip_count(b, tex_state);
-   /* ROGUE_TEXSTATE_IMAGE_WORD1.border is bit 58, i.e. bit 26 of word3. */
-   nir_def *border = nir_ubitfield_extract_imm(b, word3, 26, 1);
-   nir_def *anisoctl =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ANISOCTL, 3);
-   nir_def *magfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MAGFILTER, 2);
-   nir_def *minfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MINFILTER, 2);
-   nir_def *addr_u =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_U, 3);
-   nir_def *addr_v =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_V, 3);
-   nir_def *normalized = ge8320_smp_normalized(b, smp_state);
-   nir_def *addr_ok;
+   nir_def *img = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+   /* Normalized linear images have a different raw-tap footprint. */
+   nir_def *textype_ok = nir_ior(
+      b, meta_has(b, img, PCO_IMAGE_PCK_TEXTYPE_2D),
+      nir_iand(b, meta_has(b, img, PCO_IMAGE_PCK_TEXTYPE_STRIDE),
+                  nir_inot(b, meta_has(b, smp_meta, PCO_SAMPLER_NORMALIZED))));
+   nir_def *cond = meta_has(b, img, PCO_IMAGE_PCK_SNORM_FORMAT);
 
-   /* Unnormalized coordinates are only valid with CLAMP_TO_EDGE (or
-    * CLAMP_TO_BORDER, which stays native), so only that mode is accepted
-    * there. */
-   addr_ok = nir_bcsel(
-      b, normalized,
-      nir_iand(b, ge8320_any_of(b, addr_u, normalized_addrmodes,
-                                ARRAY_SIZE(normalized_addrmodes)),
-               ge8320_any_of(b, addr_v, normalized_addrmodes,
-                             ARRAY_SIZE(normalized_addrmodes))),
-      nir_iand(b,
-               nir_ieq_imm(b, addr_u, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE),
-               nir_ieq_imm(b, addr_v,
-                           ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE)));
-
-   nir_def *cond =
-      ge8320_any_of(b, format, snorm_formats, ARRAY_SIZE(snorm_formats));
-   /* Twiddled (optimal) 2D images reconstruct exactly.  Linear (STRIDE)
-    * images only do so with unnormalized coordinates: measured normalized
-    * raw lookups on STRIDE read a different footprint, so those stay on the
-    * native path. */
-   nir_def *textype_ok =
-      nir_ior(b,
-              nir_ieq_imm(b, textype, ROGUE_TEXSTATE_TEXTYPE_2D),
-              nir_iand(b,
-                       nir_ieq_imm(b, textype,
-                                   ROGUE_TEXSTATE_TEXTYPE_STRIDE),
-                       nir_ieq_imm(b, normalized, 0)));
+   cond = nir_iand(b, cond, meta_has(b, img, PCO_IMAGE_PCK_SMPCNT_ZERO));
+   cond = nir_iand(b, cond, meta_has(b, img, PCO_IMAGE_PCK_SINGLE_MIP));
+   cond = nir_iand(b, cond, meta_has(b, img, PCO_IMAGE_PCK_NO_BORDER));
    cond = nir_iand(b, cond, textype_ok);
-   cond = nir_iand(b, cond, nir_ieq_imm(b, smpcnt, 0));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, mipcnt, 1));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, border, 0));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, anisoctl, 0));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, magfilter,
-                                        ROGUE_TEXSTATE_FILTER_LINEAR));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, minfilter,
-                                        ROGUE_TEXSTATE_FILTER_LINEAR));
-   cond = nir_iand(b, cond, addr_ok);
+   cond = nir_iand(b, cond, meta_has(b, smp_meta, PCO_SAMPLER_SNORM_RAW_FILTER));
 
    return cond;
 }
@@ -873,49 +822,21 @@ ge8320_lower_snorm_raw(nir_builder *b, pco_smp_params *params, nir_def *coords,
  * tap weight and add the missing swizzled RGB contribution after the sample.
  */
 static nir_def *
-ge8320_punchthrough_border_cond(nir_builder *b, nir_def *tex_state,
-                                nir_def *smp_state, bool has_explicit_lod)
+ge8320_punchthrough_border_cond(nir_builder *b, nir_def *tex_meta,
+                                nir_def *smp_meta, bool has_explicit_lod)
 {
-   nir_def *addr_u =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_U, 3);
-   nir_def *addr_v =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ADDRMODE_V, 3);
-   nir_def *magfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MAGFILTER, 2);
-   nir_def *minfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MINFILTER, 2);
-   nir_def *anisoctl =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_ANISOCTL, 3);
-   nir_def *mipfilter =
-      ge8320_smp_field(b, smp_state, GE8320_SMP_MIPFILTER, 1);
-   nir_def *mipcnt = ge8320_mip_count(b, tex_state);
-   nir_def *format = ge8320_tex_format(b, tex_state);
-   nir_def *cond = nir_ieq_imm(
-      b, format, ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA);
+   nir_def *img = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+   nir_def *single_mip = meta_has(b, img, PCO_IMAGE_PCK_SINGLE_MIP);
+   nir_def *cond = nir_iand(b,
+      meta_has(b, img, PCO_IMAGE_PCK_ETC2_RGB8A1),
+      meta_has(b, smp_meta, PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK));
 
-   cond = nir_iand(
-      b, cond,
-      nir_ior(
-         b,
-         nir_ieq_imm(b, addr_u, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER),
-         nir_ieq_imm(b, addr_v, ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)));
-   cond = nir_iand(b, cond, nir_ieq_imm(b, anisoctl, 0));
-   cond = nir_iand(b, cond, nir_ieq(b, magfilter, minfilter));
-   cond = nir_iand(
-      b, cond,
-      nir_ior(b, nir_ieq_imm(b, mipfilter, 0),
-              nir_ieq_imm(b, mipcnt, 1)));
-
-   if (!has_explicit_lod) {
-      nir_def *maxlod = ge8320_max_lod(b, smp_state);
-
-      /* The implicit-LOD path uses the base mip dimensions.  Restrict it to
-       * samplers whose clamped LOD can only select the base mip level. */
-      cond = nir_iand(
-         b, cond,
-         nir_ior(b, nir_ieq_imm(b, mipcnt, 1),
-                 nir_ilt_imm(b, maxlod, 32 /* 0.5 in 4.6 */)));
-   }
+   cond = nir_iand(b, cond,
+      nir_ior(b, meta_has(b, smp_meta, PCO_SAMPLER_MIPFILTER_POINT), single_mip));
+   if (!has_explicit_lod)
+      cond = nir_iand(b, cond,
+         nir_ior(b, single_mip,
+                 meta_has(b, smp_meta, PCO_SAMPLER_MAXLOD_LT_HALF)));
 
    return cond;
 }
@@ -1393,7 +1314,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
                              .flags = tex->op == nir_texop_tg4);
-
    params.tex_state = tex_state;
    params.smp_state = smp_state;
 
@@ -1605,7 +1525,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    /* Compile-time eligibility for the GE8320 SNORM raw-tap reconstruction.
     * The format/filter/address/mip half of the condition is evaluated at
-    * runtime by ge8320_snorm_raw_cond() from the descriptor words. */
+    * runtime from the precomputed image/sampler metadata bits. */
    bool ge8320_snorm_raw =
       PVR_HAS_FEATURE(dev_info, sampler_snorm_raw_filter) &&
       (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
@@ -1637,20 +1557,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.sample_components = tex->def.num_components;
       smp = pco_emit_nir_smp(b, &params);
       result = &smp->def;
-
-      if (ge8320_snorm_raw) {
-         nir_def *cond =
-            ge8320_snorm_raw_cond(b, tex_state, smp_state);
-         nir_if *nif = nir_push_if(b, cond);
-         nir_def *raw =
-            ge8320_lower_snorm_raw(b, &params, ge8320_2d_coords, data,
-                                   tex_state, smp_state,
-                                   (enum gl_access_qualifier)tex->backend_flags);
-
-         raw = nir_trim_vector(b, raw, tex->def.num_components);
-         nir_pop_if(b, nif);
-         result = nir_if_phi(b, raw, result);
-      }
       break;
 
    case nir_texop_tg4: {
@@ -1741,32 +1647,48 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       !use_int_coords &&
       !params.proj && !params.offset && !params.ms_index;
 
-   if (ge8320_punchthrough_border) {
-      nir_def *cond = ge8320_punchthrough_border_cond(
-         b, tex_state, smp_state, params.lod_replace != NULL);
+   if (ge8320_snorm_raw || ge8320_punchthrough_border) {
+      nir_def *smp_meta = nir_load_smp_meta_pco(
+         b, 1, smp_elem,
+         .desc_set = smp_desc_set,
+         .binding = smp_binding,
+         .component = PCO_SAMPLER_META_COMPARE_OP);
+      nir_if *fixup_if = nir_push_if(
+         b, ge8320_any_workaround_cond(b, tex_meta, smp_meta));
+      nir_def *fixup_result = result;
 
-      nir_if *outer_if = nir_push_if(b, cond);
-      nir_def *meta =
-         nir_load_smp_meta_pco(b, 3, smp_elem,
-                               .desc_set = smp_desc_set,
-                               .binding = smp_binding,
-                               .component = PCO_SAMPLER_META_BORDER_R);
-      nir_def *flags = nir_load_smp_meta_pco(b, 1, smp_elem,
-                                              .desc_set = smp_desc_set,
-                                              .binding = smp_binding,
-                                              .component = PCO_SAMPLER_META_COMPARE_OP);
+      if (ge8320_snorm_raw) {
+         nir_def *cond = ge8320_snorm_raw_cond(b, tex_meta, smp_meta);
+         nir_if *nif = nir_push_if(b, cond);
+         nir_def *raw =
+            ge8320_lower_snorm_raw(b, &params, ge8320_2d_coords, data,
+                                   tex_state, smp_state,
+                                   (enum gl_access_qualifier)tex->backend_flags);
 
-      nir_if *meta_if = nir_push_if(b, nir_ine_imm(b,
-         nir_iand_imm(b, flags, PCO_SAMPLER_BORDER_PUNCHTHROUGH), 0));
-      nir_def *corrected = ge8320_lower_punchthrough_border(
-         b, result, &params, ge8320_border_coords, tex_state, smp_state, meta,
-         data);
+         raw = nir_trim_vector(b, raw, tex->def.num_components);
+         nir_pop_if(b, nif);
+         fixup_result = nir_if_phi(b, raw, fixup_result);
+      }
 
-      nir_pop_if(b, meta_if);
-      nir_def *inside_result = nir_if_phi(b, corrected, result);
+      if (ge8320_punchthrough_border) {
+         nir_def *cond = ge8320_punchthrough_border_cond(
+            b, tex_meta, smp_meta, params.lod_replace != NULL);
+         nir_if *pif = nir_push_if(b, cond);
+         nir_def *meta =
+            nir_load_smp_meta_pco(b, 3, smp_elem,
+                                  .desc_set = smp_desc_set,
+                                  .binding = smp_binding,
+                                  .component = PCO_SAMPLER_META_BORDER_R);
+         nir_def *corrected = ge8320_lower_punchthrough_border(
+            b, fixup_result, &params, ge8320_border_coords, tex_state,
+            smp_state, meta, data);
 
-      nir_pop_if(b, outer_if);
-      result = nir_if_phi(b, inside_result, result);
+         nir_pop_if(b, pif);
+         fixup_result = nir_if_phi(b, corrected, fixup_result);
+      }
+
+      nir_pop_if(b, fixup_if);
+      result = nir_if_phi(b, fixup_result, result);
    }
 
    if (tex->is_shadow) {

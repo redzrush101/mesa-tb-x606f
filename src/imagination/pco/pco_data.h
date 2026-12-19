@@ -161,11 +161,34 @@ enum pco_sampler_meta {
 
 /* Compare op in bits 0..2, gather and filtered punchthrough flags in bits
  * 3 and 4, and quantized border alpha in bits 8..15.
+ *
+ * The remaining sampler and image metadata bits cache the GE8320
+ * workaround eligibility predicates so shaders can test one bit instead of
+ * decoding the full texture/sampler descriptor state per fragment.
  */
 #define PCO_SAMPLER_COMPARE_MASK 0x7u
 #define PCO_SAMPLER_BORDER_GATHER (1u << 3)
 #define PCO_SAMPLER_BORDER_PUNCHTHROUGH (1u << 4)
 #define PCO_SAMPLER_BORDER_ALPHA_SHIFT 8
+
+#define PCO_SAMPLER_SNORM_RAW_FILTER (1u << 16)
+#define PCO_SAMPLER_NORMALIZED (1u << 17)
+#define PCO_SAMPLER_PUNCHTHROUGH_BORDER_OK (1u << 18)
+#define PCO_SAMPLER_MIPFILTER_POINT (1u << 19)
+#define PCO_SAMPLER_MAXLOD_LT_HALF (1u << 20)
+
+/* Image metadata PCK_INFO bits 9..15. */
+#define PCO_IMAGE_PCK_SNORM_FORMAT (1u << 9)
+#define PCO_IMAGE_PCK_TEXTYPE_2D (1u << 10)
+#define PCO_IMAGE_PCK_TEXTYPE_STRIDE (1u << 11)
+#define PCO_IMAGE_PCK_SMPCNT_ZERO (1u << 12)
+#define PCO_IMAGE_PCK_SINGLE_MIP (1u << 13)
+#define PCO_IMAGE_PCK_NO_BORDER (1u << 14)
+#define PCO_IMAGE_PCK_ETC2_RGB8A1 (1u << 15)
+
+/* Shared by the sampler compare and image packing words so the shader can
+ * test both descriptors with one AND. */
+#define PCO_GE8320_TEX_FIXUP (1u << 21)
 
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
