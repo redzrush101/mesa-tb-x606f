@@ -1048,24 +1048,25 @@ static VkResult pvr_load_op_state_data_create_and_upload(
 {
    for (uint32_t i = 0; i < load_op_state->load_op_count; i++) {
       const struct pvr_load_op *load_op = &load_op_state->load_ops[i];
-      const uint32_t view_index = load_op->view_indices[0];
-      uint64_t *normal = view_state->view[view_index].pds_bgnd_reg_values;
-      uint64_t *partial = view_state->view[view_index].pr_pds_bgnd_reg_values;
-      struct pvr_pds_upload program;
+      u_foreach_bit (view_index, load_op->view_mask) {
+         uint64_t *normal = view_state->view[view_index].pds_bgnd_reg_values;
+         uint64_t *partial = view_state->view[view_index].pr_pds_bgnd_reg_values;
+         struct pvr_pds_upload program;
 
-      VkResult result = pvr_load_op_data_create_and_upload(cmd_buffer,
-                                                           load_op,
-                                                           view_index,
-                                                           &program);
-      if (result != VK_SUCCESS)
-         return result;
+         VkResult result = pvr_load_op_data_create_and_upload(cmd_buffer,
+                                                              load_op,
+                                                              view_index,
+                                                              &program);
+         if (result != VK_SUCCESS)
+            return result;
 
-      pvr_pds_bgnd_pack_state(cmd_buffer, load_op, &program, normal);
+         pvr_pds_bgnd_pack_state(cmd_buffer, load_op, &program, normal);
 
-      /* Both kicks use the same immutable texture and clear data for this
-       * view. A scratch-buffer barrier load uses its own path.
-       */
-      typed_memcpy(partial, normal, ROGUE_NUM_CR_PDS_BGRND_WORDS);
+         /* Both kicks use the same immutable texture and clear data for this
+          * view. A scratch-buffer barrier load uses its own path.
+          */
+         typed_memcpy(partial, normal, ROGUE_NUM_CR_PDS_BGRND_WORDS);
+      }
    }
 
    return VK_SUCCESS;
@@ -3941,10 +3942,9 @@ static VkResult pvr_cs_write_load_op(struct pvr_cmd_buffer *cmd_buffer,
                                      struct pvr_load_op *load_op,
                                      uint32_t isp_userpass)
 {
-   assert(load_op->view_count);
+   assert(load_op->view_mask);
 
-   for (uint32_t i = 0; i < load_op->view_count; i++) {
-      const uint32_t view_index = load_op->view_indices[i];
+   u_foreach_bit (view_index, load_op->view_mask) {
       VkResult result;
 
       result = pvr_cs_write_load_op_for_view(cmd_buffer,

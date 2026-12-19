@@ -599,8 +599,7 @@ void pvr_arch_mrt_load_op_cache_fini(struct pvr_device *device)
 
 static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
                                      const struct pvr_render_pass_info *rp_info,
-                                     struct pvr_load_op *load_op,
-                                     uint32_t view_idx)
+                                     struct pvr_load_op *load_op)
 {
    const struct pvr_dynamic_render_info *dr_info = rp_info->dr_info;
    struct pvr_load_op_program program = { 0 };
@@ -651,9 +650,7 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
 
    load_op->clears_loads_state.mrt_setup = &dr_info->hw_render.init_setup;
 
-   load_op->view_indices[0] = view_idx;
-   load_op->view_count = 1;
-
+   load_op->view_mask = dr_info->hw_render.view_mask;
    load_op->is_hw_object = true;
    load_op->hw_render = &dr_info->hw_render;
 
@@ -770,42 +767,31 @@ pvr_mrt_load_op_state_create(struct pvr_device *device,
                              const struct pvr_render_pass_info *rp_info,
                              struct pvr_load_op_state **state)
 {
-   const struct pvr_dynamic_render_info *dr_info = rp_info->dr_info;
-   const uint32_t view_count = util_bitcount(dr_info->hw_render.view_mask);
    struct pvr_load_op_state *load_op_state;
-   struct pvr_load_op *load_ops;
+   struct pvr_load_op *load_op;
    VkResult result;
 
    VK_MULTIALLOC(ma);
    vk_multialloc_add(&ma, &load_op_state, __typeof__(*load_op_state), 1);
-   vk_multialloc_add(&ma, &load_ops, __typeof__(*load_ops), view_count);
+   vk_multialloc_add(&ma, &load_op, __typeof__(*load_op), 1);
 
    if (!vk_multialloc_zalloc(&ma,
                              &device->vk.alloc,
                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   load_op_state->load_ops = load_ops;
-
-   u_foreach_bit (view_idx, dr_info->hw_render.view_mask) {
-      struct pvr_load_op *const load_op =
-         &load_op_state->load_ops[load_op_state->load_op_count];
-
-      result = pvr_mrt_load_op_init(device, rp_info, load_op, view_idx);
-      if (result != VK_SUCCESS)
-         goto err_load_op_state_cleanup;
-
-      load_op_state->load_op_count++;
+   result = pvr_mrt_load_op_init(device, rp_info, load_op);
+   if (result != VK_SUCCESS) {
+      vk_free(&device->vk.alloc, load_op_state);
+      return result;
    }
 
+   /* Dynamic rendering has identical operations for every active view. */
+   load_op_state->load_ops = load_op;
+   load_op_state->load_op_count = 1;
    *state = load_op_state;
 
    return VK_SUCCESS;
-
-err_load_op_state_cleanup:
-   pvr_arch_mrt_load_op_state_cleanup(device, load_op_state);
-
-   return result;
 }
 
 /* TODO: Can we gaurantee that if we have at least one render target there will

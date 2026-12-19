@@ -182,17 +182,14 @@ struct pvr_load_op {
       const struct usc_mrt_setup *mrt_setup;
    } clears_loads_state;
 
-   uint32_t view_indices[PVR_MAX_MULTIVIEW];
-
-   uint32_t view_count;
+   /* Views using this immutable program; each view still uploads its data. */
+   uint32_t view_mask;
 };
 
 struct pvr_load_op_state {
    uint32_t load_op_count;
 
-   /* Load op array indexed by HW render view (not by the index in the view
-    * mask).
-    */
+   /* One load program per distinct set of load and clear operations. */
    struct pvr_load_op *load_ops;
 };
 

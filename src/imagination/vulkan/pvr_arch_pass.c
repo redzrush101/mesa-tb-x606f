@@ -211,11 +211,7 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       return result;
    }
 
-   load_op->view_count = 0;
-   u_foreach_bit (view_idx, hw_render->view_mask) {
-      load_op->view_indices[load_op->view_count] = view_idx;
-      load_op->view_count++;
-   }
+   load_op->view_mask = hw_render->view_mask;
 
    hw_render->subpasses[hw_subpass_idx].load_op = load_op;
 
@@ -277,9 +273,7 @@ static bool pvr_render_load_op_multiview_load_should_be_clear(
    return true;
 }
 
-static VkResult pvr_render_load_op_init(
-   struct pvr_device *device,
-   const VkAllocationCallbacks *allocator,
+static void pvr_render_load_op_init(
    struct pvr_load_op *const load_op,
    const struct pvr_render_pass *pass,
    const struct pvr_renderpass_hwsetup_render *hw_render,
@@ -320,10 +314,7 @@ static VkResult pvr_render_load_op_init(
    load_op->is_hw_object = true;
    load_op->hw_render = hw_render;
    load_op->clears_loads_state.mrt_setup = &hw_render->init_setup;
-   load_op->view_indices[0] = view_index;
-   load_op->view_count = 1;
-
-   return pvr_arch_load_op_shader_generate(device, allocator, load_op);
+   load_op->view_mask = BITFIELD_BIT(view_index);
 }
 
 static void pvr_load_op_fini(struct pvr_load_op *load_op)
@@ -349,8 +340,8 @@ pvr_render_load_op_state_destroy(struct pvr_device *device,
    if (!load_op_state)
       return;
 
-   while (load_op_state->load_op_count--) {
-      const uint32_t load_op_idx = load_op_state->load_op_count;
+   while (load_op_state->load_op_count > 0) {
+      const uint32_t load_op_idx = --load_op_state->load_op_count;
       struct pvr_load_op *load_op = &load_op_state->load_ops[load_op_idx];
 
       pvr_load_op_fini(load_op);
@@ -383,21 +374,41 @@ static VkResult pvr_render_load_op_state_create(
    load_op_state->load_ops = load_ops;
 
    u_foreach_bit (view_idx, hw_render->view_mask) {
-      struct pvr_load_op *const load_op =
-         &load_op_state->load_ops[load_op_state->load_op_count];
+      struct pvr_load_op view_load_op = { 0 };
 
-      result = pvr_render_load_op_init(device,
-                                       allocator,
-                                       load_op,
-                                       pass,
-                                       hw_render,
-                                       hw_render_index,
-                                       view_idx,
-                                       first_use_info);
+      pvr_render_load_op_init(&view_load_op,
+                              pass,
+                              hw_render,
+                              hw_render_index,
+                              view_idx,
+                              first_use_info);
+
+      /* For one hardware render, target formats and placement are common
+       * to all views. Keep separate programs only when first use changes
+       * the load or clear masks.
+       */
+      uint32_t i = 0;
+      for (; i < load_op_state->load_op_count; i++) {
+         struct pvr_load_op *existing = &load_ops[i];
+
+         if (existing->clears_loads_state.rt_load_mask ==
+                view_load_op.clears_loads_state.rt_load_mask &&
+             existing->clears_loads_state.rt_clear_mask ==
+                view_load_op.clears_loads_state.rt_clear_mask) {
+            existing->view_mask |= view_load_op.view_mask;
+            break;
+         }
+      }
+
+      if (i < load_op_state->load_op_count)
+         continue;
+
+      result =
+         pvr_arch_load_op_shader_generate(device, allocator, &view_load_op);
       if (result != VK_SUCCESS)
          goto err_load_op_state_destroy;
 
-      load_op_state->load_op_count++;
+      load_ops[load_op_state->load_op_count++] = view_load_op;
    }
 
    *load_op_state_out = load_op_state;
