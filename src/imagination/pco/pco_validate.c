@@ -13,7 +13,6 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
-#include "util/bitset.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 
@@ -26,6 +25,7 @@ enum ref_cursor {
    REF_CURSOR_NONE,
    REF_CURSOR_INSTR_DEST,
    REF_CURSOR_INSTR_SRC,
+   REF_CURSOR_IF_COND,
    REF_CURSOR_IGRP_SRC,
    REF_CURSOR_IGRP_ISS,
    REF_CURSOR_IGRP_DEST,
@@ -83,6 +83,10 @@ static void pco_assert(struct val_state *state,
 
       case REF_CURSOR_INSTR_SRC:
          printf(" instr src #%" PRIuPTR, state->ref - state->instr->src);
+         break;
+
+      case REF_CURSOR_IF_COND:
+         printf(" if condition");
          break;
 
       case REF_CURSOR_IGRP_DEST:
@@ -145,105 +149,116 @@ static void pco_assert(struct val_state *state,
       pco_assert(state, cond, #cond, fmt, ##__VA_ARGS__)
 
 /**
- * \brief Validates SSA assignments and uses.
+ * \brief Validates an instruction's SSA operands.
  *
  * \param[in,out] state Validation state.
  */
+static void pco_validate_instr_ssa(struct val_state *state,
+                                   pco_instr *instr,
+                                   uint16_t *ssa_defs)
+{
+   /* A PCO reference has at most 1024 channels. Use the high bit for VEC
+    * producers; zero denotes that no definition has been seen.
+    */
+   const unsigned SSA_DEF_VEC = 1U << 15;
+   state->instr = instr;
+   state->ref_cursor = REF_CURSOR_INSTR_SRC;
+   pco_foreach_instr_src_ssa (psrc, instr) {
+      state->ref = psrc;
+      const uint16_t def = psrc->val < state->func->next_ssa
+                              ? ssa_defs[psrc->val] : 0;
+      const unsigned def_chans = def & ~SSA_DEF_VEC;
+      PCO_ASSERT(state, def_chans != 0, "SSA source used before being defined");
+      if (instr->op == PCO_OP_COMP && psrc == &instr->src[0]) {
+         const unsigned offset = pco_ref_get_imm(instr->src[1]);
+         PCO_ASSERT(state,
+                    offset < def_chans,
+                    "COMP component %u exceeds SSA width %u",
+                    offset,
+                    def_chans);
+      } else {
+         unsigned read_chans = pco_ref_get_chans(*psrc);
+         /* Match pco_shrink_vecs(): only VEC definitions are
+          * candidates for prefix shrinking, and repeat instructions
+          * conservatively charge the repeat width against such a
+          * producer. Ops with repeat semantics on scalar definitions
+          * (for example pck/unpck) still read just the referenced
+          * channel count.
+          */
+         if ((def & SSA_DEF_VEC) && pco_instr_has_rpt(instr)) {
+            const unsigned rpt = pco_instr_get_rpt(instr);
+            PCO_ASSERT(state,
+                       rpt > 0,
+                       "Repeat count must be positive");
+            read_chans = MAX2(read_chans, rpt);
+         }
+         PCO_ASSERT(state,
+                    read_chans <= def_chans,
+                    "SSA source width %u exceeds producer width %u",
+                    read_chans,
+                    def_chans);
+      }
+   }
+
+   /* Ensure destinations are only defined once. */
+   state->ref_cursor = REF_CURSOR_INSTR_DEST;
+   pco_foreach_instr_dest_ssa (pdest, instr) {
+      state->ref = pdest;
+      PCO_ASSERT(state,
+                 pdest->val < state->func->next_ssa,
+                 "SSA destination index out of bounds");
+      PCO_ASSERT(state,
+                 ssa_defs[pdest->val] == 0,
+                 "SSA destination defined to more than once");
+      unsigned chans = pco_ref_get_chans(*pdest);
+      assert(chans < SSA_DEF_VEC);
+      ssa_defs[pdest->val] =
+         chans | (instr->op == PCO_OP_VEC ? SSA_DEF_VEC : 0);
+   }
+
+   if (instr->op == PCO_OP_VEC && instr->num_dests > 0) {
+      const unsigned dest_chans = pco_ref_get_chans(instr->dest[0]);
+      unsigned src_chans = 0;
+      pco_foreach_instr_src (psrc, instr)
+         src_chans += pco_ref_get_chans(*psrc);
+      PCO_ASSERT(state,
+                 src_chans == dest_chans,
+                 "VEC source channel sum %u != dest width %u",
+                 src_chans,
+                 dest_chans);
+   }
+
+   state->instr = NULL;
+}
+
 static void pco_validate_ssa(struct val_state *state)
 {
-   BITSET_WORD *ssa_writes;
    pco_foreach_func_in_shader (func, state->shader) {
       state->func = func;
+      uint16_t *ssa_defs = rzalloc_array(NULL, uint16_t, func->next_ssa);
 
-      ssa_writes = rzalloc_array_size(NULL,
-                                      sizeof(*ssa_writes),
-                                      BITSET_WORDS(func->next_ssa));
-      unsigned *ssa_chans = rzalloc_array_size(NULL,
-                                               sizeof(*ssa_chans),
-                                               func->next_ssa);
-      bool *ssa_is_vec = rzalloc_array_size(NULL,
-                                            sizeof(*ssa_is_vec),
-                                            func->next_ssa);
-
-      /* Ensure sources have been defined before they're used and that no
-       * source reads more channels than its SSA producer defines. */
-      pco_foreach_instr_in_func (instr, func) {
-         state->cf_node = &instr->parent_block->cf_node;
-         state->instr = instr;
-         state->ref_cursor = REF_CURSOR_INSTR_SRC;
-         pco_foreach_instr_src_ssa (psrc, instr) {
-            state->ref = psrc;
-            PCO_ASSERT(state,
-                       BITSET_TEST(ssa_writes, psrc->val),
-                       "SSA source used before being defined");
-            PCO_ASSERT(state,
-                       ssa_chans[psrc->val] != 0,
-                       "SSA source was not assigned a channel width");
-
-            const unsigned def_chans = ssa_chans[psrc->val];
-            if (instr->op == PCO_OP_COMP && psrc == &instr->src[0]) {
-               const unsigned offset = pco_ref_get_imm(instr->src[1]);
+      /* Conditions are read between blocks, not as instruction operands. */
+      pco_foreach_cf_node_in_func_structured (node, completed, func) {
+         state->cf_node = node;
+         if (node->type == PCO_CF_NODE_TYPE_IF) {
+            pco_if *pif = pco_cf_node_as_if(node);
+            if (pco_ref_is_ssa(pif->cond)) {
+               state->ref = &pif->cond;
+               state->ref_cursor = REF_CURSOR_IF_COND;
                PCO_ASSERT(state,
-                          offset < def_chans,
-                          "COMP component %u exceeds SSA width %u",
-                          offset,
-                          def_chans);
-            } else {
-               unsigned read_chans = pco_ref_get_chans(*psrc);
-               /* Match pco_shrink_vecs(): only VEC definitions are
-                * candidates for prefix shrinking, and repeat instructions
-                * conservatively charge the repeat width against such a
-                * producer. Ops with repeat semantics on scalar definitions
-                * (for example pck/unpck) still read just the referenced
-                * channel count.
-                */
-               if (ssa_is_vec[psrc->val] && pco_instr_has_rpt(instr)) {
-                  const unsigned rpt = pco_instr_get_rpt(instr);
-                  PCO_ASSERT(state,
-                             rpt > 0,
-                             "Repeat count must be positive");
-                  read_chans = MAX2(read_chans, rpt);
-               }
-               PCO_ASSERT(state,
-                          read_chans <= def_chans,
-                          "SSA source width %u exceeds producer width %u",
-                          read_chans,
-                          def_chans);
+                          pif->cond.val < func->next_ssa &&
+                             ssa_defs[pif->cond.val] != 0,
+                          "SSA if condition used before being defined");
             }
+         } else if (node->type == PCO_CF_NODE_TYPE_BLOCK) {
+            pco_block *block = pco_cf_node_as_block(node);
+            pco_foreach_instr_in_block (instr, block)
+               pco_validate_instr_ssa(state, instr, ssa_defs);
          }
-
-         /* Ensure destinations are only defined once. */
-         state->ref_cursor = REF_CURSOR_INSTR_DEST;
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            state->ref = pdest;
-            PCO_ASSERT(state,
-                       !BITSET_TEST(ssa_writes, pdest->val),
-                       "SSA destination defined to more than once");
-            BITSET_SET(ssa_writes, pdest->val);
-            ssa_chans[pdest->val] = pco_ref_get_chans(*pdest);
-            ssa_is_vec[pdest->val] = instr->op == PCO_OP_VEC;
-         }
-
-         if (instr->op == PCO_OP_VEC && instr->num_dests > 0) {
-            const unsigned dest_chans = pco_ref_get_chans(instr->dest[0]);
-            unsigned src_chans = 0;
-            pco_foreach_instr_src (psrc, instr)
-               src_chans += pco_ref_get_chans(*psrc);
-            PCO_ASSERT(state,
-                       src_chans == dest_chans,
-                       "VEC source channel sum %u != dest width %u",
-                       src_chans,
-                       dest_chans);
-         }
-
-         state->instr = NULL;
-         state->cf_node = NULL;
       }
 
-      ralloc_free(ssa_is_vec);
-      ralloc_free(ssa_chans);
-      ralloc_free(ssa_writes);
-
+      ralloc_free(ssa_defs);
+      state->cf_node = NULL;
       state->func = NULL;
       state->ref = NULL;
       state->ref_cursor = REF_CURSOR_NONE;
