@@ -449,9 +449,6 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                   .height = rogue_get_param_vf_max_y(dev_info) }
    };
 
-   const uint32_t vdm_state_size_in_dw =
-      pvr_clear_vdm_state_get_size_in_dw(dev_info, 1);
-
    struct pvr_device_static_clear_state *state = device->static_clear_state =
       vk_zalloc(&device->vk.alloc,
                 sizeof(struct pvr_device_static_clear_state),
@@ -462,7 +459,6 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
 
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
    const pco_precomp_data *precomp_data;
-   uint32_t *state_buffer;
    VkResult result;
 
    if (PVR_HAS_FEATURE(dev_info, gs_rta_support)) {
@@ -505,24 +501,8 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
    pvr_device_setup_graphics_static_clear_ppp_base(&state->ppp_base);
    pvr_device_setup_graphics_static_clear_ppp_templates(state->ppp_templates);
 
-   state_buffer = vk_alloc(&device->vk.alloc,
-                           PVR_DW_TO_BYTES(vdm_state_size_in_dw * 2),
-                           8,
-                           VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (state_buffer == NULL) {
-      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_free_pds_program;
-   }
-
-   /* TODO: The difference between the large and normal words is only the last
-    * word. The value is 3 or 4 depending on the amount of indices. Should we
-    * dedup this?
-    */
-
-   /* The large clear state words cover the max framebuffer. The normal clear
-    * state words cover only half (since 3 indices are passed, forming a single
-    * triangle, instead of 4) and are used when the render area fits within a
-    * quarter of the max framebuffer, i.e. fit within the single triangle.
+   /* The record-time copy uses either this triangle or the same packet with
+    * one more index to cover the full framebuffer.
     */
    /* 4 * sizeof(uint32_t) because of the 4 pixel output regs. */
    /* TODO: Replace 4 * sizeof(uint32_t) with a defines from the compiler or
@@ -533,27 +513,13 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                             3,
                             4 * sizeof(uint32_t),
                             1,
-                            state_buffer);
-   state->vdm_words = state_buffer;
-   state_buffer += vdm_state_size_in_dw;
-
-   pvr_pack_clear_vdm_state(device,
-                            &state->pds,
-                            4,
-                            4 * sizeof(uint32_t),
-                            1,
-                            state_buffer);
-   state->large_clear_vdm_words = state_buffer;
+                            state->vdm_words);
 
    result = pvr_device_init_clear_attachment_programs(device);
    if (result != VK_SUCCESS)
-      goto err_free_vdm_state;
+      goto err_free_pds_program;
 
    return VK_SUCCESS;
-
-err_free_vdm_state:
-   /* Cast away the const :( */
-   vk_free(&device->vk.alloc, (void *)state->vdm_words);
 
 err_free_pds_program:
    pvr_bo_suballoc_free(state->pds.pvr_bo);
@@ -578,12 +544,6 @@ void pvr_device_finish_graphics_static_clear_state(struct pvr_device *device)
    struct pvr_device_static_clear_state *state = device->static_clear_state;
 
    pvr_device_finish_clear_attachment_programs(device);
-
-   /* Don't free `large_clear_vdm_words` since it was allocated together with
-    * `vdm_words`.
-    */
-   /* Cast away the const :( */
-   vk_free(&device->vk.alloc, (void *)state->vdm_words);
 
    pvr_bo_suballoc_free(state->pds.pvr_bo);
    pvr_bo_suballoc_free(state->vertices_bo);
@@ -770,9 +730,7 @@ void pvr_pack_clear_vdm_state(struct pvr_device *device,
    }
    stream += pvr_cmd_length(VDMCTRL_INDEX_LIST0);
 
-   pvr_csb_pack (stream, VDMCTRL_INDEX_LIST2, index_list3) {
-      index_list3.index_count = index_count;
-   }
+   pvr_pack_clear_vdm_index_count(stream, index_count);
    stream += pvr_cmd_length(VDMCTRL_INDEX_LIST2);
 
    if (needs_instance_count) {

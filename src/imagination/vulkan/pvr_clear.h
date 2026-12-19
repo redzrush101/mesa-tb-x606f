@@ -26,6 +26,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <vulkan/vulkan_core.h>
 
 #include "pvr_common.h"
@@ -36,6 +37,12 @@
 #define PVR_CLEAR_VERTEX_COUNT 4
 #define PVR_CLEAR_VERTEX_COORDINATES 3
 #define PVR_NUM_CLEAR_ATTACH_SHADERS 20U
+
+#define PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS                                     \
+   (pvr_cmd_length(VDMCTRL_VDM_STATE0) + pvr_cmd_length(VDMCTRL_VDM_STATE2) +  \
+    pvr_cmd_length(VDMCTRL_VDM_STATE3) + pvr_cmd_length(VDMCTRL_VDM_STATE4) +  \
+    pvr_cmd_length(VDMCTRL_VDM_STATE5) + pvr_cmd_length(VDMCTRL_INDEX_LIST0) + \
+    pvr_cmd_length(VDMCTRL_INDEX_LIST2))
 
 /* These can be used as offsets within a PVR_STATIC_CLEAR_PDS_STATE_COUNT dwords
  * sized array to get the respective state word.
@@ -115,8 +122,7 @@ struct pvr_device_static_clear_state {
    struct pvr_static_clear_ppp_template
       ppp_templates[PVR_STATIC_CLEAR_VARIANT_COUNT];
 
-   const uint32_t *vdm_words;
-   const uint32_t *large_clear_vdm_words;
+   uint32_t vdm_words[PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS];
 
    struct pvr_suballoc_bo *usc_clear_attachment_programs;
    struct pvr_suballoc_bo *pds_clear_attachment_programs;
@@ -151,15 +157,36 @@ VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
    const struct pvr_suballoc_bo *vertices_bo,
    struct pvr_pds_upload *const upload_out);
 
+static inline void pvr_pack_clear_vdm_index_count(uint32_t *words,
+                                                   uint32_t index_count)
+{
+   pvr_csb_pack (words, VDMCTRL_INDEX_LIST2, list2) {
+      list2.index_count = index_count;
+   }
+}
+
+static inline void
+pvr_copy_static_clear_vdm(const struct pvr_device_static_clear_state *state,
+                           bool full_quad,
+                           uint32_t *words)
+{
+   memcpy(words, state->vdm_words, sizeof(state->vdm_words));
+
+   /* Single-layer clears end with the index-count word. The shared packet
+    * draws a triangle; patch only the recorded copy for a full quad.
+    */
+   if (full_quad)
+      pvr_pack_clear_vdm_index_count(
+         words + PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS -
+            pvr_cmd_length(VDMCTRL_INDEX_LIST2),
+         PVR_CLEAR_VERTEX_COUNT);
+}
+
 static inline uint32_t
 pvr_clear_vdm_state_get_size_in_dw(const struct pvr_device_info *const dev_info,
                                    uint32_t layer_count)
 {
-   uint32_t size_in_dw =
-      pvr_cmd_length(VDMCTRL_VDM_STATE0) + pvr_cmd_length(VDMCTRL_VDM_STATE2) +
-      pvr_cmd_length(VDMCTRL_VDM_STATE3) + pvr_cmd_length(VDMCTRL_VDM_STATE4) +
-      pvr_cmd_length(VDMCTRL_VDM_STATE5) + pvr_cmd_length(VDMCTRL_INDEX_LIST0) +
-      pvr_cmd_length(VDMCTRL_INDEX_LIST2);
+   uint32_t size_in_dw = PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS;
 
    const bool needs_instance_count =
       PVR_HAS_FEATURE(dev_info, gs_rta_support) && layer_count > 1;

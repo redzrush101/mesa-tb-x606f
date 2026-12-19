@@ -3898,27 +3898,19 @@ static void pvr_emit_clear_words(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_csb *csb = &sub_cmd->control_stream;
-   uint32_t vdm_state_size_in_dw;
-   const uint32_t *vdm_state;
    uint32_t *stream;
-
-   vdm_state_size_in_dw =
-      pvr_clear_vdm_state_get_size_in_dw(&device->pdevice->dev_info, 1);
 
    pvr_csb_set_relocation_mark(csb);
 
-   stream = pvr_arch_csb_alloc_dwords(csb, vdm_state_size_in_dw);
+   stream = pvr_arch_csb_alloc_dwords(csb, PVR_CLEAR_SINGLE_LAYER_VDM_DWORDS);
    if (!stream) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, csb->status);
       return;
    }
 
-   if (pvr_is_large_clear_required(cmd_buffer))
-      vdm_state = device->static_clear_state->large_clear_vdm_words;
-   else
-      vdm_state = device->static_clear_state->vdm_words;
-
-   memcpy(stream, vdm_state, PVR_DW_TO_BYTES(vdm_state_size_in_dw));
+   pvr_copy_static_clear_vdm(device->static_clear_state,
+                              pvr_is_large_clear_required(cmd_buffer),
+                              stream);
 
    pvr_csb_clear_relocation_mark(csb);
 }
