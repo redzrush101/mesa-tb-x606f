@@ -1041,33 +1041,6 @@ static void pvr_pds_bgnd_pack_state(
    }
 }
 
-static inline VkResult pvr_load_op_state_data_create_and_upload_for_view(
-   struct pvr_cmd_buffer *cmd_buffer,
-   const struct pvr_load_op *load_op,
-   uint32_t view_index,
-   uint64_t pds_reg_values[static const ROGUE_NUM_CR_PDS_BGRND_WORDS])
-{
-   struct pvr_pds_upload load_op_program;
-   VkResult result;
-
-   /* FIXME: Should we free the PDS pixel event data or let it be freed
-    * when the pool gets emptied?
-    */
-   result = pvr_load_op_data_create_and_upload(cmd_buffer,
-                                               load_op,
-                                               view_index,
-                                               &load_op_program);
-   if (result != VK_SUCCESS)
-      return result;
-
-   pvr_pds_bgnd_pack_state(cmd_buffer,
-                           load_op,
-                           &load_op_program,
-                           pds_reg_values);
-
-   return VK_SUCCESS;
-}
-
 static VkResult pvr_load_op_state_data_create_and_upload(
    struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_load_op_state *load_op_state,
@@ -1075,27 +1048,24 @@ static VkResult pvr_load_op_state_data_create_and_upload(
 {
    for (uint32_t i = 0; i < load_op_state->load_op_count; i++) {
       const struct pvr_load_op *load_op = &load_op_state->load_ops[i];
-      uint32_t view_index = load_op->view_indices[0];
-      uint64_t *pds_reg_values;
-      VkResult result;
+      const uint32_t view_index = load_op->view_indices[0];
+      uint64_t *normal = view_state->view[view_index].pds_bgnd_reg_values;
+      uint64_t *partial = view_state->view[view_index].pr_pds_bgnd_reg_values;
+      struct pvr_pds_upload program;
 
-      pds_reg_values = view_state->view[view_index].pds_bgnd_reg_values;
-      result =
-         pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
+      VkResult result = pvr_load_op_data_create_and_upload(cmd_buffer,
                                                            load_op,
                                                            view_index,
-                                                           pds_reg_values);
+                                                           &program);
       if (result != VK_SUCCESS)
          return result;
 
-      pds_reg_values = view_state->view[view_index].pr_pds_bgnd_reg_values;
-      result =
-         pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
-                                                           load_op,
-                                                           view_index,
-                                                           pds_reg_values);
-      if (result != VK_SUCCESS)
-         return result;
+      pvr_pds_bgnd_pack_state(cmd_buffer, load_op, &program, normal);
+
+      /* Both kicks use the same immutable texture and clear data for this
+       * view. A scratch-buffer barrier load uses its own path.
+       */
+      typed_memcpy(partial, normal, ROGUE_NUM_CR_PDS_BGRND_WORDS);
    }
 
    return VK_SUCCESS;
