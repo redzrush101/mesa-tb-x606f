@@ -138,7 +138,7 @@ libpowervr_compiler = static_library(
 subdir('uscgen')
 
 if with_tests
-  foreach pco_test : ['vec_passes', 'cf_passes']
+  foreach pco_test : ['vec_passes', 'cf_passes', 'ra_vec_lanes']
     pco_test_name = 'pco_' + pco_test
     test(
       pco_test_name,

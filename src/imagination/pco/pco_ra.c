@@ -123,19 +123,95 @@ typedef struct _pco_use {
    pco_ref *ref;
 } pco_use;
 
-static bool preproc_vecs(pco_func *func)
+static const pco_instr *
+get_shared_wide_vec(pco_ref src,
+                    const pco_use *defs,
+                    const BITSET_WORD *shared,
+                    unsigned num_ssas)
+{
+   if (!pco_ref_is_ssa(src) || src.val >= num_ssas ||
+       !BITSET_TEST(shared, src.val))
+      return NULL;
+
+   const pco_use *def = &defs[src.val];
+   assert(def->instr);
+   if (pco_ref_get_chans(*def->ref) <= 4)
+      return NULL;
+
+   assert(def->instr->op == PCO_OP_VEC);
+   return def->instr;
+}
+
+static bool
+expand_shared_wide_vecs(pco_func *func,
+                        pco_use *defs,
+                        const BITSET_WORD *shared,
+                        unsigned num_ssas)
 {
    bool progress = false;
+
+   /* A producer precedes its users in the order used for SSA indexing. */
+   pco_foreach_instr_in_func_safe (vec, func) {
+      if (vec->op != PCO_OP_VEC)
+         continue;
+
+      unsigned num_srcs = vec->num_srcs;
+      bool expand = false;
+      pco_foreach_instr_src (src, vec) {
+         const pco_instr *producer = get_shared_wide_vec(*src, defs, shared,
+                                                         num_ssas);
+         if (producer) {
+            num_srcs += producer->num_srcs - 1;
+            expand = true;
+         }
+      }
+      if (!expand)
+         continue;
+
+      pco_instr *expanded = pco_instr_create(func, 1, num_srcs);
+      expanded->op = PCO_OP_VEC;
+      expanded->dest[0] = vec->dest[0];
+      pco_instr_set_exec_cnd(expanded, pco_instr_get_exec_cnd(vec));
+
+      unsigned i = 0;
+      pco_foreach_instr_src (src, vec) {
+         const pco_instr *producer = get_shared_wide_vec(*src, defs, shared,
+                                                         num_ssas);
+         if (producer) {
+            for (unsigned j = 0; j < producer->num_srcs; ++j)
+               expanded->src[i++] = producer->src[j];
+         } else {
+            expanded->src[i++] = *src;
+         }
+      }
+      assert(i == num_srcs);
+
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(vec));
+      pco_builder_insert_instr(&b, expanded);
+      if (pco_ref_is_ssa(expanded->dest[0])) {
+         defs[expanded->dest[0].val] =
+            (pco_use){ .instr = expanded, .ref = &expanded->dest[0] };
+      }
+      pco_instr_delete(vec);
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool preproc_vecs(pco_func *func)
+{
    unsigned num_ssas = func->next_ssa;
-
    void *mem_ctx = ralloc_context(NULL);
-   BITSET_WORD *multi_use_elems = rzalloc_array_size(mem_ctx,
-                                                     sizeof(*multi_use_elems),
-                                                     BITSET_WORDS(num_ssas));
+   BITSET_WORD *multi_use_elems =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
    struct hash_table_u64 *elem_uses = _mesa_hash_table_u64_create(mem_ctx);
+   pco_use *defs = rzalloc_array(mem_ctx, pco_use, num_ssas);
 
-   bool needs_reindex = false;
    pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (dest, instr) {
+         defs[dest->val] = (pco_use){ .instr = instr, .ref = dest };
+      }
       if (instr->op != PCO_OP_VEC)
          continue;
 
@@ -159,78 +235,45 @@ static bool preproc_vecs(pco_func *func)
       }
    }
 
-   unsigned b;
-   BITSET_FOREACH_SET (b, multi_use_elems, num_ssas) {
-      struct util_dynarray *uses = _mesa_hash_table_u64_search(elem_uses, b);
-
-      pco_instr *producer = NULL;
-      pco_ref var;
-      pco_foreach_instr_in_func (instr, func) {
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            if (pdest->val == b) {
-               producer = instr;
-               var = *pdest;
-               break;
-            }
-         }
-
-         if (producer)
-            break;
-      }
+   /* Keep all VEC instructions alive while processing saved operand uses. */
+   bool progress = false;
+   bool has_shared_wide_vec = false;
+   unsigned ssa;
+   BITSET_FOREACH_SET (ssa, multi_use_elems, num_ssas) {
+      const pco_instr *producer = defs[ssa].instr;
       assert(producer);
-
-      pco_builder b =
-         pco_builder_create(func, pco_cursor_after_instr(producer));
-
-      util_dynarray_foreach (uses, pco_use, use) {
-         b.cursor = pco_cursor_before_instr(use->instr);
-         if (pco_ref_get_chans(var) <= 4) {
-            pco_ref dest = pco_ref_new_ssa_clone(func, var);
-            pco_mbyp(&b,
-                     dest,
-                     var,
-                     .exec_cnd = pco_instr_has_exec_cnd(producer)
-                                    ? pco_instr_get_exec_cnd(producer)
-                                    : PCO_EXEC_CND_E1_ZX,
-                     .rpt = pco_ref_get_chans(var));
-            *use->ref = dest;
-         } else {
-            assert(use->instr->op == PCO_OP_VEC && producer->op == PCO_OP_VEC);
-
-            pco_instr *instr =
-               pco_instr_create(func,
-                                1,
-                                use->instr->num_srcs + producer->num_srcs - 1);
-            instr->op = PCO_OP_VEC;
-
-            instr->dest[0] = use->instr->dest[0];
-
-            unsigned num_srcs = 0;
-            for (unsigned s = 0; s < use->instr->num_srcs; ++s) {
-               if (&use->instr->src[s] != use->ref) {
-                  instr->src[num_srcs++] = use->instr->src[s];
-               } else {
-                  for (unsigned t = 0; t < producer->num_srcs; ++t)
-                     instr->src[num_srcs++] = producer->src[t];
-               }
-            }
-
-            pco_instr_set_exec_cnd(instr, pco_instr_get_exec_cnd(use->instr));
-            pco_builder_insert_instr(&b, instr);
-
-            pco_instr_delete(use->instr);
-            needs_reindex = true;
-         }
-         progress = true;
+      pco_ref var = *defs[ssa].ref;
+      unsigned chans = pco_ref_get_chans(var);
+      if (chans > 4) {
+         has_shared_wide_vec = true;
+         continue;
       }
-   }
 
+      struct util_dynarray *uses = _mesa_hash_table_u64_search(elem_uses, ssa);
+      util_dynarray_foreach (uses, pco_use, use) {
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(use->instr));
+         pco_ref dest = pco_ref_new_ssa_clone(func, var);
+         pco_mbyp(&b, dest, var,
+                  .exec_cnd = pco_instr_has_exec_cnd(producer)
+                                 ? pco_instr_get_exec_cnd(producer)
+                                 : PCO_EXEC_CND_E1_ZX,
+                  .rpt = chans);
+         *use->ref = dest;
+      }
+      progress = true;
+   }
+   _mesa_hash_table_u64_destroy(elem_uses);
+
+   /* Rebuild each wide consumer once, using current producer definitions. */
+   bool expanded = has_shared_wide_vec &&
+                   expand_shared_wide_vecs(func, defs, multi_use_elems, num_ssas);
    ralloc_free(mem_ctx);
 
-   if (needs_reindex)
+   if (expanded)
       pco_index(func->parent_shader, false);
 
-   return progress;
+   return progress || expanded;
 }
 
 typedef struct _pco_copy {
@@ -541,24 +584,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           * can be used in this way? */
 
          if (pco_ref_is_ssa(*psrc)) {
-            /* Make sure this hasn't already been overridden somewhere else! */
-#if 1
             if (_mesa_hash_table_u64_search(overrides, psrc->val)) {
                BITSET_SET(comps, psrc->val);
-               continue;
+            } else {
+               struct vec_override *elem_override =
+                  rzalloc_size(overrides, sizeof(*elem_override));
+               elem_override->ref = dest;
+               elem_override->offset = offset;
+               _mesa_hash_table_u64_insert(overrides, psrc->val, elem_override);
             }
-#else
-            assert(!_mesa_hash_table_u64_search(overrides, psrc->val));
-#endif
-
-            struct vec_override *src_override =
-               rzalloc_size(overrides, sizeof(*src_override));
-            src_override->ref = dest;
-            src_override->offset = offset;
-
-            _mesa_hash_table_u64_insert(overrides, psrc->val, src_override);
          }
 
+         /* A copied source still occupies its full span in this vector. */
          offset += pco_ref_get_chans(*psrc);
       }
    }
