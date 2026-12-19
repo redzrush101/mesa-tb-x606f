@@ -1237,7 +1237,7 @@ static void pvr_setup_pbe_state(
 
    if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
        iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D)
-      render_params.slice = iview->vk.base_array_layer + view_index;
+      render_params.slice = iview->vk.base_array_layer;
    else
       render_params.slice = iview->vk.storage.z_slice_offset;
 
@@ -1520,6 +1520,7 @@ struct pvr_emit_state {
    unsigned long layer_size[PVR_MAX_COLOR_ATTACHMENTS];
 
    uint32_t emit_count;
+   uint32_t pbe_3d_slice_mrt_mask;
 };
 
 static void
@@ -1542,6 +1543,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                  "The loop below needs adjusting.");
 
    emit_state->emit_count = 0;
+   emit_state->pbe_3d_slice_mrt_mask = 0;
    for (uint32_t resource_type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
         resource_type <= USC_MRT_RESOURCE_TYPE_MEMORY;
         resource_type++) {
@@ -1559,15 +1561,6 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             continue;
 
          const struct pvr_image *image = pvr_image_view_get_image(iview);
-
-         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
-             rstate->layers > 1 &&
-             image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
-            const struct pvr_image_plane *plane =
-               pvr_plane_from_aspect_const(image, iview->vk.aspects);
-
-            emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
-         }
 
          if (surface->need_resolve) {
             const struct pvr_image_view *resolve_src =
@@ -1587,6 +1580,24 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
 
          assert(emit_state->emit_count < ARRAY_SIZE(emit_state->pbe_cs_words));
          assert(emit_state->emit_count < ARRAY_SIZE(emit_state->pbe_reg_words));
+
+         /* A resolve handled as a transfer has not consumed a PBE slot. */
+         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
+             rstate->layers > 1 &&
+             image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
+            const struct pvr_image_plane *plane =
+               pvr_plane_from_aspect_const(image, iview->vk.aspects);
+
+            emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
+         } else {
+            emit_state->layer_size[emit_state->emit_count] = 0;
+         }
+
+         if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+             iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) {
+            emit_state->pbe_3d_slice_mrt_mask |=
+               BITFIELD_BIT(emit_state->emit_count);
+         }
 
          emit_state->tile_buffer_ids[emit_state->emit_count] =
             mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY
@@ -1658,6 +1669,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
     * time.
     */
    job->view_state.view_index = 0;
+   job->pbe_3d_slice_mrt_mask = 0;
 
    if (sub_cmd->barrier_store) {
       /* Store to the SPM scratch buffer. */
@@ -1731,6 +1743,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                            !sub_cmd->frag_has_side_effects &&
                            !sub_cmd->has_depth_feedback;
 
+      job->pbe_3d_slice_mrt_mask = emit_state.pbe_3d_slice_mrt_mask;
       memcpy(job->pbe_reg_words,
              emit_state.pbe_reg_words,
              sizeof(job->pbe_reg_words));
@@ -1777,9 +1790,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    }
 
    if (!hw_render->requires_frag_pr) {
-      memcpy(job->pr_pbe_reg_words,
-             job->pbe_reg_words,
-             sizeof(job->pbe_reg_words));
       job->view_state.use_pds_pixel_event_data_offset = true;
    } else {
       memcpy(job->pr_pbe_reg_words,

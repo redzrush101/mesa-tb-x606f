@@ -927,6 +927,31 @@ static inline uint32_t pvr_frag_km_stream_pds_eot_data_addr_offset(
    return PVR_DW_TO_BYTES(offset);
 }
 
+static void pvr_pack_pbe_view_regs(const struct pvr_render_job *job,
+                                   uint32_t *stream)
+{
+   STATIC_ASSERT(ARRAY_SIZE(job->pbe_reg_words) == PVR_MAX_COLOR_ATTACHMENTS);
+   STATIC_ASSERT(ARRAY_SIZE(job->pbe_reg_words[0]) ==
+                 ROGUE_NUM_PBESTATE_REG_WORDS);
+   STATIC_ASSERT(sizeof(job->pbe_reg_words[0][0]) == sizeof(uint64_t));
+   memcpy(stream, job->pbe_reg_words, sizeof(job->pbe_reg_words));
+
+   if (!job->view_state.view_index)
+      return;
+
+   u_foreach_bit (mrt, job->pbe_3d_slice_mrt_mask) {
+      uint64_t word = job->pbe_reg_words[mrt][1];
+      struct ROGUE_PBESTATE_REG_WORD1 reg =
+         pvr_csb_unpack (&word, PBESTATE_REG_WORD1);
+      const uint32_t word_offset =
+         (mrt * ROGUE_NUM_PBESTATE_REG_WORDS + 1) * DWORDS_PER_U64;
+
+      reg.zslice += job->view_state.view_index;
+      pvr_cmd_pack(PBESTATE_REG_WORD1)(&word, &reg);
+      memcpy(&stream[word_offset], &word, sizeof(word));
+   }
+}
+
 static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                                        struct pvr_render_job *job,
                                        pvr_dev_addr_t depth_bias_table_addr,
@@ -1072,11 +1097,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
    assert((uint8_t *)stream_ptr - (uint8_t *)state->fw_stream ==
           pvr_frag_km_stream_pbe_reg_words_offset(dev_info));
 
-   STATIC_ASSERT(ARRAY_SIZE(job->pbe_reg_words) == PVR_MAX_COLOR_ATTACHMENTS);
-   STATIC_ASSERT(ARRAY_SIZE(job->pbe_reg_words[0]) ==
-                 ROGUE_NUM_PBESTATE_REG_WORDS);
-   STATIC_ASSERT(sizeof(job->pbe_reg_words[0][0]) == sizeof(uint64_t));
-   memcpy(stream_ptr, job->pbe_reg_words, sizeof(job->pbe_reg_words));
+   pvr_pack_pbe_view_regs(job, stream_ptr);
    stream_ptr +=
       PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_REG_WORDS * DWORDS_PER_U64;
 
@@ -1424,11 +1445,16 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    /* Massive copy :( */
    *state = *frag;
 
-   assert(state->fw_stream_len >=
-          pbe_reg_byte_offset + sizeof(job->pr_pbe_reg_words));
-   memcpy(&state->fw_stream[pbe_reg_byte_offset],
-          job->pr_pbe_reg_words,
-          sizeof(job->pr_pbe_reg_words));
+   /* For a PR targeting the same surfaces, keep the already packed
+    * view-specific registers that came from the fragment state.
+    */
+   if (!job->view_state.use_pds_pixel_event_data_offset) {
+      assert(state->fw_stream_len >=
+             pbe_reg_byte_offset + sizeof(job->pr_pbe_reg_words));
+      memcpy(&state->fw_stream[pbe_reg_byte_offset],
+             job->pr_pbe_reg_words,
+             sizeof(job->pr_pbe_reg_words));
+   }
 
    /* TODO: Update this when csbgen is byte instead of dword granular. */
    assert(state->fw_stream_len >=

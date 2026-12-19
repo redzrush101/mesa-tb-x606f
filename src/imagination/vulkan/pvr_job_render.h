@@ -133,6 +133,11 @@ struct pvr_render_job {
     */
    uint32_t max_tiles_in_flight;
 
+   /* PBE slots that store to slices of a 3D image. The packed words
+    * hold the base slice; submission adds the current view index.
+    */
+   uint32_t pbe_3d_slice_mrt_mask;
+
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
    uint64_t pr_pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
@@ -150,8 +155,8 @@ struct pvr_render_job {
        */
       bool force_pds_pixel_event_data_offset_zero : 1;
 
-      /* True if a partial render job uses the same EOT program data for a
-       * pixel event as the fragment job and not from the scratch buffer.
+      /* True if a partial render uses the fragment job's PBE state and
+       * pixel-event data instead of writing to the scratch buffer.
        */
       bool use_pds_pixel_event_data_offset : 1;
 
