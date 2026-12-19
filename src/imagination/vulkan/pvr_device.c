@@ -1017,7 +1017,8 @@ void pvr_render_state_cleanup(struct pvr_device *device,
       pvr_spm_finish_eot_state(device, &rstate->spm_eot_state_per_render[i]);
    }
 
-   pvr_spm_scratch_buffer_release(device, rstate->scratch_buffer);
+   if (rstate->scratch_buffer)
+      pvr_spm_scratch_buffer_release(device, rstate->scratch_buffer);
    pvr_render_targets_fini(rstate->render_targets,
                            rstate->render_targets_count);
    pvr_bo_suballoc_free(rstate->ppp_state_bo);

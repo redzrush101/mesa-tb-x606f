@@ -110,6 +110,16 @@ pvr_render_state_init_spm(struct pvr_device *device,
    struct pvr_spm_bgobj_state *bgobj =
       &rstate->spm_bgobj_state_per_render[render_idx];
 
+   if (!rstate->scratch_buffer) {
+      assert(rstate->scratch_buffer_size);
+      VkResult result =
+         pvr_spm_scratch_buffer_get_buffer(device,
+                                           rstate->scratch_buffer_size,
+                                           &rstate->scratch_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    if (needs_eot && !eot->pixel_event_program_data_upload) {
       struct pvr_spm_eot_state new_eot = { 0 };
       VkResult result =
@@ -203,13 +213,6 @@ pvr_arch_render_state_setup(struct pvr_device *device,
       goto err_free_render_targets;
    }
 
-   assert(rstate->scratch_buffer_size);
-   result = pvr_spm_scratch_buffer_get_buffer(device,
-                                              rstate->scratch_buffer_size,
-                                              &rstate->scratch_buffer);
-   if (result != VK_SUCCESS)
-      goto err_finish_render_targets;
-
    rstate->render_count = render_count;
    rstate->spm_eot_state_per_render = spm_eot_state_per_render;
    rstate->spm_bgobj_state_per_render = spm_bgobj_state_per_render;
@@ -236,9 +239,6 @@ pvr_arch_render_state_setup(struct pvr_device *device,
 err_cleanup_state:
    pvr_render_state_cleanup(device, pAllocator, rstate);
    return result;
-
-err_finish_render_targets:
-   pvr_render_targets_fini(rstate->render_targets, render_targets_count);
 
 err_free_render_targets:
    vk_free2(&device->vk.alloc, pAllocator, rstate->render_targets);
