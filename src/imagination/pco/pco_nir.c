@@ -507,7 +507,21 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    return true;
 }
 
-static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
+static bool pco_nir_has_derefs(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_deref)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Return true if the passes reached a fixed point before the iteration limit. */
+static bool pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    bool progress;
 
@@ -517,19 +531,24 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
 
       if (count++ > 1000) {
          printf("WARNING! Infinite opt loop!\n");
-         break;
+         return false;
       }
 
       NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
-      NIR_PASS(progress, nir, nir_opt_deref);
-      NIR_PASS(progress, nir, nir_opt_memcpy);
+      /* Skip the deref optimizations for shaders already lowered past
+       * variable accesses. Keep array shrinking above to remove dead locals.
+       */
+      if (pco_nir_has_derefs(nir)) {
+         NIR_PASS(progress, nir, nir_opt_deref);
+         NIR_PASS(progress, nir, nir_opt_memcpy);
 
-      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
 
-      if (!nir->info.var_copies_lowered)
-         NIR_PASS(progress, nir, nir_opt_find_array_copies);
-      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
-      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+         if (!nir->info.var_copies_lowered)
+            NIR_PASS(progress, nir, nir_opt_find_array_copies);
+         NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+         NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+      }
 
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
@@ -576,6 +595,8 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_undef);
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
    } while (progress);
+
+   return true;
 }
 
 static bool check_mem_writes(nir_builder *b,
@@ -670,19 +691,22 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_split_array_vars,
             nir_var_function_temp | nir_var_shader_temp);
 
-   pco_nir_opt(ctx, nir, data, true);
+   /* Rerun after lowering only if the previous optimization did not
+    * converge or the intervening passes actually changed the shader.
+    */
+   bool reoptimize = !pco_nir_opt(ctx, nir, data, true);
 
-   NIR_PASS(_,
+   NIR_PASS(reoptimize,
             nir,
             nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_shader_in | nir_var_shader_out,
             UINT32_MAX);
 
-   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(reoptimize, nir, nir_lower_vars_to_ssa);
 
    if (!internal) {
       /* TODO: test with different size_threshold values. */
-      NIR_PASS(_,
+      NIR_PASS(reoptimize,
                nir,
                nir_lower_vars_to_scratch,
                8,
@@ -690,13 +714,14 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                glsl_get_word_size_align_bytes);
    }
 
-   NIR_PASS(_,
+   NIR_PASS(reoptimize,
             nir,
             nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp,
             UINT32_MAX);
 
-   pco_nir_opt(ctx, nir, data, true);
+   if (reoptimize)
+      pco_nir_opt(ctx, nir, data, true);
    NIR_PASS(_, nir, nir_opt_idiv_const, 32);
    NIR_PASS(_,
             nir,
@@ -1147,9 +1172,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_dead_write_vars);
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
 
-   pco_nir_opt(ctx, nir, data, true);
+   bool reoptimize = !pco_nir_opt(ctx, nir, data, true);
 
-   NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
+   NIR_PASS(reoptimize, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
 
    /* Special case for frag coords:
     * - x,y come from (non-consecutive) special regs - always scalar.
@@ -1157,7 +1182,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     *   - TODO: keep scalar for now, but add pass to vectorize.
     */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      NIR_PASS(_,
+      NIR_PASS(reoptimize,
                nir,
                nir_lower_io_to_scalar,
                nir_var_shader_in,
@@ -1165,7 +1190,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir);
    }
 
-   pco_nir_opt(ctx, nir, data, true);
+   if (reoptimize)
+      pco_nir_opt(ctx, nir, data, true);
 
    if (pco_should_print_nir(nir)) {
       puts("after pco_lower_nir:");
@@ -1216,6 +1242,27 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 
    return true;
 }
+
+static bool pco_nir_has_phis(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         if (nir_first_phi_in_block(block))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool pco_nir_has_registers(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      if (nir_next_decl_reg(NULL, impl))
+         return true;
+   }
+   return false;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -1250,17 +1297,18 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    pco_nir_opt(ctx, nir, data, false);
 
-   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   /* Phi-web-only out-of-SSA has nothing to do in a shader without phis. */
+   if (pco_nir_has_phis(nir)) {
+      NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 
-   /* Temporary: lower phi undefs to zero because at this stage we don't want to
-    * lower *all* undefs to zero, but still want to avoid undefined behaviour...
-    */
-   nir_shader_phi_pass(nir,
-                       lower_phi_with_undefs,
-                       nir_metadata_control_flow,
-                       NULL);
+      /* Temporarily lower phi undefs without lowering all undefs. */
+      nir_shader_phi_pass(nir,
+                          lower_phi_with_undefs,
+                          nir_metadata_control_flow,
+                          NULL);
 
-   NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+      NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+   }
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);
    NIR_PASS(_, nir, nir_opt_dce);
@@ -1270,7 +1318,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (progress)
       NIR_PASS(_, nir, nir_opt_dce);
 
-   NIR_PASS(_, nir, nir_trivialize_registers);
+   if (pco_nir_has_registers(nir))
+      NIR_PASS(_, nir, nir_trivialize_registers);
 
    if (!internal) {
       nir_shader_instructions_pass(nir,
