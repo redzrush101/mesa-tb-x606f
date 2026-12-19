@@ -1711,6 +1711,15 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    job->view_state.view_index = 0;
    job->pbe_3d_slice_mrt_mask = 0;
 
+   result = pvr_arch_render_state_ensure_spm(
+      cmd_buffer->device,
+      rstate,
+      hw_render,
+      sub_cmd->barrier_store || hw_render->requires_frag_pr,
+      sub_cmd->barrier_load);
+   if (result != VK_SUCCESS)
+      return result;
+
    if (sub_cmd->barrier_store) {
       /* Store to the SPM scratch buffer. */
 
@@ -5126,7 +5135,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                         NULL,
                                         rstate,
                                         1,
-                                        &dr_info->hw_render);
+                                        &dr_info->hw_render,
+                                        true);
    if (result != VK_SUCCESS)
       goto err_abort_before_sub_cmd;
 

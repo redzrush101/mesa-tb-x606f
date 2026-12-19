@@ -97,12 +97,74 @@ err_mutex_destroy:
    return false;
 }
 
+static VkResult
+pvr_render_state_init_spm(struct pvr_device *device,
+                           struct pvr_render_state *rstate,
+                           const struct pvr_renderpass_hwsetup_render *hw_render,
+                           uint32_t render_idx,
+                           bool needs_eot,
+                           bool needs_bgobj)
+{
+   struct pvr_spm_eot_state *eot =
+      &rstate->spm_eot_state_per_render[render_idx];
+   struct pvr_spm_bgobj_state *bgobj =
+      &rstate->spm_bgobj_state_per_render[render_idx];
+
+   if (needs_eot && !eot->pixel_event_program_data_upload) {
+      struct pvr_spm_eot_state new_eot = { 0 };
+      VkResult result =
+         pvr_arch_spm_init_eot_state(device, &new_eot, rstate, hw_render);
+      if (result != VK_SUCCESS)
+         return result;
+
+      *eot = new_eot;
+   }
+
+   if (needs_bgobj && !bgobj->pds_texture_data_upload) {
+      struct pvr_spm_bgobj_state new_bgobj = { 0 };
+      VkResult result =
+         pvr_arch_spm_init_bgobj_state(device, &new_bgobj, rstate, hw_render);
+      if (result != VK_SUCCESS)
+         return result;
+
+      *bgobj = new_bgobj;
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult pvr_arch_render_state_ensure_spm(
+   struct pvr_device *device,
+   struct pvr_render_state *rstate,
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   bool needs_eot,
+   bool needs_bgobj)
+{
+   if (!rstate->is_dynamic || (!needs_eot && !needs_bgobj))
+      return VK_SUCCESS;
+
+   assert(rstate->render_count == 1);
+
+   /* Use the render target's existing lock for lazy state publication.
+    * Each successful upload remains immutable until state destruction.
+    */
+   struct pvr_render_target *target = &rstate->render_targets[0];
+   pthread_mutex_lock(&target->mutex);
+   VkResult result =
+      pvr_render_state_init_spm(device, rstate, hw_render, 0,
+                               needs_eot, needs_bgobj);
+   pthread_mutex_unlock(&target->mutex);
+
+   return result;
+}
+
 VkResult
 pvr_arch_render_state_setup(struct pvr_device *device,
                             const VkAllocationCallbacks *pAllocator,
                             struct pvr_render_state *rstate,
                             uint32_t render_count,
-                            const struct pvr_renderpass_hwsetup_render *renders)
+                            const struct pvr_renderpass_hwsetup_render *renders,
+                            bool defer_spm)
 {
    struct pvr_spm_bgobj_state *spm_bgobj_state_per_render;
    struct pvr_spm_eot_state *spm_eot_state_per_render;
@@ -148,51 +210,32 @@ pvr_arch_render_state_setup(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_finish_render_targets;
 
+   rstate->render_count = render_count;
+   rstate->spm_eot_state_per_render = spm_eot_state_per_render;
+   rstate->spm_bgobj_state_per_render = spm_bgobj_state_per_render;
+
    result = pvr_arch_ppp_state_create(device,
                                       rstate->width,
                                       rstate->height,
                                       &rstate->ppp_state_bo,
                                       &rstate->ppp_state_size);
    if (result != VK_SUCCESS)
-      goto err_release_scratch_buffer;
+      goto err_cleanup_state;
 
-   uint32_t initialized_render_count = 0;
-   for (uint32_t i = 0; i < render_count; i++) {
-      result = pvr_arch_spm_init_eot_state(device,
-                                           &spm_eot_state_per_render[i],
-                                           rstate,
-                                           &renders[i]);
-      if (result != VK_SUCCESS)
-         goto err_finish_partial_states;
-
-      result = pvr_arch_spm_init_bgobj_state(device,
-                                             &spm_bgobj_state_per_render[i],
-                                             rstate,
-                                             &renders[i]);
-      if (result != VK_SUCCESS) {
-         pvr_spm_finish_eot_state(device, &spm_eot_state_per_render[i]);
-         goto err_finish_partial_states;
+   if (!defer_spm) {
+      for (uint32_t i = 0; i < render_count; i++) {
+         result =
+            pvr_render_state_init_spm(device, rstate, &renders[i], i, true, true);
+         if (result != VK_SUCCESS)
+            goto err_cleanup_state;
       }
-
-      initialized_render_count++;
    }
-
-   rstate->render_count = render_count;
-   rstate->spm_eot_state_per_render = spm_eot_state_per_render;
-   rstate->spm_bgobj_state_per_render = spm_bgobj_state_per_render;
 
    return VK_SUCCESS;
 
-err_finish_partial_states:
-   for (uint32_t j = 0; j < initialized_render_count; j++) {
-      pvr_spm_finish_bgobj_state(device, &spm_bgobj_state_per_render[j]);
-      pvr_spm_finish_eot_state(device, &spm_eot_state_per_render[j]);
-   }
-
-   pvr_bo_suballoc_free(rstate->ppp_state_bo);
-
-err_release_scratch_buffer:
-   pvr_spm_scratch_buffer_release(device, rstate->scratch_buffer);
+err_cleanup_state:
+   pvr_render_state_cleanup(device, pAllocator, rstate);
+   return result;
 
 err_finish_render_targets:
    pvr_render_targets_fini(rstate->render_targets, render_targets_count);
@@ -277,7 +320,8 @@ PVR_PER_ARCH(CreateFramebuffer)(VkDevice _device,
                                         pAllocator,
                                         rstate,
                                         pass->hw_setup->render_count,
-                                        pass->hw_setup->renders);
+                                        pass->hw_setup->renders,
+                                        false);
    if (result != VK_SUCCESS)
       goto err_free_framebuffer;
 
