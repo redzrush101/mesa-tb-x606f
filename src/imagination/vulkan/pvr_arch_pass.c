@@ -255,7 +255,7 @@ static bool pvr_render_load_op_multiview_load_should_be_clear(
    const struct pvr_per_view_attachment_first_use_info *first_use_info,
    uint32_t view_index)
 {
-   uint32_t first_use_view_index;
+   uint32_t first_subpass;
 
    if (!pass->multiview_enabled)
       return false;
@@ -266,13 +266,11 @@ static bool pvr_render_load_op_multiview_load_should_be_clear(
    if (color_init->op != VK_ATTACHMENT_LOAD_OP_LOAD)
       return false;
 
-   first_use_view_index =
-      first_use_info->first_subpass[view_index][color_init->index];
+   first_subpass = first_use_info->first_subpass[view_index][color_init->index];
 
-   /* Check that we're looking at the render where the attachment is used for
-    * the first time.
-    */
-   if (first_use_view_index != hw_render_index)
+   /* Multiple Vulkan subpasses can be merged into one hardware render. */
+   if (first_subpass == UINT32_MAX ||
+       pass->hw_setup->subpass_map[first_subpass].render != hw_render_index)
       return false;
 
    /* Check that the original load op was a clear op. */
@@ -462,7 +460,7 @@ static VkResult pvr_per_view_attachment_first_use_info_init(
 {
    size_t alloc_size;
 
-   if (!pass->attachment_count) {
+   if (!pass->multiview_enabled || !pass->attachment_count) {
       memset(first_use_info, 0, sizeof(*first_use_info));
 
       return VK_SUCCESS;
