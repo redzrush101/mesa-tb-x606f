@@ -773,6 +773,66 @@ static VkResult pvr_setup_texture_state_words(
    return VK_SUCCESS;
 }
 
+static uint32_t
+pvr_load_op_color_attachment_index(const struct pvr_load_op *load_op,
+                                    uint32_t color_idx)
+{
+   return load_op->is_hw_object
+             ? load_op->hw_render->color_init[color_idx].index
+             : load_op->subpass->color_attachments[color_idx];
+}
+
+static VkResult
+pvr_load_op_select_bound_program(struct pvr_cmd_buffer *cmd_buffer,
+                                 const struct pvr_load_op **selected,
+                                 struct pvr_load_op *variant)
+{
+   const struct pvr_render_pass_info *rp_info =
+      &cmd_buffer->state.render_pass_info;
+   const struct pvr_load_op *load_op = *selected;
+
+   if (rp_info->dynamic_render || !load_op->clears_loads_state.rt_load_mask)
+      return VK_SUCCESS;
+
+   /* Legacy render-pass programs are compiled without the framebuffer. A
+    * compatible attachment can be a slice of a 3D image, which needs a
+    * different sampler instruction even when the VkFormat is unchanged.
+    */
+   const uint32_t color_count = load_op->is_hw_object
+                                   ? load_op->hw_render->color_init_count
+                                   : load_op->subpass->color_count;
+   const uint32_t color_load_mask =
+      load_op->clears_loads_state.rt_load_mask & BITFIELD_MASK(color_count);
+   uint32_t slice_mask = 0;
+   u_foreach_bit (i, color_load_mask) {
+      const uint32_t idx = pvr_load_op_color_attachment_index(load_op, i);
+      if (idx != VK_ATTACHMENT_UNUSED &&
+          pvr_image_view_is_3d_slice(rp_info->attachments[idx]))
+         slice_mask |= BITFIELD_BIT(i);
+   }
+
+   if (!slice_mask)
+      return VK_SUCCESS;
+
+   *variant = *load_op;
+   variant->clears_loads_state.rt_2d_view_3d_mask = slice_mask;
+   variant->clears_loads_state.rta_load_clear = rp_info->rstate->layers > 1;
+
+   VkResult result =
+      pvr_arch_mrt_load_op_program_init(cmd_buffer->device, variant);
+   if (result != VK_SUCCESS)
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+   if (variant->owns_shader_resources) {
+      /* Only the command owns uncached uploads until its reset/destruction. */
+      list_add(&variant->usc_frag_prog_bo->link, &cmd_buffer->bo_list);
+      list_add(&variant->pds_frag_prog.pvr_bo->link, &cmd_buffer->bo_list);
+   }
+
+   *selected = variant;
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
                                         const struct pvr_load_op *load_op,
@@ -807,10 +867,7 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
       uint32_t attachment_idx;
       const VkClearValue *clear_value;
 
-      if (load_op->is_hw_object)
-         attachment_idx = load_op->hw_render->color_init[i].index;
-      else
-         attachment_idx = load_op->subpass->color_attachments[i];
+      attachment_idx = pvr_load_op_color_attachment_index(load_op, i);
 
       image_view = render_pass_info->attachments[attachment_idx];
       clear_value = &render_pass_info->clear_values[attachment_idx];
@@ -1046,15 +1103,21 @@ static VkResult pvr_load_op_state_data_create_and_upload(
 {
    for (uint32_t i = 0; i < load_op_state->load_op_count; i++) {
       const struct pvr_load_op *load_op = &load_op_state->load_ops[i];
+      struct pvr_load_op variant;
+      VkResult result =
+         pvr_load_op_select_bound_program(cmd_buffer, &load_op, &variant);
+      if (result != VK_SUCCESS)
+         return result;
+
       u_foreach_bit (view_index, load_op->view_mask) {
          uint64_t *normal = view_state->view[view_index].pds_bgnd_reg_values;
          uint64_t *partial = view_state->view[view_index].pr_pds_bgnd_reg_values;
          struct pvr_pds_upload program;
 
-         VkResult result = pvr_load_op_data_create_and_upload(cmd_buffer,
-                                                              load_op,
-                                                              view_index,
-                                                              &program);
+         result = pvr_load_op_data_create_and_upload(cmd_buffer,
+                                                     load_op,
+                                                     view_index,
+                                                     &program);
          if (result != VK_SUCCESS)
             return result;
 
@@ -3853,7 +3916,7 @@ static void pvr_emit_clear_words(struct pvr_cmd_buffer *const cmd_buffer,
 
 static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
                                               struct pvr_sub_cmd_gfx *sub_cmd,
-                                              struct pvr_load_op *load_op,
+                                              const struct pvr_load_op *load_op,
                                               uint32_t view_index,
                                               uint32_t isp_userpass)
 {
@@ -3937,13 +4000,18 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
 
 static VkResult pvr_cs_write_load_op(struct pvr_cmd_buffer *cmd_buffer,
                                      struct pvr_sub_cmd_gfx *sub_cmd,
-                                     struct pvr_load_op *load_op,
+                                     const struct pvr_load_op *load_op,
                                      uint32_t isp_userpass)
 {
    assert(load_op->view_mask);
 
+   struct pvr_load_op variant;
+   VkResult result =
+      pvr_load_op_select_bound_program(cmd_buffer, &load_op, &variant);
+   if (result != VK_SUCCESS)
+      return result;
+
    u_foreach_bit (view_index, load_op->view_mask) {
-      VkResult result;
 
       result = pvr_cs_write_load_op_for_view(cmd_buffer,
                                              sub_cmd,

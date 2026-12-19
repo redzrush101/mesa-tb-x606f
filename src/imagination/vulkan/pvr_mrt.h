@@ -266,6 +266,12 @@ VkResult
 #   define pvr_arch_load_op_shader_generate \
       PVR_PER_ARCH(load_op_shader_generate)
 
+VkResult PVR_PER_ARCH(mrt_load_op_program_init)(struct pvr_device *device,
+                                                struct pvr_load_op *load_op);
+
+#   define pvr_arch_mrt_load_op_program_init \
+      PVR_PER_ARCH(mrt_load_op_program_init)
+
 VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
                                           struct pvr_load_op_state **state);
 

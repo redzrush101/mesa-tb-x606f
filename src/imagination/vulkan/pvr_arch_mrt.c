@@ -602,8 +602,6 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
                                      struct pvr_load_op *load_op)
 {
    const struct pvr_dynamic_render_info *dr_info = rp_info->dr_info;
-   struct pvr_load_op_program program = { 0 };
-   VkResult result;
 
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
    load_op->clears_loads_state.rta_load_clear = rp_info->rstate->layers > 1;
@@ -643,6 +641,15 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
    load_op->view_mask = dr_info->hw_render.view_mask;
    load_op->is_hw_object = true;
    load_op->hw_render = &dr_info->hw_render;
+
+   return pvr_arch_mrt_load_op_program_init(device, load_op);
+}
+
+VkResult pvr_arch_mrt_load_op_program_init(struct pvr_device *device,
+                                            struct pvr_load_op *load_op)
+{
+   struct pvr_load_op_program program = { 0 };
+   VkResult result;
 
    struct pvr_load_op_cache_key key;
    if (!pvr_load_op_cache_key_init(&key, load_op)) {
