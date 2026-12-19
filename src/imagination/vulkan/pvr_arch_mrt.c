@@ -8,6 +8,9 @@
 #include "pvr_mrt.h"
 
 #include "vk_log.h"
+#include "util/u_atomic.h"
+
+#include "pvr_debug.h"
 
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
@@ -325,13 +328,282 @@ pvr_rendering_info_needs_load(const struct pvr_dynamic_render_info *dr_info)
    return false;
 }
 
+#define PVR_LOAD_OP_CACHE_MAX_ENTRIES 64
+
+struct pvr_load_op_cache_entry {
+   struct list_head link;
+   struct pvr_load_op_cache_key key;
+   struct pvr_load_op_program program;
+};
+
+enum pvr_load_op_cache_commit_result {
+   PVR_LOAD_OP_CACHE_COMMIT_INSERTED,
+   PVR_LOAD_OP_CACHE_COMMIT_DUPLICATE,
+   PVR_LOAD_OP_CACHE_COMMIT_FULL,
+};
+
+static inline void pvr_load_op_cache_stat_inc(uint64_t *counter)
+{
+   if (PVR_IS_DEBUG_SET(CACHE_STATS))
+      p_atomic_inc(counter);
+}
+
+static bool
+pvr_load_op_cache_key_init(struct pvr_load_op_cache_key *key,
+                           const struct pvr_load_op *load_op)
+{
+   const struct usc_mrt_setup *mrt = load_op->clears_loads_state.mrt_setup;
+   const uint32_t max_rts = PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS;
+   uint32_t valid_mask;
+
+   if (!mrt || mrt->num_render_targets > max_rts)
+      return false;
+   if (mrt->num_render_targets > 0 && !mrt->mrt_resources)
+      return false;
+
+   valid_mask = (1u << mrt->num_render_targets) - 1u;
+   if ((load_op->clears_loads_state.rt_clear_mask & ~valid_mask) ||
+       (load_op->clears_loads_state.rt_load_mask & ~valid_mask) ||
+       (load_op->clears_loads_state.rt_2d_view_3d_mask & ~valid_mask) ||
+       (load_op->clears_loads_state.unresolved_msaa_mask & ~valid_mask))
+      return false;
+
+   if (load_op->clears_loads_state.depth_clear_to_reg !=
+          PVR_NO_DEPTH_CLEAR_TO_REG &&
+       (load_op->clears_loads_state.depth_clear_to_reg < 0 ||
+        (uint32_t)load_op->clears_loads_state.depth_clear_to_reg >=
+           mrt->num_render_targets))
+      return false;
+
+   memset(key, 0, sizeof(*key));
+   key->rt_clear_mask = load_op->clears_loads_state.rt_clear_mask;
+   key->rt_load_mask = load_op->clears_loads_state.rt_load_mask;
+   key->rt_2d_view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
+   key->unresolved_msaa_mask =
+      load_op->clears_loads_state.unresolved_msaa_mask;
+   key->rta_load_clear = load_op->clears_loads_state.rta_load_clear;
+   key->depth_clear_to_reg =
+      load_op->clears_loads_state.depth_clear_to_reg;
+   key->resource_count = mrt->num_render_targets;
+   memcpy(key->dest_vk_format,
+          load_op->clears_loads_state.dest_vk_format,
+          sizeof(key->dest_vk_format));
+
+   const uint32_t rt_mask = key->rt_clear_mask | key->rt_load_mask;
+   for (uint32_t i = 0; i < key->resource_count; i++) {
+      const struct usc_mrt_resource *res = &mrt->mrt_resources[i];
+
+      if (res->type != USC_MRT_RESOURCE_TYPE_OUTPUT_REG &&
+          res->type != USC_MRT_RESOURCE_TYPE_MEMORY)
+         return false;
+
+      if (res->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG &&
+          res->reg.output_reg >= 8)
+         return false;
+
+      if (res->type == USC_MRT_RESOURCE_TYPE_MEMORY &&
+          res->mem.tile_buffer >= PVR_MAX_TILE_BUFFER_COUNT)
+         return false;
+
+      if ((rt_mask & BITFIELD_BIT(i)) &&
+          (key->dest_vk_format[i] == VK_FORMAT_UNDEFINED ||
+           pvr_get_pbe_accum_format_size_in_bytes(key->dest_vk_format[i]) == 0))
+         return false;
+
+      struct pvr_load_op_cache_resource *out = &key->resources[i];
+      out->type = res->type;
+      out->intermediate_size = res->intermediate_size;
+      if (res->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
+         out->output_reg = res->reg.output_reg;
+         out->reg_offset = res->reg.offset;
+      } else {
+         out->tile_buffer = res->mem.tile_buffer;
+         out->tile_offset_dw = res->mem.offset_dw;
+      }
+   }
+
+   return true;
+}
+
+static bool
+pvr_load_op_cache_key_equal(const struct pvr_load_op_cache_key *a,
+                            const struct pvr_load_op_cache_key *b)
+{
+   if (a->rt_clear_mask != b->rt_clear_mask ||
+       a->rt_load_mask != b->rt_load_mask ||
+       a->rt_2d_view_3d_mask != b->rt_2d_view_3d_mask ||
+       a->unresolved_msaa_mask != b->unresolved_msaa_mask ||
+       a->rta_load_clear != b->rta_load_clear ||
+       a->depth_clear_to_reg != b->depth_clear_to_reg ||
+       a->resource_count != b->resource_count)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(a->dest_vk_format); i++) {
+      if (a->dest_vk_format[i] != b->dest_vk_format[i])
+         return false;
+   }
+
+   for (uint32_t i = 0; i < a->resource_count; i++) {
+      const struct pvr_load_op_cache_resource *ra = &a->resources[i];
+      const struct pvr_load_op_cache_resource *rb = &b->resources[i];
+
+      if (ra->type != rb->type ||
+          ra->intermediate_size != rb->intermediate_size ||
+          ra->output_reg != rb->output_reg ||
+          ra->reg_offset != rb->reg_offset ||
+          ra->tile_buffer != rb->tile_buffer ||
+          ra->tile_offset_dw != rb->tile_offset_dw)
+         return false;
+   }
+
+   return true;
+}
+
+static void pvr_load_op_program_apply(struct pvr_load_op *load_op,
+                                      const struct pvr_load_op_program *program,
+                                      bool take_ownership)
+{
+   load_op->owns_shader_resources = take_ownership;
+   load_op->usc_frag_prog_bo = program->usc_frag_prog_bo;
+   load_op->pds_frag_prog = program->pds_frag_prog;
+   load_op->const_shareds_count = program->const_shareds_count;
+   load_op->shareds_count = program->shareds_count;
+   load_op->num_tile_buffers = program->num_tile_buffers;
+   load_op->temps_count = program->temps_count;
+}
+
+static VkResult
+pvr_load_op_program_generate(struct pvr_device *device,
+                             const struct pvr_load_op *template,
+                             struct pvr_load_op_program *program)
+{
+   struct pvr_load_op tmp = *template;
+   VkResult result;
+
+   tmp.is_hw_object = template->is_hw_object;
+   tmp.owns_shader_resources = true;
+   tmp.usc_frag_prog_bo = NULL;
+   tmp.pds_frag_prog = (struct pvr_pds_upload){ 0 };
+   tmp.pds_tex_state_prog = (struct pvr_pds_upload){ 0 };
+   tmp.const_shareds_count = 0;
+   tmp.shareds_count = 0;
+   tmp.num_tile_buffers = 0;
+   tmp.temps_count = 0;
+
+   result = pvr_arch_load_op_shader_generate(device, &device->vk.alloc, &tmp);
+   if (result != VK_SUCCESS)
+      return result;
+
+   memset(program, 0, sizeof(*program));
+   program->usc_frag_prog_bo = tmp.usc_frag_prog_bo;
+   program->pds_frag_prog = tmp.pds_frag_prog;
+   program->const_shareds_count = tmp.const_shareds_count;
+   program->shareds_count = tmp.shareds_count;
+   program->num_tile_buffers = tmp.num_tile_buffers;
+   program->temps_count = tmp.temps_count;
+   program->suballoc_bytes = tmp.usc_frag_prog_bo->size +
+                             tmp.pds_frag_prog.pvr_bo->size;
+
+   return VK_SUCCESS;
+}
+
+static void pvr_load_op_program_fini(struct pvr_device *device,
+                                     struct pvr_load_op_program *program)
+{
+   pvr_bo_suballoc_free(program->pds_frag_prog.pvr_bo);
+   pvr_bo_suballoc_free(program->usc_frag_prog_bo);
+   program->pds_frag_prog.pvr_bo = NULL;
+   program->usc_frag_prog_bo = NULL;
+}
+
+static void pvr_load_op_cache_entry_free(struct pvr_device *device,
+                                         struct pvr_load_op_cache_entry *entry)
+{
+   pvr_load_op_program_fini(device, &entry->program);
+   vk_free(&device->vk.alloc, entry);
+}
+
+static struct pvr_load_op_cache_entry *
+pvr_load_op_cache_lookup(struct pvr_device *device,
+                         const struct pvr_load_op_cache_key *key,
+                         bool *full)
+{
+   struct pvr_load_op_cache_entry *found = NULL;
+
+   simple_mtx_lock(&device->load_op_cache_mtx);
+   list_for_each_entry (struct pvr_load_op_cache_entry,
+                        entry,
+                        &device->load_op_cache,
+                        link) {
+      if (pvr_load_op_cache_key_equal(&entry->key, key)) {
+         found = entry;
+         break;
+      }
+   }
+   *full = device->load_op_cache_count >= PVR_LOAD_OP_CACHE_MAX_ENTRIES;
+   simple_mtx_unlock(&device->load_op_cache_mtx);
+
+   return found;
+}
+
+/* Commits generated metadata/program into the cache. On a duplicate key the
+ * existing entry's immutable program is copied out and the duplicate payload
+ * remains in entry for the caller to discard. On a full cache entry->program
+ * remains owned by entry for the caller to hand to the render. */
+static enum pvr_load_op_cache_commit_result
+pvr_load_op_cache_commit(struct pvr_device *device,
+                         struct pvr_load_op_cache_entry *entry,
+                         struct pvr_load_op_program *existing_program)
+{
+   enum pvr_load_op_cache_commit_result result;
+
+   simple_mtx_lock(&device->load_op_cache_mtx);
+   list_for_each_entry (struct pvr_load_op_cache_entry,
+                        existing,
+                        &device->load_op_cache,
+                        link) {
+      if (pvr_load_op_cache_key_equal(&existing->key, &entry->key)) {
+         *existing_program = existing->program;
+         result = PVR_LOAD_OP_CACHE_COMMIT_DUPLICATE;
+         goto out;
+      }
+   }
+
+   if (device->load_op_cache_count >= PVR_LOAD_OP_CACHE_MAX_ENTRIES) {
+      result = PVR_LOAD_OP_CACHE_COMMIT_FULL;
+      goto out;
+   }
+
+   list_addtail(&entry->link, &device->load_op_cache);
+   device->load_op_cache_count++;
+   device->load_op_cache_bytes += entry->program.suballoc_bytes;
+   result = PVR_LOAD_OP_CACHE_COMMIT_INSERTED;
+
+out:
+   simple_mtx_unlock(&device->load_op_cache_mtx);
+   return result;
+}
+
+void pvr_arch_mrt_load_op_cache_fini(struct pvr_device *device)
+{
+   list_for_each_entry_safe (struct pvr_load_op_cache_entry,
+                             entry,
+                             &device->load_op_cache,
+                             link) {
+      list_del(&entry->link);
+      pvr_load_op_cache_entry_free(device, entry);
+   }
+   device->load_op_cache_count = 0;
+   device->load_op_cache_bytes = 0;
+}
+
 static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
-                                     const VkAllocationCallbacks *alloc,
                                      const struct pvr_render_pass_info *rp_info,
                                      struct pvr_load_op *load_op,
                                      uint32_t view_idx)
 {
    const struct pvr_dynamic_render_info *dr_info = rp_info->dr_info;
+   struct pvr_load_op_program program = { 0 };
    VkResult result;
 
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
@@ -379,56 +651,122 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
 
    load_op->clears_loads_state.mrt_setup = &dr_info->hw_render.init_setup;
 
-   result = pvr_arch_load_op_shader_generate(device, alloc, load_op);
-   if (result != VK_SUCCESS) {
-      vk_free2(&device->vk.alloc, alloc, load_op);
-      return result;
-   }
-
    load_op->view_indices[0] = view_idx;
    load_op->view_count = 1;
 
    load_op->is_hw_object = true;
    load_op->hw_render = &dr_info->hw_render;
 
-   return VK_SUCCESS;
+   struct pvr_load_op_cache_key key;
+   if (!pvr_load_op_cache_key_init(&key, load_op)) {
+      pvr_load_op_cache_stat_inc(&device->load_op_cache_fallbacks_rejected_key);
+      result = pvr_load_op_program_generate(device, load_op, &program);
+      if (result != VK_SUCCESS)
+         return result;
+
+      pvr_load_op_program_apply(load_op, &program, true);
+      return VK_SUCCESS;
+   }
+
+   bool cache_full;
+   struct pvr_load_op_cache_entry *entry =
+      pvr_load_op_cache_lookup(device, &key, &cache_full);
+   if (entry) {
+      pvr_load_op_cache_stat_inc(&device->load_op_cache_hits);
+      pvr_load_op_program_apply(load_op, &entry->program, false);
+      return VK_SUCCESS;
+   }
+
+   pvr_load_op_cache_stat_inc(&device->load_op_cache_misses);
+
+   /* Generate the required USC/PDS payload before doing any optional cache
+    * bookkeeping so a metadata allocation failure cannot turn a generatable
+    * load operation into a recording failure.
+    */
+   result = pvr_load_op_program_generate(device, load_op, &program);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Entries are never evicted. A miss in an already full cache cannot
+    * turn into an insertion or a duplicate while the program is generated.
+    */
+   if (cache_full) {
+      pvr_load_op_cache_stat_inc(&device->load_op_cache_fallbacks_capacity);
+      pvr_load_op_program_apply(load_op, &program, true);
+      return VK_SUCCESS;
+   }
+
+   entry = vk_zalloc(&device->vk.alloc,
+                     sizeof(*entry),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!entry) {
+      pvr_load_op_cache_stat_inc(&device->load_op_cache_fallbacks_oom);
+      pvr_load_op_program_apply(load_op, &program, true);
+      return VK_SUCCESS;
+   }
+
+   entry->key = key;
+   entry->program = program;
+   memset(&program, 0, sizeof(program));
+
+   struct pvr_load_op_program existing_program = { 0 };
+   enum pvr_load_op_cache_commit_result commit =
+      pvr_load_op_cache_commit(device, entry, &existing_program);
+   switch (commit) {
+   case PVR_LOAD_OP_CACHE_COMMIT_INSERTED:
+      pvr_load_op_program_apply(load_op, &entry->program, false);
+      return VK_SUCCESS;
+
+   case PVR_LOAD_OP_CACHE_COMMIT_DUPLICATE:
+      pvr_load_op_program_fini(device, &entry->program);
+      vk_free(&device->vk.alloc, entry);
+      pvr_load_op_cache_stat_inc(&device->load_op_cache_duplicates);
+      pvr_load_op_program_apply(load_op, &existing_program, false);
+      return VK_SUCCESS;
+
+   case PVR_LOAD_OP_CACHE_COMMIT_FULL:
+      pvr_load_op_program_apply(load_op, &entry->program, true);
+      vk_free(&device->vk.alloc, entry);
+      pvr_load_op_cache_stat_inc(&device->load_op_cache_fallbacks_capacity);
+      return VK_SUCCESS;
+   }
+
+   UNREACHABLE("");
 }
 
 static void pvr_load_op_fini(struct pvr_load_op *load_op)
 {
    pvr_bo_suballoc_free(load_op->pds_tex_state_prog.pvr_bo);
+   load_op->pds_tex_state_prog.pvr_bo = NULL;
+
+   if (!load_op->owns_shader_resources)
+      return;
+
    pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
    pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);
-}
-
-static void pvr_load_op_destroy(struct pvr_device *device,
-                                const VkAllocationCallbacks *allocator,
-                                struct pvr_load_op *load_op)
-{
-   pvr_load_op_fini(load_op);
-   vk_free2(&device->vk.alloc, allocator, load_op);
+   load_op->pds_frag_prog.pvr_bo = NULL;
+   load_op->usc_frag_prog_bo = NULL;
 }
 
 void pvr_arch_mrt_load_op_state_cleanup(const struct pvr_device *device,
-                                        const VkAllocationCallbacks *alloc,
                                         struct pvr_load_op_state *state)
 {
    if (!state)
       return;
 
-   while (state->load_op_count--) {
-      const uint32_t load_op_idx = state->load_op_count;
+   while (state->load_op_count > 0) {
+      const uint32_t load_op_idx = --state->load_op_count;
       struct pvr_load_op *load_op = &state->load_ops[load_op_idx];
 
       pvr_load_op_fini(load_op);
    }
 
-   vk_free2(&device->vk.alloc, alloc, state);
+   vk_free(&device->vk.alloc, state);
 }
 
 static VkResult
 pvr_mrt_load_op_state_create(struct pvr_device *device,
-                             const VkAllocationCallbacks *alloc,
                              const struct pvr_render_pass_info *rp_info,
                              struct pvr_load_op_state **state)
 {
@@ -442,7 +780,9 @@ pvr_mrt_load_op_state_create(struct pvr_device *device,
    vk_multialloc_add(&ma, &load_op_state, __typeof__(*load_op_state), 1);
    vk_multialloc_add(&ma, &load_ops, __typeof__(*load_ops), view_count);
 
-   if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
+   if (!vk_multialloc_zalloc(&ma,
+                             &device->vk.alloc,
+                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    load_op_state->load_ops = load_ops;
@@ -451,7 +791,7 @@ pvr_mrt_load_op_state_create(struct pvr_device *device,
       struct pvr_load_op *const load_op =
          &load_op_state->load_ops[load_op_state->load_op_count];
 
-      result = pvr_mrt_load_op_init(device, alloc, rp_info, load_op, view_idx);
+      result = pvr_mrt_load_op_init(device, rp_info, load_op, view_idx);
       if (result != VK_SUCCESS)
          goto err_load_op_state_cleanup;
 
@@ -463,7 +803,7 @@ pvr_mrt_load_op_state_create(struct pvr_device *device,
    return VK_SUCCESS;
 
 err_load_op_state_cleanup:
-   pvr_arch_mrt_load_op_state_cleanup(device, alloc, load_op_state);
+   pvr_arch_mrt_load_op_state_cleanup(device, load_op_state);
 
    return result;
 }
@@ -531,7 +871,6 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_dynamic_render_info *dr_info =
       state->render_pass_info.dr_info;
    struct pvr_device *device = cmd_buffer->device;
-   const VkAllocationCallbacks *alloc = &device->vk.alloc;
    VkResult result = VK_SUCCESS;
 
    if (dr_info->mrt_setup->num_tile_buffers) {
@@ -552,7 +891,6 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
       return result;
 
    result = pvr_mrt_load_op_state_create(device,
-                                         alloc,
                                          &state->render_pass_info,
                                          load_op_state);
 

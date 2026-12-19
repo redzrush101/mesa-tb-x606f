@@ -10,6 +10,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <inttypes.h>
+#include <stdio.h>
+
 #include "pvr_device.h"
 
 #include "pvr_iface.h"
@@ -31,8 +34,10 @@
 #include "pvr_framebuffer.h"
 #include "pvr_free_list.h"
 #include "pvr_instance.h"
+#include "pvr_debug.h"
 #include "pvr_job_render.h"
 #include "pvr_macros.h"
+#include "pvr_mrt.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_queue.h"
@@ -861,6 +866,17 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
 
+   simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
+   list_inithead(&device->load_op_cache);
+   device->load_op_cache_count = 0;
+   device->load_op_cache_bytes = 0;
+   device->load_op_cache_hits = 0;
+   device->load_op_cache_misses = 0;
+   device->load_op_cache_duplicates = 0;
+   device->load_op_cache_fallbacks_rejected_key = 0;
+   device->load_op_cache_fallbacks_capacity = 0;
+   device->load_op_cache_fallbacks_oom = 0;
+
    *pDevice = pvr_device_to_handle(device);
 
    return VK_SUCCESS;
@@ -950,6 +966,34 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    }
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
+
+   if (PVR_IS_DEBUG_SET(CACHE_STATS)) {
+      const uint64_t fallbacks =
+         device->load_op_cache_fallbacks_rejected_key +
+         device->load_op_cache_fallbacks_capacity +
+         device->load_op_cache_fallbacks_oom;
+
+      fprintf(stderr,
+              "PVR cache stats: loadop_entries=%u"
+              " loadop_suballoc_bytes=%" PRIu64
+              " loadop_hits=%" PRIu64 " loadop_misses=%" PRIu64
+              " loadop_duplicates=%" PRIu64
+              " loadop_fallbacks=%" PRIu64
+              " loadop_fallbacks_rejected=%" PRIu64
+              " loadop_fallbacks_capacity=%" PRIu64
+              " loadop_fallbacks_oom=%" PRIu64 "\n",
+              device->load_op_cache_count,
+              device->load_op_cache_bytes,
+              device->load_op_cache_hits,
+              device->load_op_cache_misses,
+              device->load_op_cache_duplicates,
+              fallbacks,
+              device->load_op_cache_fallbacks_rejected_key,
+              device->load_op_cache_fallbacks_capacity,
+              device->load_op_cache_fallbacks_oom);
+   }
+   pvr_arch_mrt_load_op_cache_fini(device);
+   simple_mtx_destroy(&device->load_op_cache_mtx);
 
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);

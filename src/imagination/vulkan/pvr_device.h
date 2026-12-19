@@ -204,6 +204,17 @@ struct pvr_device {
    simple_mtx_t rs_mtx;
    struct list_head render_states;
 
+   simple_mtx_t load_op_cache_mtx;
+   struct list_head load_op_cache;
+   uint32_t load_op_cache_count;
+   uint64_t load_op_cache_bytes;
+   uint64_t load_op_cache_hits;
+   uint64_t load_op_cache_misses;
+   uint64_t load_op_cache_duplicates;
+   uint64_t load_op_cache_fallbacks_rejected_key;
+   uint64_t load_op_cache_fallbacks_capacity;
+   uint64_t load_op_cache_fallbacks_oom;
+
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
 };

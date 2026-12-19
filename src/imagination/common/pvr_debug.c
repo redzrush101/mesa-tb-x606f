@@ -38,6 +38,8 @@ static const struct debug_named_value debug_control[] = {
      "Dump descriptor set and pipeline layouts." },
    { "info", PVR_DEBUG_INFO,
      "Display information about the driver and device." },
+   { "cache_stats", PVR_DEBUG_CACHE_STATS,
+     "Report load-op program cache statistics at device teardown." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

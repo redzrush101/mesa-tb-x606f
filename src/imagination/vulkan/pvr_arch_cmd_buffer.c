@@ -4294,7 +4294,6 @@ static void pvr_dynamic_rendering_output_attachments_cleanup(
       return;
 
    pvr_arch_mrt_load_op_state_cleanup(device,
-                                      allocator,
                                       dr_info->hw_render.load_op_state);
 
    pvr_arch_destroy_mrt_setup(device, &dr_info->hw_render.eot_setup);

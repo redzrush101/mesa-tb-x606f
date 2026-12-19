@@ -101,8 +101,49 @@ struct usc_mrt_setup {
  */
 #define PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS (PVR_MAX_COLOR_ATTACHMENTS * 2)
 
+/* Immutable compiled/uploaded load-op shader resources. Shared by device-local
+ * cache entries; uncached fallbacks transfer the same payload into the
+ * per-render load operation so the generated resources are reused.
+ */
+struct pvr_load_op_program {
+   struct pvr_suballoc_bo *usc_frag_prog_bo;
+   struct pvr_pds_upload pds_frag_prog;
+
+   uint32_t const_shareds_count;
+   uint32_t shareds_count;
+   uint32_t num_tile_buffers;
+   uint32_t temps_count;
+   uint64_t suballoc_bytes;
+};
+
+struct pvr_load_op_cache_resource {
+   uint32_t type;
+   uint32_t intermediate_size;
+   uint32_t output_reg;
+   uint32_t reg_offset;
+   uint32_t tile_buffer;
+   uint32_t tile_offset_dw;
+};
+
+struct pvr_load_op_cache_key {
+   uint32_t rt_clear_mask;
+   uint32_t rt_load_mask;
+   uint32_t rt_2d_view_3d_mask;
+   uint32_t unresolved_msaa_mask;
+   uint32_t rta_load_clear;
+   int32_t depth_clear_to_reg;
+   uint32_t resource_count;
+   VkFormat dest_vk_format[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
+   struct pvr_load_op_cache_resource
+      resources[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
+};
+
 struct pvr_load_op {
    bool is_hw_object;
+   /* True when this load op owns its shader/PDS resources instead of
+    * referencing an immutable device-local cache entry.
+    */
+   bool owns_shader_resources;
 
    struct pvr_suballoc_bo *usc_frag_prog_bo;
    uint32_t const_shareds_count;
@@ -234,11 +275,15 @@ VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
 #   define pvr_arch_mrt_load_ops_setup PVR_PER_ARCH(mrt_load_ops_setup)
 
 void PVR_PER_ARCH(mrt_load_op_state_cleanup)(const struct pvr_device *device,
-                                             const VkAllocationCallbacks *alloc,
                                              struct pvr_load_op_state *state);
 
 #   define pvr_arch_mrt_load_op_state_cleanup \
       PVR_PER_ARCH(mrt_load_op_state_cleanup)
+
+void PVR_PER_ARCH(mrt_load_op_cache_fini)(struct pvr_device *device);
+
+#   define pvr_arch_mrt_load_op_cache_fini \
+      PVR_PER_ARCH(mrt_load_op_cache_fini)
 
 #endif /* PVR_PER_ARCH */
 
