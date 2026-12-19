@@ -259,8 +259,6 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
            ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_ALIGNMENT);
    struct pvr_device_static_clear_state *clear_state =
       device->static_clear_state;
-   uint32_t pds_texture_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
-   uint32_t pds_pixel_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    uint32_t usc_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    pco_shader *shaders[PVR_NUM_CLEAR_ATTACH_SHADERS];
    struct pvr_clear_attach_props props;
@@ -316,27 +314,14 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
       offset += shader_size;
    }
 
-   /* Upload PDS programs. */
-
-   alloc_size = 0;
-
-   for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
-      uint32_t program_size;
-
-      pdsc_program *texture_uniform =
-         device->pdsc_precomp_programs.texture_uniform;
-
-      pds_texture_program_offsets[u] = alloc_size;
-      alloc_size +=
-         ALIGN_POT(pdsc_program_data_size(texture_uniform), pds_prog_alignment);
-
-      program_size = pdsc_program_linked_size(
-         kick_usc,
-         ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET);
-
-      pds_pixel_program_offsets[u] = alloc_size;
-      alloc_size += ALIGN_POT(program_size, pds_prog_alignment);
-   }
+   /* Only the linked pixel programs are static. Color clears upload and
+    * patch their texture-uniform data separately for each set of constants.
+    */
+   const uint32_t code_offset = ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET;
+   const uint32_t pixel_stride =
+      ALIGN_POT(pdsc_program_linked_size(kick_usc, code_offset),
+                pds_prog_alignment);
+   alloc_size = ARRAY_SIZE(shaders) * pixel_stride;
 
    result = pvr_bo_suballoc(&device->suballoc_pds,
                             alloc_size,
@@ -356,13 +341,7 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
       pvr_bo_suballoc_get_map_addr(clear_state->pds_clear_attachment_programs);
 
    for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
-      pdsc_program *kick_usc = device->pdsc_precomp_programs.kick_usc;
-      pdsc_program *texture_uniform =
-         device->pdsc_precomp_programs.texture_uniform;
-
-      memcpy(ptr + pds_texture_program_offsets[0],
-             pdsc_program_data(texture_uniform),
-             pdsc_program_data_size(texture_uniform));
+      const uint32_t pixel_offset = u * pixel_stride;
 
       /* Pixel program to load fragment shader. */
       /* Configure fragment shader doutu instruction parameters */
@@ -374,15 +353,13 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
       };
 
       void *patch_ptr =
-         pdsc_program_write_linked(kick_usc,
-                                   ptr + pds_pixel_program_offsets[u],
-                                   32);
+         pdsc_program_write_linked(kick_usc, ptr + pixel_offset, code_offset);
       pdsc_patch_kick_usc(kick_usc, &cs_doutu, patch_ptr);
 
       clear_state->pds_clear_attachment_program_info[u] =
          (struct pvr_pds_clear_attachment_program_info){
             .pixel_program_offset =
-               PVR_DEV_ADDR(pds_upload_offset + pds_pixel_program_offsets[u]),
+               PVR_DEV_ADDR(pds_upload_offset + pixel_offset),
          };
    }
 
