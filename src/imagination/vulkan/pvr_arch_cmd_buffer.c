@@ -1698,43 +1698,52 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          spm_eot_state->pixel_event_program_data_offset;
       job->view_state.force_pds_pixel_event_data_offset_zero = true;
    } else {
+      const struct pvr_pds_upload *empty_eot =
+         &cmd_buffer->device->empty_eot.pds;
+      bool share_pixel_event =
+         !hw_render->eot_surface_count && empty_eot->pvr_bo;
       struct pvr_pds_upload pds_pixel_event_program;
       struct pvr_emit_state emit_state = { 0 };
+
+      if (share_pixel_event)
+         pds_pixel_event_program = *empty_eot;
+
       memset(emit_state.tile_buffer_ids,
              ~0,
              sizeof(emit_state.tile_buffer_ids));
 
       u_foreach_bit (view_idx, hw_render->view_mask) {
-         const struct pvr_pds_upload *empty_eot =
-            &cmd_buffer->device->empty_eot.pds;
+         if (!share_pixel_event) {
+            pvr_setup_emit_state(dev_info,
+                                 hw_render,
+                                 render_pass_info,
+                                 view_idx,
+                                 &emit_state);
 
-         if (!hw_render->eot_surface_count && empty_eot->pvr_bo) {
-            job->view_state.view[view_idx].pds_pixel_event_data_offset =
-               empty_eot->data_offset;
-            continue;
+            unsigned pixel_output_width =
+               pvr_get_pixel_output_width(hw_render, dev_info);
+
+            result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
+               cmd_buffer,
+               emit_state.emit_count,
+               emit_state.pbe_cs_words[0],
+               emit_state.tile_buffer_ids,
+               emit_state.layer_size,
+               pixel_output_width,
+               &pds_pixel_event_program);
+            if (result != VK_SUCCESS)
+               return result;
+
+            /* A 3D emit selects the view's slice through the PBE registers,
+             * not through the USC/PDS program. Do not share if even one 2D
+             * surface has a different address in each view.
+             */
+            share_pixel_event =
+               !hw_render->eot_surface_count ||
+               emit_state.pbe_3d_slice_mrt_mask ==
+                  BITFIELD_MASK(emit_state.emit_count);
          }
 
-         pvr_setup_emit_state(dev_info,
-                              hw_render,
-                              render_pass_info,
-                              view_idx,
-                              &emit_state);
-
-         unsigned pixel_output_width =
-            pvr_get_pixel_output_width(hw_render, dev_info);
-
-         result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
-            cmd_buffer,
-            emit_state.emit_count,
-            emit_state.pbe_cs_words[0],
-            emit_state.tile_buffer_ids,
-            emit_state.layer_size,
-            pixel_output_width,
-            &pds_pixel_event_program);
-         if (result != VK_SUCCESS)
-            return result;
-
-         /* Configure the job view state */
          job->view_state.view[view_idx].pds_pixel_event_data_offset =
             pds_pixel_event_program.data_offset;
       }
