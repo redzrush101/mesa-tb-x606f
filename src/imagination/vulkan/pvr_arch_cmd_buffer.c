@@ -4984,8 +4984,14 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       assert(state->current_sub_cmd->is_dynamic_render);
       assert(state->current_sub_cmd->is_suspend);
 
-      if (!suspend)
-         state->current_sub_cmd->is_suspend = false;
+      /* Keep the recorded render-instance logical suspension flag in sync
+       * with the active sub-command. A later internal split (query pool change
+       * or secondary execution) starts another graphics sub-command from
+       * render_pass_info, and must not inherit a stale suspending flag that
+       * suppresses fragment completion and leaves the submit chain open.
+       */
+      state->current_sub_cmd->is_suspend = suspend;
+      state->render_pass_info.suspend = suspend;
 
       return;
    }
