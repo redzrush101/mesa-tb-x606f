@@ -191,7 +191,15 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                    sub_cmd->transfer.transfer_cmds,
                                    link) {
             list_del(&transfer_cmd->link);
-            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+            if (!transfer_cmd->allocated_in_batch)
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+         }
+         list_for_each_entry_safe (struct pvr_transfer_cmd_batch,
+                                   batch,
+                                   &sub_cmd->transfer.batches,
+                                   link) {
+            list_del(&batch->link);
+            vk_free(&cmd_buffer->vk.pool->alloc, batch);
          }
          break;
 
@@ -2920,6 +2928,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    case PVR_SUB_CMD_TYPE_TRANSFER:
       sub_cmd->transfer.transfer_cmds = &sub_cmd->transfer.transfer_cmds_priv;
       list_inithead(sub_cmd->transfer.transfer_cmds);
+      list_inithead(&sub_cmd->transfer.batches);
       break;
 
    case PVR_SUB_CMD_TYPE_EVENT:

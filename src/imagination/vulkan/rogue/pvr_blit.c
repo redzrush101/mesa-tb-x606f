@@ -1079,6 +1079,89 @@ end_cmd_copy_buffer_to_image2:
    PVR_TRACE_END_TRANSFER(cmd_buffer);
 }
 
+static void
+pvr_init_image_readback(struct pvr_transfer_cmd *transfer_cmd,
+                        const struct pvr_transfer_cmd_surface *src,
+                        const VkRect2D *src_rect,
+                        const struct pvr_transfer_cmd_surface *dst,
+                        const VkRect2D *dst_rect)
+{
+   transfer_cmd->sources[0].surface = *src;
+   transfer_cmd->sources[0].mappings[0].src_rect = *src_rect;
+   transfer_cmd->sources[0].mappings[0].dst_rect = *dst_rect;
+   transfer_cmd->sources[0].mapping_count = 1;
+   transfer_cmd->source_count = 1;
+   transfer_cmd->dst = *dst;
+   transfer_cmd->scissor = *dst_rect;
+}
+
+static VkResult
+pvr_copy_image_to_buffer_split_rows(struct pvr_cmd_buffer *cmd_buffer,
+                                    const struct pvr_transfer_cmd_surface *src,
+                                    const VkRect2D *src_rect,
+                                    struct pvr_transfer_cmd_surface dst,
+                                    VkDeviceSize row_pitch_B)
+{
+   VkResult result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pvr_sub_cmd_transfer *sub_cmd =
+      &cmd_buffer->state.current_sub_cmd->transfer;
+   assert(cmd_buffer->state.current_sub_cmd->owned);
+
+   const VkRect2D dst_rect = { .extent = { src_rect->extent.width, 1 } };
+   VkRect2D row_rect = { .offset = src_rect->offset, .extent = dst_rect.extent };
+   dst.height = 1;
+   dst.stride = align(dst.stride, 2);
+
+   /* Keep batches bounded. The one-row workaround still emits exactly the
+    * same transfers in order but need not call the app allocator for each.
+    */
+   uint32_t rows_per_batch = 16;
+   for (uint32_t row = 0; row < src_rect->extent.height;) {
+      uint32_t count = MIN2(rows_per_batch, src_rect->extent.height - row);
+      struct pvr_transfer_cmd_batch *batch = NULL;
+      struct pvr_transfer_cmd *cmds;
+
+      if (count > 1) {
+         batch = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                           sizeof(*batch) + count * sizeof(*batch->cmds),
+                           8,
+                           VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      }
+
+      if (batch) {
+         list_addtail(&batch->link, &sub_cmd->batches);
+         cmds = batch->cmds;
+      } else {
+         /* A larger allocation is optional. Finish this slice with the
+          * original per-row allocations if the application refuses a batch.
+          */
+         count = rows_per_batch = 1;
+         cmds = pvr_transfer_cmd_alloc(cmd_buffer);
+         if (!cmds)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+
+      for (uint32_t n = 0; n < count; n++, row++) {
+         struct pvr_transfer_cmd *transfer_cmd = &cmds[n];
+         if (batch) {
+            pvr_transfer_cmd_init_default(cmd_buffer, transfer_cmd);
+            transfer_cmd->allocated_in_batch = true;
+         }
+         pvr_init_image_readback(transfer_cmd, src, &row_rect, &dst, &dst_rect);
+         list_addtail(&transfer_cmd->link, sub_cmd->transfer_cmds);
+
+         dst.dev_addr.addr += row_pitch_B;
+         row_rect.offset.y++;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
 VkResult
 pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const struct pvr_image *const image,
@@ -1168,48 +1251,27 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
          const bool split_rows =
             row_pitch_workaround &&
             (dst_blocksize != 1U || (dst_surface.dev_addr.addr & 3U) != 0U);
-         const uint32_t row_count = split_rows ? dst_rect.extent.height : 1U;
+         VkResult result;
 
-         /* TODO: See if we can allocate all the transfer cmds in one go. */
-         for (uint32_t row = 0; row < row_count; row++) {
-            struct pvr_transfer_cmd *transfer_cmd;
-            VkResult result;
-
-            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+         if (split_rows) {
+            result = pvr_copy_image_to_buffer_split_rows(cmd_buffer,
+                                                        &src_surface,
+                                                        &src_rect,
+                                                        dst_surface,
+                                                        layout.row_stride_B);
+            if (result != VK_SUCCESS)
+               return result;
+         } else {
+            struct pvr_transfer_cmd *transfer_cmd =
+               pvr_transfer_cmd_alloc(cmd_buffer);
             if (!transfer_cmd)
-               return vk_error(cmd_buffer->device,
-                               VK_ERROR_OUT_OF_HOST_MEMORY);
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-            if (split_rows) {
-               transfer_cmd->sources[0].mappings[0].src_rect = (VkRect2D){
-                  .offset = { src_rect.offset.x,
-                              src_rect.offset.y + (int32_t)row },
-                  .extent = { dst_rect.extent.width, 1U },
-               };
-               transfer_cmd->sources[0].mappings[0].dst_rect = (VkRect2D){
-                  .offset = { 0, 0 },
-                  .extent = { dst_rect.extent.width, 1U },
-               };
-            } else {
-               transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
-               transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
-            }
-            transfer_cmd->sources[0].mapping_count++;
-
-            transfer_cmd->sources[0].surface = src_surface;
-            transfer_cmd->source_count = 1;
-
-            transfer_cmd->dst = dst_surface;
-            transfer_cmd->dst.dev_addr.addr +=
-               (VkDeviceSize)row * layout.row_stride_B;
-            if (split_rows) {
-               transfer_cmd->dst.height = 1U;
-               if ((transfer_cmd->dst.stride & 1U) != 0U)
-                  transfer_cmd->dst.stride++;
-            }
-
-            transfer_cmd->scissor =
-               transfer_cmd->sources[0].mappings[0].dst_rect;
+            pvr_init_image_readback(transfer_cmd,
+                                    &src_surface,
+                                    &src_rect,
+                                    &dst_surface,
+                                    &dst_rect);
 
             result =
                pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);

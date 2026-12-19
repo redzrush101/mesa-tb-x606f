@@ -114,6 +114,14 @@ struct pvr_transfer_cmd {
     * cmd_buffer::bo_list head.
     */
    struct pvr_cmd_buffer *cmd_buffer;
+
+   bool allocated_in_batch;
+};
+
+/* Owned by the transfer sub-command, not the individual list entries. */
+struct pvr_transfer_cmd_batch {
+   struct list_head link;
+   struct pvr_transfer_cmd cmds[];
 };
 
 struct pvr_unbound_deferred_clear {
@@ -261,6 +269,9 @@ struct pvr_sub_cmd_transfer {
     * directly, but always use the transfer_cmds pointer above.
     */
    struct list_head transfer_cmds_priv;
+
+   /* Free these after unlinking the transfer command entries. */
+   struct list_head batches;
 };
 
 struct pvr_sub_cmd_event {
