@@ -63,66 +63,61 @@ static bool pvr_is_subpass_initops_flush_needed(
    const struct pvr_render_pass *pass,
    const struct pvr_renderpass_hwsetup_render *hw_render)
 {
-   struct pvr_render_subpass *subpass = &pass->subpasses[0];
-   uint32_t render_loadop_mask = 0;
-   uint32_t color_attachment_mask;
-
-   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
-      VkAttachmentLoadOp op = hw_render->color_init[i].op;
-      if (op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-          op != VK_ATTACHMENT_LOAD_OP_NONE) {
-         render_loadop_mask |= (1 << hw_render->color_init[i].index);
-      }
-   }
-
-   /* If there are no load ops then there's nothing to flush. */
-   if (render_loadop_mask == 0)
+   if (!hw_render->color_init_count)
       return false;
 
-   /* If the first subpass has any input attachments, they need to be
-    * initialized with the result of the load op. Since the input attachment
-    * may be read from fragments with an opaque pass type, the load ops must be
-    * flushed or else they would be obscured and eliminated by HSR.
-    */
-   if (subpass->input_count != 0)
-      return true;
+   const struct pvr_render_subpass *subpass =
+      &pass->subpasses[hw_render->subpasses[0].index];
 
-   color_attachment_mask = 0;
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      const struct pvr_renderpass_colorinit *init = &hw_render->color_init[i];
 
-   for (uint32_t i = 0; i < subpass->color_count; i++) {
-      const uint32_t color_idx = subpass->color_attachments[i];
+      if (init->op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          init->op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
 
-      if (color_idx != VK_ATTACHMENT_UNUSED)
-         color_attachment_mask |= (1 << pass->attachments[color_idx].index);
+      /* Input attachments can be read by opaque fragments. Keep the
+       * load-op results separate so they aren't discarded by HSR.
+       */
+      if (subpass->input_count)
+         return true;
+
+      /* A load or clear can share the first user pass only when its
+       * attachment is written by that subpass. Attachment indices are
+       * render-pass-wide; the number of MRT slots does not bound them.
+       */
+      bool is_written = false;
+      for (uint32_t j = 0; j < subpass->color_count; j++) {
+         if (subpass->color_attachments[j] == init->index) {
+            is_written = true;
+            break;
+         }
+      }
+
+      if (!is_written)
+         return true;
    }
 
-   /* If the first subpass does not write to all attachments which have a load
-    * op then the load ops need to be flushed to ensure they don't get obscured
-    * and removed by HSR.
-    */
-   return (render_loadop_mask & color_attachment_mask) != render_loadop_mask;
+   return false;
 }
 
-static void
-pvr_init_subpass_isp_userpass(struct pvr_renderpass_hwsetup *hw_setup,
-                              struct pvr_render_pass *pass,
-                              struct pvr_render_subpass *subpasses)
+static void pvr_init_subpass_isp_userpass(struct pvr_render_pass *pass)
 {
-   uint32_t subpass_idx = 0;
+   const struct pvr_renderpass_hwsetup *hw_setup = pass->hw_setup;
 
    for (uint32_t i = 0; i < hw_setup->render_count; i++) {
-      struct pvr_renderpass_hwsetup_render *hw_render = &hw_setup->renders[i];
+      const struct pvr_renderpass_hwsetup_render *hw_render =
+         &hw_setup->renders[i];
       const uint32_t initial_isp_userpass =
          (uint32_t)pvr_is_subpass_initops_flush_needed(pass, hw_render);
 
       for (uint32_t j = 0; j < hw_render->subpass_count; j++) {
-         subpasses[subpass_idx].isp_userpass =
+         const uint32_t index = hw_render->subpasses[j].index;
+
+         pass->subpasses[index].isp_userpass =
             (j + initial_isp_userpass) & ROGUE_CR_ISP_CTL_UPASS_START_SIZE_MAX;
-         subpass_idx++;
       }
    }
-
-   assert(subpass_idx == pass->subpass_count);
 }
 
 static inline bool pvr_has_output_register_writes(
@@ -1060,7 +1055,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_free_pass;
 
-   pvr_init_subpass_isp_userpass(pass->hw_setup, pass, pass->subpasses);
+   pvr_init_subpass_isp_userpass(pass);
 
    result = pvr_render_pass_load_ops_setup(device, alloc, pass);
    if (result != VK_SUCCESS)
