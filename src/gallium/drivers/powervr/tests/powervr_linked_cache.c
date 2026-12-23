@@ -307,7 +307,8 @@ int main(int argc, char **argv)
    const bool prove = tex && (!tex_vs || !strstr(mode, "-off"));
    const bool image_bit = tex && (strstr(mode, "-10") || strstr(mode, "-11"));
    const bool sampler_bit = tex && (strstr(mode, "-01") || strstr(mode, "-11"));
-   const bool warm = !strcmp(mode, "warm") || !strcmp(mode, "alias") ||
+   const bool disabled_ops = !strcmp(mode, "disabled-ops");
+   const bool warm = !strcmp(mode, "warm") || !strcmp(mode, "alias") || disabled_ops ||
                      truncate || badslot || (tex && strstr(mode, "-warm"));
    const bool corrupt = !strcmp(mode, "corrupt");
    unsigned seed = getpid();
@@ -342,6 +343,13 @@ int main(int argc, char **argv)
                                               PIPE_FORMAT_R8G8B8A8_UNORM;
    struct powervr_blend_state blend = { 0 };
    blend.base.rt[0].colormask = changed ? 3 : 7;
+   if (disabled_ops) {
+      blend.base.rt[0].rgb_func = PIPE_BLEND_REVERSE_SUBTRACT;
+      blend.base.rt[0].alpha_func = PIPE_BLEND_REVERSE_SUBTRACT;
+      blend.base.rt[0].rgb_src_factor = PIPE_BLENDFACTOR_CONST_ALPHA;
+      blend.base.rt[0].alpha_dst_factor = PIPE_BLENDFACTOR_CONST_ALPHA;
+      blend.base.logicop_func = PIPE_LOGICOP_XOR;
+   }
    struct powervr_vertex_elements_state elems = { .count = 1 };
    elems.elements[0].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
    struct powervr_context ctx = { .screen = s, .fb = &fb, .blend = &blend, .velems = &elems };

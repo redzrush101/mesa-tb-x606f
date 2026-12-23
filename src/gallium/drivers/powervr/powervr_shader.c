@@ -273,19 +273,24 @@ powervr_variant_key_init(struct powervr_context *ctx,
          const struct pipe_rt_blend_state *rt =
             &blend->rt[blend->independent_blend_enable ? i : 0];
 
-         key->blend_rt[i] = (struct powervr_blend_rt_key){
-            .blend_enable = rt->blend_enable,
-            .colormask = rt->colormask,
-            .rgb_func = rt->rgb_func,
-            .alpha_func = rt->alpha_func,
-            .rgb_src = rt->rgb_src_factor,
-            .rgb_dst = rt->rgb_dst_factor,
-            .alpha_src = rt->alpha_src_factor,
-            .alpha_dst = rt->alpha_dst_factor,
-         };
+         struct powervr_blend_rt_key *dst = &key->blend_rt[i];
+         dst->blend_enable = rt->blend_enable;
+         dst->colormask = rt->colormask;
+         /* powervr_blend_options substitutes fixed copy equations when
+          * blending is disabled. Those unused fields must not key USC.
+          */
+         if (dst->blend_enable) {
+            dst->rgb_func = rt->rgb_func;
+            dst->alpha_func = rt->alpha_func;
+            dst->rgb_src = rt->rgb_src_factor;
+            dst->rgb_dst = rt->rgb_dst_factor;
+            dst->alpha_src = rt->alpha_src_factor;
+            dst->alpha_dst = rt->alpha_dst_factor;
+         }
       }
       key->logicop_enable = blend->logicop_enable;
-      key->logicop_func = blend->logicop_func;
+      if (key->logicop_enable)
+         key->logicop_func = blend->logicop_func;
    } else {
       for (unsigned i = 0; i < nr_rt; i++)
          key->blend_rt[i].colormask = 0xf;

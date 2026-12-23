@@ -36,6 +36,8 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
         sys.exit('Expected an admitted relative branch')
     if run('alias')['USC'] != cold['USC']:
         sys.exit('Equivalent mapped RT formats must hit the same object')
+    if run('disabled-ops')['USC'] != cold['USC']:
+        sys.exit('Disabled blend equations and logic ops must hit the same object')
     for mode in ('changed', 'format', 'address', 'size', 'no-depth', 'varyings', 'retry'):
         run(mode)
     for damage in ('truncate', 'badslot'):
