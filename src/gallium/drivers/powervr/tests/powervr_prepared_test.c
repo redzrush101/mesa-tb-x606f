@@ -5,7 +5,13 @@
 /* Exercise draw_vbo, the real PDS generators, packers and batch pins without
  * a DRM device. Give every upload a distinct address and count L1 probes.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
+#include "util/os_time.h"
 #include "common/pvr_device_info.h"
 #include "nir_xfb_info.h"
 #include "pdsc/pdsc_isa_pack.h"
@@ -34,6 +40,53 @@ static struct pvr_device_info dev;
 static struct powervr_variant shader;
 static unsigned probes, uploads, cursor, fail_at, bo_refs;
 static alignas(64) uint8_t arena[65536];
+static int mock_fd, wait_ret;
+static unsigned handles, live_handles, waits;
+static uint64_t waited_point, waited_deadline;
+
+WRAP(pvr_drm_fd);
+int __wrap_pvr_drm_fd(const struct pvr_drm *drm) { return mock_fd; }
+WRAP(drmGetCap);
+int __wrap_drmGetCap(int fd, uint64_t cap, uint64_t *value)
+{
+   CHECK(cap == DRM_CAP_SYNCOBJ_TIMELINE && fd != mock_fd);
+   CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+   *value = 1;
+   return 0;
+}
+WRAP(drmSyncobjCreate);
+int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   *handle = ++handles;
+   ++live_handles;
+   return 0;
+}
+WRAP(drmSyncobjDestroy);
+int __wrap_drmSyncobjDestroy(int fd, uint32_t handle)
+{
+   CHECK(live_handles);
+   --live_handles;
+   return 0;
+}
+WRAP(drmSyncobjTimelineWait);
+int __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                                 unsigned count, int64_t deadline, unsigned flags,
+                                 uint32_t *first)
+{
+   CHECK(count == 1 && fcntl(fd, F_GETFD) != -1);
+   ++waits;
+   waited_deadline = deadline;
+   waited_point = points[0];
+   return wait_ret;
+}
+WRAP(drmSyncobjWait);
+int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
+                         int64_t deadline, unsigned flags, uint32_t *first)
+{
+   const uint64_t point = 0;
+   return __wrap_drmSyncobjTimelineWait(fd, handles, (uint64_t *)&point,
+                                       count, deadline, flags, first);
+}
 
 WRAP(pvr_drm_info);
 const struct pvr_device_info *__wrap_pvr_drm_info(const struct pvr_drm *drm)
@@ -208,6 +261,64 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    ralloc_free(xfb_info);
 }
 
+static struct powervr_batch *
+accept_mock_batch(struct powervr_context *ctx)
+{
+   struct powervr_batch *batch = CALLOC_STRUCT(powervr_batch);
+   CHECK(batch);
+   batch->ctx = ctx;
+   batch->vis_slot = UINT32_MAX;
+   powervr_batch_refs_init(batch);
+   batch->fence = powervr_fence_create(ctx, false);
+   CHECK(batch->fence);
+   powervr_context_accept(ctx, batch);
+   return batch;
+}
+
+static void
+test_completion(struct powervr_screen *screen)
+{
+   struct powervr_context a = { .screen = screen }, b = { .screen = screen };
+   a.base.screen = b.base.screen = &screen->base;
+   screen->async_chain_enabled = true;
+   list_inithead(&a.submitted);
+   list_inithead(&b.submitted);
+   a.timeline = powervr_timeline_create(screen);
+   b.timeline = powervr_timeline_create(screen);
+   CHECK(a.timeline && b.timeline);
+   struct powervr_batch *first = accept_mock_batch(&a);
+   struct powervr_batch *other = accept_mock_batch(&b);
+   CHECK(((struct powervr_fence *)first->fence)->point.handle !=
+         ((struct powervr_fence *)other->fence)->point.handle);
+   CHECK(((struct powervr_fence *)other->fence)->point.value == 1);
+
+   struct powervr_batch *last = accept_mock_batch(&a);
+   wait_ret = -ETIME;
+   CHECK(!powervr_context_wait_through(&a, last, true, POWERVR_WAIT_MAP_READ));
+   CHECK(waits == 1 && waited_point == 2 && waited_deadline == 0);
+   CHECK(powervr_context_submitted_count(&a) == 2);
+   wait_ret = 0;
+   CHECK(powervr_context_wait_through(&a, last, true, POWERVR_WAIT_MAP_READ));
+   CHECK(waits == 2 && waited_deadline == 0 && list_is_empty(&a.submitted));
+   CHECK(powervr_context_submitted_count(&b) == 1);
+   CHECK(powervr_context_wait_idle(&b, POWERVR_WAIT_IDLE));
+   CHECK(waits == 3 && waited_point == 1 && waited_deadline == INT64_MAX);
+
+   powervr_timeline_unref(a.timeline);
+   powervr_timeline_unref(b.timeline);
+   a.timeline = NULL;
+   CHECK(powervr_fence_wait(a.last_submit, 0, POWERVR_WAIT_CLIENT));
+   CHECK(waits == 4 && waited_point == 2);
+   screen->base.fence_reference(&screen->base, &b.last_submit, NULL);
+
+   accept_mock_batch(&a);
+   accept_mock_batch(&a);
+   CHECK(powervr_context_wait_idle(&a, POWERVR_WAIT_IDLE));
+   CHECK(waits == 6 && waited_point == 0);
+   screen->base.fence_reference(&screen->base, &a.last_submit, NULL);
+   CHECK(!live_handles);
+}
+
 int main(void)
 {
    static struct powervr_screen screen;
@@ -234,6 +345,12 @@ int main(void)
 
    CHECK(!pvr_device_info_init(&dev, PVR_BVNC_PACK(22, 87, 104, 18)));
    simple_mtx_init(&screen.program_lock, mtx_plain);
+   simple_mtx_init(&screen.writer_lock, mtx_plain);
+   list_inithead(&screen.writers);
+   mock_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   CHECK(mock_fd >= 0 && powervr_sync_init(&screen));
+   powervr_fence_screen_init(&screen.base);
+   test_completion(&screen);
    ctx.screen = &screen;
    ctx.recording = &batch;
    ctx.fb = &fb;
@@ -299,5 +416,8 @@ int main(void)
       for (unsigned i = 0; i < POWERVR_PDS_TEMPLATE_SHAPES; i++)
          ralloc_free(screen.pds_templates[k][i]);
    simple_mtx_destroy(&screen.program_lock);
+   simple_mtx_destroy(&screen.writer_lock);
+   powervr_sync_fini(&screen);
+   close(mock_fd);
    return 0;
 }

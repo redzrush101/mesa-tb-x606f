@@ -675,6 +675,7 @@ powervr_xfb_prepare_init(struct powervr_batch *batch,
       if (!powervr_batch_add_resource(batch, target->buffer) ||
           !powervr_batch_add_bo(batch, res->bo, true))
          goto out;
+      batch->non_pbe_write = true;
 
       uint64_t *values = powervr_batch_upload(
          batch, &batch->ctx->screen->general_pool,

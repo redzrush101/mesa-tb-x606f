@@ -34,28 +34,12 @@ static void
 powervr_context_destroy(struct pipe_context *pctx)
 {
    struct powervr_context *ctx = powervr_context(pctx);
-   bool retain = false;
-
-   /* If completion cannot be proven, freeing storage the GPU may still read
-    * is worse than retaining it at teardown.
+   /* Do not wait on a point that may never have been installed. If we
+    * cannot prove quiescence we retain every owner, including the screen.
     */
-   if (!powervr_context_wait_idle(ctx)) {
+   if (!powervr_context_wait_idle(ctx, POWERVR_WAIT_IDLE)) {
       mesa_loge("powervr: teardown could not prove the GPU is idle; "
                 "retaining in-flight ownership");
-      retain = true;
-   }
-
-   /* A compute submission whose completion wait failed is only released
-    * once a later wait can prove the GPU is done with it.
-    */
-   powervr_compute_ctx_drain(ctx);
-   if (ctx->compute.pending) {
-      mesa_loge("powervr: teardown could not prove retained compute "
-                "completion; retaining in-flight ownership");
-      retain = true;
-   }
-
-   if (retain) {
       p_atomic_set(&ctx->screen->retain_on_teardown, 1);
       return;
    }
@@ -110,8 +94,8 @@ powervr_context_destroy(struct pipe_context *pctx)
    if (ctx->dummy_sampler_state)
       pctx->delete_sampler_state(pctx, ctx->dummy_sampler_state);
 
+   powervr_timeline_unref(ctx->timeline);
    powervr_job_ctx_fini(&ctx->job);
-
    powervr_compute_ctx_fini(&ctx->compute);
 
    util_primconvert_destroy(ctx->primconvert);
@@ -131,13 +115,14 @@ powervr_context_drain_pending_waits(struct powervr_context *ctx)
    struct pipe_screen *pscreen = ctx->base.screen;
 
    while (ctx->num_pending_waits) {
-      if (!powervr_fence_wait(ctx->screen, ctx->pending_waits[0],
-                             OS_TIMEOUT_INFINITE)) {
+      if (!powervr_fence_wait(ctx->pending_waits[0], OS_TIMEOUT_INFINITE,
+                              POWERVR_WAIT_PENDING_FENCE)) {
          /* Keep the reference: releasing it would let the sync object die
           * while its point is still incomplete.
           */
          mesa_loge("powervr: cross-context wait failed; keeping the "
                    "dependency");
+         powervr_context_mark_sync_failed(ctx);
          return false;
       }
 
@@ -150,87 +135,50 @@ powervr_context_drain_pending_waits(struct powervr_context *ctx)
    return true;
 }
 
+bool
+powervr_context_flush_recording(struct powervr_context *ctx)
+{
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+      return false;
+
+   struct powervr_batch *batch = ctx->recording;
+   ctx->recording = NULL;
+   if (!batch)
+      return true;
+
+   bool ok = true;
+   if (batch->has_draws || batch->has_clear) {
+      ok = powervr_batch_submit(batch);
+      if (ok) {
+         powervr_context_reap_completed(ctx);
+         return !ctx->sync_failed;
+      }
+   }
+
+   if (ctx->unproven != batch)
+      powervr_batch_destroy(batch);
+   return ok;
+}
+
 bool powervr_context_flush(struct powervr_context *ctx,
                            struct pipe_fence_handle **fence,
                            unsigned flags)
 {
-   struct powervr_batch *batch = ctx->recording;
-   struct pipe_fence_handle *done = NULL;
-   bool ok = true, submitted = false;
-
-   ctx->recording = NULL;
-
-   if (batch) {
-      ok = powervr_batch_submit(batch, &done);
-      /* A batch with no hardware work is never queued: submit succeeds with
-       * no fence. It must still be destroyed here or its uploads, render
-       * target and framebuffer references leak.
-       */
-      if (!ok || !done)
-         powervr_batch_destroy(batch);
-   }
-
-   if (done) {
-      struct pipe_screen *pscreen = ctx->base.screen;
-
-      submitted = true;
-      pscreen->fence_reference(pscreen, &ctx->last_submit, done);
-      pscreen->fence_reference(pscreen, &done, NULL);
-
-      /* Retire completed batches, keeping the newest one so its fence stays
-       * available for external publication.
-       */
-      list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted,
-                                link) {
-         if (batch == list_last_entry(&ctx->submitted,
-                                      struct powervr_batch,
-                                      link))
-            break;
-
-         if (!powervr_fence_wait(ctx->screen, batch->fence, 0))
-            break;
-
-         list_del(&batch->link);
-         powervr_batch_destroy(batch);
-      }
-   }
-
-   /* A queued cross-context wait that no submission consumed still has to
-    * be ordered before anything else observes the result.
+   /* The checked wait-all fallback covers every queued dependency even
+    * without a fence out. The old tail still covers the context's own work.
     */
-   if (ctx->num_pending_waits)
-      ok = powervr_context_drain_pending_waits(ctx) && ok;
-
-   /* A latched sync/publication failure keeps the genuine accepted fence
-    * internal, but no later flush may report success or hand it out.
-    */
-   if (ctx->sync_failed)
-      ok = false;
+   bool ok = powervr_context_flush_recording(ctx) &&
+             powervr_context_drain_pending_waits(ctx);
 
    if (fence) {
       struct pipe_screen *pscreen = ctx->base.screen;
 
-      /* An empty flush on a fresh context has nothing to signal, but callers
-       * (EGL sync creation, for one) treat a NULL fence as an error and
-       * abort. Hand out an already-signaled fence instead.
-       */
-      if (!ctx->last_submit && ok) {
-         struct pipe_fence_handle *signaled =
-            powervr_fence_create(ctx->screen, (struct pvr_drm_point){ 0 });
-
-         if (signaled) {
-            pscreen->fence_reference(pscreen, &ctx->last_submit, signaled);
-            pscreen->fence_reference(pscreen, &signaled, NULL);
-         }
+      /* An empty fresh context still promises an exportable completion. */
+      if (ok && !ctx->last_submit) {
+         ctx->last_submit = powervr_fence_create(ctx, true);
+         ok = ctx->last_submit != NULL;
       }
-
-      /* A failed submission has no completion to report: never hand out an
-       * older batch's fence as if it covered the rejected work.
-       */
-      pscreen->fence_reference(pscreen, fence,
-                              (!ctx->sync_failed && (submitted || ok))
-                                 ? ctx->last_submit
-                                 : NULL);
+      pscreen->fence_reference(pscreen, fence, ok ? ctx->last_submit : NULL);
    }
 
    return ok;
@@ -260,16 +208,22 @@ powervr_fence_server_sync(struct pipe_context *pctx,
    if (!f || !f->point.handle)
       return;
 
-   /* A fence from another screen cannot be queued on this submission
-    * timeline; order it on the CPU instead.
-    */
-   if (f->screen != ctx->screen) {
-      powervr_fence_wait(f->screen, fence, OS_TIMEOUT_INFINITE);
+   /* A server wait orders subsequent commands, not earlier recording. */
+   if (!powervr_context_flush_recording(ctx)) {
+      powervr_context_mark_sync_failed(ctx);
       return;
    }
 
-   if (ctx->num_pending_waits == ARRAY_SIZE(ctx->pending_waits)) {
-      powervr_fence_wait(ctx->screen, fence, OS_TIMEOUT_INFINITE);
+   ctx->barrier_needs_wait = true;
+
+   /* A foreign handle belongs to another namespace. At capacity, wait
+    * only on the incoming dependency: previously queued waits stay queued.
+    */
+   if (f->file != ctx->screen->sync_file ||
+       ctx->num_pending_waits == ARRAY_SIZE(ctx->pending_waits)) {
+      if (!powervr_fence_wait(fence, OS_TIMEOUT_INFINITE,
+                              POWERVR_WAIT_SERVER_FENCE))
+         powervr_context_mark_sync_failed(ctx);
       return;
    }
 
@@ -279,60 +233,114 @@ powervr_fence_server_sync(struct pipe_context *pctx,
    ctx->num_pending_waits++;
 }
 
-/* Wait for and destroy submitted batches up to and including last (NULL
- * means every batch). A failed wait keeps the remaining batches pinned.
- */
-static bool
-powervr_context_retire(struct powervr_context *ctx,
-                       struct powervr_batch *last)
+unsigned
+powervr_context_submit_waits(const struct powervr_context *ctx,
+                             struct pvr_drm_point *waits)
 {
-   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted,
-                             link) {
-      const bool reached_last = batch == last;
+   unsigned count = 0;
+   const struct powervr_fence *tail = (const struct powervr_fence *)ctx->last_submit;
 
-      /* A timeout does not make the hardware idle: keep this batch and every
-       * later pin until completion is proven or the context is torn down.
+   if (ctx->timeline && tail && tail->point.handle)
+      waits[count++] = tail->point;
+
+   for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
+      const struct powervr_fence *f =
+         (const struct powervr_fence *)ctx->pending_waits[i];
+      unsigned j;
+
+      /* Only points on the same ordered timeline can be collapsed to max.
+       * This snapshot contains only local handles.
        */
-      if (!powervr_fence_wait(ctx->screen, batch->fence,
-                             OS_TIMEOUT_INFINITE)) {
-         mesa_loge("powervr: completion wait failed; keeping batches");
+      for (j = 0; j < count; j++) {
+         if (waits[j].handle == f->point.handle &&
+             waits[j].timeline == f->point.timeline) {
+            waits[j].value = MAX2(waits[j].value, f->point.value);
+            break;
+         }
+      }
+      if (j == count)
+         waits[count++] = f->point;
+   }
+
+   return count;
+}
+
+void
+powervr_context_accept(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   struct pipe_screen *pscreen = ctx->base.screen;
+   pscreen->fence_reference(pscreen, &ctx->last_submit, batch->fence);
+   list_addtail(&batch->link, &ctx->submitted);
+
+   for (unsigned i = 0; i < ctx->num_pending_waits; i++)
+      pscreen->fence_reference(pscreen, &ctx->pending_waits[i], NULL);
+   ctx->num_pending_waits = 0;
+
+   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+      if (ref->write && pvr_drm_bo_is_shared(ref->bo) &&
+          !powervr_publish_bo_writers(ctx->screen, ref->bo)) {
+         mesa_loge("powervr: writer publication failed after accepted work");
+         powervr_context_mark_sync_failed(ctx);
+      }
+   }
+}
+
+void
+powervr_context_quarantine(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   /* Under writer_lock: no exporter can miss potentially accepted writers. */
+   ctx->unproven = batch;
+   p_atomic_set(&ctx->screen->submit_unproven, 1);
+   p_atomic_set(&ctx->screen->retain_on_teardown, 1);
+   powervr_context_mark_sync_failed(ctx);
+}
+
+bool
+powervr_context_wait_through(struct powervr_context *ctx,
+                             struct powervr_batch *last,
+                             bool dontblock,
+                             enum powervr_wait_reason reason)
+{
+   if (ctx->unproven)
+      return false;
+
+   const uint64_t timeout = dontblock ? 0 : OS_TIMEOUT_INFINITE;
+   if (!last)
+      return true;
+
+   /* A later point transitively waits on all earlier accepts, including
+    * CDM. No such inference is made on the binary reference path.
+    */
+   const bool ordered = ctx->timeline != NULL;
+   if (ordered) {
+      enum powervr_wait_result result =
+         powervr_fence_wait_status(last->fence, timeout, reason);
+      if (result != POWERVR_WAIT_COMPLETE) {
+         if (result == POWERVR_WAIT_ERROR || !dontblock)
+            powervr_context_mark_sync_failed(ctx);
          return false;
       }
+   }
 
+   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted, link) {
+      const bool reached_last = batch == last;
+      if (!ordered) {
+         enum powervr_wait_result result =
+            powervr_fence_wait_status(batch->fence, timeout, reason);
+         if (result != POWERVR_WAIT_COMPLETE) {
+            if (result == POWERVR_WAIT_ERROR || !dontblock)
+               powervr_context_mark_sync_failed(ctx);
+            return false;
+         }
+      }
       list_del(&batch->link);
       powervr_batch_destroy(batch);
-
-      powervr_writer_records_prune(ctx->screen);
-
       if (reached_last)
          break;
    }
 
+   powervr_writer_records_prune(ctx->screen);
    return true;
-}
-
-bool powervr_context_wait_on_bo(struct powervr_context *ctx,
-                                struct pvr_drm_bo *bo)
-{
-   struct powervr_batch *last = NULL;
-
-   /* A BO can be referenced by several in-flight batches. Waiting on the
-    * first match would leave later users running while the CPU touches the
-    * same memory, so locate the last matching submission.
-    */
-   list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link) {
-      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-         if (ref->bo == bo) {
-            last = batch;
-            break;
-         }
-      }
-   }
-
-   if (!last)
-      return true;
-
-   return powervr_context_retire(ctx, last);
 }
 
 void powervr_context_mark_sync_failed(struct powervr_context *ctx)
@@ -343,7 +351,8 @@ void powervr_context_mark_sync_failed(struct powervr_context *ctx)
 enum pipe_reset_status
 powervr_context_reset_status(struct powervr_context *ctx)
 {
-   return ctx->sync_failed ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
+   return ctx->sync_failed || p_atomic_read(&ctx->screen->submit_unproven)
+      ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
 }
 
 static enum pipe_reset_status
@@ -393,9 +402,10 @@ powervr_context_fb_accesses_bo(const struct powervr_context *ctx,
 bool powervr_context_sync_bo(struct powervr_context *ctx,
                              struct pvr_drm_bo *bo,
                              bool cpu_write,
-                             bool dontblock)
+                             bool dontblock,
+                             enum powervr_wait_reason reason)
 {
-   if (!bo)
+   if (!bo || powervr_context_reset_status(ctx) != PIPE_NO_RESET)
       return false;
 
    /* Flush a conflicting recording batch first: its queued work is not on
@@ -408,17 +418,6 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
          return false;
 
       if (!powervr_context_flush(ctx, NULL, 0))
-         return false;
-   }
-
-   /* Retained compute submissions whose completion was never proven. */
-   if (powervr_compute_ctx_accesses_bo(ctx, bo, cpu_write)) {
-      if (dontblock)
-         return false;
-
-      powervr_compute_ctx_drain(ctx);
-
-      if (powervr_compute_ctx_accesses_bo(ctx, bo, cpu_write))
          return false;
    }
 
@@ -440,15 +439,7 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
          last = batch;
    }
 
-   if (!last)
-      return true;
-
-   if (dontblock) {
-      if (!powervr_fence_wait(ctx->screen, last->fence, 0))
-         return false;
-   }
-
-   return powervr_context_retire(ctx, last);
+   return powervr_context_wait_through(ctx, last, dontblock, reason);
 }
 
 /* Destroy submitted batches whose completion fence is already signalled. A
@@ -457,21 +448,38 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
  */
 void powervr_context_reap_completed(struct powervr_context *ctx)
 {
-   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted,
-                             link) {
-      if (!powervr_fence_wait(ctx->screen, batch->fence, 0))
+   unsigned budget = 8;
+   bool retired = false;
+   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted, link) {
+      if (!budget--)
+         break;
+      enum powervr_wait_result result =
+         powervr_fence_wait_status(batch->fence, 0, POWERVR_WAIT_REAP);
+      if (result == POWERVR_WAIT_ERROR) {
+         powervr_context_mark_sync_failed(ctx);
+         break;
+      }
+      if (result == POWERVR_WAIT_PENDING) {
+         if (ctx->timeline)
+            break;
          continue;
+      }
 
       list_del(&batch->link);
       powervr_batch_destroy(batch);
+      retired = true;
    }
 
-   powervr_writer_records_prune(ctx->screen);
+   if (retired)
+      powervr_writer_records_prune(ctx->screen);
 }
 
-bool powervr_context_wait_idle(struct powervr_context *ctx)
+bool powervr_context_wait_idle(struct powervr_context *ctx,
+                               enum powervr_wait_reason reason)
 {
-   return powervr_context_retire(ctx, NULL);
+   struct powervr_batch *last = list_is_empty(&ctx->submitted) ? NULL :
+      list_last_entry(&ctx->submitted, struct powervr_batch, link);
+   return powervr_context_wait_through(ctx, last, false, reason);
 }
 
 unsigned powervr_context_submitted_count(const struct powervr_context *ctx)
@@ -493,19 +501,7 @@ bool powervr_context_wait_oldest(struct powervr_context *ctx)
 
    batch = list_first_entry(&ctx->submitted, struct powervr_batch, link);
 
-   if (!powervr_fence_wait(ctx->screen, batch->fence, OS_TIMEOUT_INFINITE)) {
-      mesa_loge("powervr: oldest submission completion wait failed; "
-                "keeping it pinned");
-      powervr_context_mark_sync_failed(ctx);
-      return false;
-   }
-
-   list_del(&batch->link);
-   powervr_batch_destroy(batch);
-
-   powervr_writer_records_prune(ctx->screen);
-
-   return true;
+   return powervr_context_wait_through(ctx, batch, false, POWERVR_WAIT_PRESSURE);
 }
 
 static void
@@ -613,6 +609,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    powervr_blit_init(&ctx->base);
 
    powervr_context_init_dummy_texture(ctx);
+   ctx->timeline = powervr_timeline_create(screen);
 
    return &ctx->base;
 

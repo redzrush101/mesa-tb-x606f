@@ -498,9 +498,11 @@ powervr_emit_desc_set1(struct powervr_batch *batch,
       map[base + 4 * i + 2] = sb->buffer_size;
       map[base + 4 * i + 3] = 0;
 
+      const bool write = st->shader_buffer_writable_mask & BITFIELD_BIT(i);
       if (!powervr_batch_add_resource(batch, sb->buffer) ||
-          !powervr_batch_add_bo(batch, res->bo, st->shader_buffer_writable_mask & BITFIELD_BIT(i)))
+          !powervr_batch_add_bo(batch, res->bo, write))
          return false;
+      batch->non_pbe_write |= write;
    }
 
    return powervr_emit_desc_buffer(args, buffer, set->range.start,
@@ -560,9 +562,11 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
          return false;
 
       res = powervr_resource(iv->resource);
+      const bool write = iv->access & PIPE_IMAGE_ACCESS_WRITE;
       if (!powervr_batch_add_resource(batch, iv->resource) ||
-          !powervr_batch_add_bo(batch, res->bo, iv->access & PIPE_IMAGE_ACCESS_WRITE))
+          !powervr_batch_add_bo(batch, res->bo, write))
          return false;
+      batch->non_pbe_write |= write;
    }
 
    return powervr_emit_desc_buffer(args, buffer, set->range.start,
@@ -2473,12 +2477,15 @@ powervr_draw_indirect(struct pipe_context *pctx,
        indirect->offset > indirect->buffer->width0 - size)
       return;
 
+   struct powervr_context *ctx = powervr_context(pctx);
+   ctx->indirect_draw_readback = true;
    map = pipe_buffer_map_range(pctx,
                                indirect->buffer,
                                indirect->offset,
                                size,
                                PIPE_MAP_READ,
                                &transfer);
+   ctx->indirect_draw_readback = false;
    if (!map)
       return;
 

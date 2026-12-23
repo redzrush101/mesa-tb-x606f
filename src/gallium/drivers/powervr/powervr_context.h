@@ -18,6 +18,7 @@
 
 #include "powervr_compute.h"
 #include "powervr_fb.h"
+#include "powervr_fence.h"
 #include "powervr_job.h"
 #include "powervr_query.h"
 #include "powervr_vs_pds.h"
@@ -92,8 +93,14 @@ struct powervr_context {
    struct pipe_fence_handle *pending_waits[POWERVR_MAX_PENDING_WAITS];
    unsigned num_pending_waits;
 
-   /* Last point this context signalled on the screen submission timeline. */
-   uint64_t timeline_tail;
+   struct powervr_timeline *timeline;
+
+   /* A submit ioctl failed after entering the kernel. Do not query or
+    * publish its point, which may not exist, or free any of its owners.
+    */
+   struct powervr_batch *unproven;
+   bool barrier_needs_wait;
+   bool indirect_draw_readback;
 
    struct powervr_shader_state *vs;
    struct powervr_shader_state *fs;
@@ -179,11 +186,19 @@ bool powervr_context_flush(struct powervr_context *ctx,
                            struct pipe_fence_handle **fence,
                            unsigned flags);
 
-/* Wait for every submitted batch touching the given BO. Returns false if the
- * completion wait failed; in that case the batches stay pinned.
- */
-bool powervr_context_wait_on_bo(struct powervr_context *ctx,
-                                struct pvr_drm_bo *bo);
+/* Internal flush for CDM: cut recording without draining unused server waits. */
+bool powervr_context_flush_recording(struct powervr_context *ctx);
+unsigned powervr_context_submit_waits(const struct powervr_context *ctx,
+                                      struct pvr_drm_point *waits);
+void powervr_context_accept(struct powervr_context *ctx,
+                            struct powervr_batch *batch);
+void powervr_context_quarantine(struct powervr_context *ctx,
+                                struct powervr_batch *batch);
+
+bool powervr_context_wait_through(struct powervr_context *ctx,
+                                  struct powervr_batch *last,
+                                  bool dontblock,
+                                  enum powervr_wait_reason reason);
 
 /* Order CPU access to bo against pending GPU work: flush a conflicting
  * recording batch, drain queued cross-context waits when blocking, and check
@@ -193,7 +208,8 @@ bool powervr_context_wait_on_bo(struct powervr_context *ctx,
 bool powervr_context_sync_bo(struct powervr_context *ctx,
                              struct pvr_drm_bo *bo,
                              bool cpu_write,
-                             bool dontblock);
+                             bool dontblock,
+                             enum powervr_wait_reason reason);
 
 /* Latch an unrecoverable sync/publication failure on this context. */
 void powervr_context_mark_sync_failed(struct powervr_context *ctx);
@@ -205,7 +221,8 @@ powervr_context_reset_status(struct powervr_context *ctx);
 /* Wait for all submitted work. Returns false if the completion wait failed;
  * in that case the batches stay pinned.
  */
-bool powervr_context_wait_idle(struct powervr_context *ctx);
+bool powervr_context_wait_idle(struct powervr_context *ctx,
+                               enum powervr_wait_reason reason);
 
 /* Number of accepted submissions still owned by this context. */
 unsigned powervr_context_submitted_count(const struct powervr_context *ctx);

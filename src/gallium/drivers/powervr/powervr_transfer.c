@@ -36,6 +36,7 @@
  * but only hold a sync epoch around an actual copy.
  */
 struct powervr_cpu_access {
+   struct powervr_sync_file *stats;
    struct pvr_drm_bo *bo;
    void *map;
    int fd;
@@ -95,31 +96,36 @@ enum powervr_sync_result {
 };
 
 static enum powervr_sync_result
-powervr_dma_sync(int fd, uint64_t flags, bool start)
+powervr_dma_sync(struct powervr_cpu_access *cpu, uint64_t flags, bool start)
 {
    struct dma_buf_sync sync = {
       .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) | flags,
    };
    int ret;
 
-   if (fd < 0 || !flags)
+   if (cpu->fd < 0 || !flags)
       return POWERVR_SYNC_OK;
 
+   const int64_t before = unlikely(cpu->stats) ? os_time_get_nano() : 0;
    do {
-      ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+      ret = ioctl(cpu->fd, DMA_BUF_IOCTL_SYNC, &sync);
    } while (ret && (errno == EINTR || errno == EAGAIN));
 
+   const int error = ret ? errno : 0;
+   if (unlikely(cpu->stats))
+      powervr_wait_record(cpu->stats, start ? POWERVR_WAIT_DMA_START : POWERVR_WAIT_DMA_END,
+                           false, false, os_time_get_nano() - before, -error);
    if (!ret)
       return POWERVR_SYNC_OK;
 
-   if (errno == ENOTTY || errno == EOPNOTSUPP)
+   if (error == ENOTTY || error == EOPNOTSUPP)
       return POWERVR_SYNC_UNSUPPORTED;
 
    /* EINVAL, EIO, EBADF and anything else are real failures, not "the
     * exporter does not implement sync".
     */
    mesa_loge("powervr: DMA-BUF sync %s failed (errno %d: %s)",
-             start ? "start" : "end", errno, strerror(errno));
+             start ? "start" : "end", error, strerror(error));
    return POWERVR_SYNC_ERROR;
 }
 
@@ -149,7 +155,7 @@ powervr_cpu_start(struct powervr_cpu_access *cpu, uint64_t flags, bool ordered)
       }
    }
 
-   switch (powervr_dma_sync(cpu->fd, flags, true)) {
+   switch (powervr_dma_sync(cpu, flags, true)) {
    case POWERVR_SYNC_OK:
       cpu->flags = flags;
       cpu->started = true;
@@ -173,7 +179,7 @@ powervr_cpu_end(struct powervr_cpu_access *cpu)
    if (!cpu->started)
       return true;
 
-   if (powervr_dma_sync(cpu->fd, cpu->flags, false) != POWERVR_SYNC_OK)
+   if (powervr_dma_sync(cpu, cpu->flags, false) != POWERVR_SYNC_OK)
       ok = false;
 
    cpu->started = false;
@@ -183,15 +189,16 @@ powervr_cpu_end(struct powervr_cpu_access *cpu)
 }
 
 static bool
-powervr_cpu_begin(struct powervr_cpu_access *cpu, struct pvr_drm_bo *bo,
-                  unsigned usage, bool ordered)
+powervr_cpu_begin(struct powervr_context *ctx, struct powervr_cpu_access *cpu,
+                  struct pvr_drm_bo *bo, unsigned usage, bool ordered)
 {
    *cpu = (struct powervr_cpu_access){
+      .stats = ctx->screen->wait_stats ? ctx->screen->sync_file : NULL,
       .bo = bo,
       .fd = -1,
    };
 
-   if (!bo)
+   if (!bo || powervr_context_reset_status(ctx) != PIPE_NO_RESET)
       return false;
 
    if (pvr_drm_bo_map(bo, NULL, &cpu->map))
@@ -325,7 +332,7 @@ powervr_transfer_create(struct pipe_context *pctx,
    bool ordered = false;
    bool dontblock = !!(usage & PIPE_MAP_DONTBLOCK);
 
-   if (ctx->sync_failed) {
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET) {
       mesa_loge("powervr: refusing a map after a sync failure");
       return NULL;
    }
@@ -365,7 +372,10 @@ powervr_transfer_create(struct pipe_context *pctx,
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       const bool cpu_write = !!(usage & PIPE_MAP_WRITE);
 
-      if (!powervr_context_sync_bo(ctx, res->bo, cpu_write, dontblock)) {
+      const enum powervr_wait_reason reason = ctx->indirect_draw_readback
+         ? POWERVR_WAIT_INDIRECT_DRAW
+         : cpu_write ? POWERVR_WAIT_MAP_WRITE : POWERVR_WAIT_MAP_READ;
+      if (!powervr_context_sync_bo(ctx, res->bo, cpu_write, dontblock, reason)) {
          pipe_resource_reference(&trans->base.resource, NULL);
          FREE(trans);
          return NULL;
@@ -374,7 +384,7 @@ powervr_transfer_create(struct pipe_context *pctx,
       ordered = true;
    }
 
-   if (!powervr_cpu_begin(&trans->cpu, res->bo,
+   if (!powervr_cpu_begin(ctx, &trans->cpu, res->bo,
                           is_buffer || !res->layout.twiddled ? usage : 0,
                           ordered)) {
       pipe_resource_reference(&trans->base.resource, NULL);
@@ -581,11 +591,13 @@ powervr_transfer_upload_box(struct powervr_context *ctx,
    }
 
    if (!(trans->base.usage & PIPE_MAP_UNSYNCHRONIZED)) {
-      if (!powervr_context_sync_bo(ctx, trans->res->bo, true, false))
+      if (!powervr_context_sync_bo(ctx, trans->res->bo, true, false,
+                                   POWERVR_WAIT_UPLOAD))
          return false;
    }
 
-   if (!powervr_cpu_start(&trans->cpu, DMA_BUF_SYNC_WRITE, trans->ordered))
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET ||
+       !powervr_cpu_start(&trans->cpu, DMA_BUF_SYNC_WRITE, trans->ordered))
       return false;
 
    src_bx = block.bx - trans->bx;
@@ -819,13 +831,14 @@ powervr_texture_subdata(struct pipe_context *pctx,
    if (layout->samples == 1) {
       bool ordered = !(usage & PIPE_MAP_UNSYNCHRONIZED);
 
-      if (ordered && !powervr_context_sync_bo(ctx, res->bo, true, false))
+      if (ordered && !powervr_context_sync_bo(ctx, res->bo, true, false,
+                                              POWERVR_WAIT_UPLOAD))
          ordered = false;
 
       if (ordered) {
          struct powervr_cpu_access cpu;
 
-         if (powervr_cpu_begin(&cpu, res->bo, PIPE_MAP_WRITE, true)) {
+         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true)) {
             if (powervr_source_aliases_bo(src, last, cpu.map,
                                           res->cpu_offset,
                                           layout->total_size)) {
@@ -1366,8 +1379,10 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
          return false;
    }
 
-   if (!powervr_context_sync_bo(ctx, src_res->bo, false, false) ||
-       !powervr_context_sync_bo(ctx, dst_res->bo, true, false))
+   if (!powervr_context_sync_bo(ctx, src_res->bo, false, false,
+                                POWERVR_WAIT_CPU_RESOLVE) ||
+       !powervr_context_sync_bo(ctx, dst_res->bo, true, false,
+                                POWERVR_WAIT_CPU_RESOLVE))
       return false;
 
    ordered = true;
@@ -1376,8 +1391,8 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (zs && info->mask != util_format_get_mask(src->format))
       dst_usage |= PIPE_MAP_READ;
 
-   if (!powervr_cpu_begin(&src_cpu, src_res->bo, PIPE_MAP_READ, ordered) ||
-       !powervr_cpu_begin(&dst_cpu, dst_res->bo, dst_usage, ordered))
+   if (!powervr_cpu_begin(ctx, &src_cpu, src_res->bo, PIPE_MAP_READ, ordered) ||
+       !powervr_cpu_begin(ctx, &dst_cpu, dst_res->bo, dst_usage, ordered))
       goto out;
 
    const uint64_t src_row_stride = (uint64_t)src_mip->pitch * samples;

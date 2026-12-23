@@ -162,19 +162,18 @@ struct powervr_screen {
    pdsc_program *
       pds_templates[POWERVR_PDS_TEMPLATE_KINDS][POWERVR_PDS_TEMPLATE_SHAPES];
 
-   /* Submission timeline. One sync object carries every render submit as a
-    * monotonic point, so consecutive submissions chain on the GPU instead of
-    * creating and destroying a binary sync object per batch. Points are never
-    * reused, which lets a fence outlive the context that submitted it.
-    */
-   simple_mtx_t timeline_lock;
-   uint32_t timeline_handle;
-   uint64_t timeline_next;
+   struct powervr_sync_file *sync_file;
    bool async_chain_enabled;
+   bool async_cdm;
+   bool async_gpu_barrier;
+   bool wait_stats;
 
-   /* Accepted writers, protected by writer_lock. Lock order is writer ->
-    * timeline; no cleanup or reap runs inside either lock.
+   /* Any uncertain submission makes writer publication unsafe on this
+    * screen. Set under writer_lock and also read atomically without it.
     */
+   uint32_t submit_unproven;
+
+   /* Accepted writers, protected by writer_lock. */
    simple_mtx_t writer_lock;
    struct list_head writers;
 
@@ -183,15 +182,12 @@ struct powervr_screen {
 
 bool powervr_global_fl_init(struct powervr_screen *screen);
 
-/* Create a writer record for an accepted submission. Must be called before the
- * submit ioctl; returns NULL when the batch has no write entries (or on
- * allocation failure, which the caller rejects). The record takes its own BO
- * and fence references.
+/* Reserve before submission; success with no write entries yields NULL.
+ * The record takes its own BO and fence references.
  */
-struct powervr_writer_record *
-powervr_writer_record_create(struct powervr_screen *screen,
-                             struct powervr_batch *batch,
-                             struct pipe_fence_handle *fence);
+bool powervr_writer_record_create(struct powervr_screen *screen,
+                                  struct powervr_batch *batch,
+                                  struct powervr_writer_record **out);
 void powervr_writer_record_destroy(struct powervr_screen *screen,
                                    struct powervr_writer_record *record);
 /* Insert under the caller-held writer_lock, after the submit is accepted. */

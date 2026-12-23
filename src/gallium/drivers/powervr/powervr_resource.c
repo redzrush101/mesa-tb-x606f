@@ -434,6 +434,9 @@ powervr_resource_get_handle(struct pipe_screen *pscreen,
    struct powervr_resource *res = powervr_resource(pres);
    int fd;
 
+   if (p_atomic_read(&screen->submit_unproven))
+      return false;
+
    if (handle->type == WINSYS_HANDLE_TYPE_KMS && screen->ro)
       return renderonly_get_handle(res->scanout, handle);
 

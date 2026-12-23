@@ -26,6 +26,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <xf86drm.h>
 
 #include "drm-uapi/pvr_drm.h"
@@ -62,8 +63,27 @@ pvr_drm_add_sync_ops(struct drm_pvr_sync_op *const ops,
    return count;
 }
 
-int pvr_drm_render_submit(struct pvr_drm_ctx *const ctx,
-                          const struct pvr_drm_render_submit *const submit)
+static int
+pvr_drm_submit_jobs(int fd, struct drm_pvr_ioctl_submit_jobs_args *args,
+                    bool *uncertain)
+{
+   if (!uncertain)
+      return pvr_drm_ioctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, args);
+
+   /* A copyout error can occur after acceptance. Never replay a submit or
+    * infer ownership from jobs.count on this path.
+    */
+   if (ioctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, args) == 0)
+      return 0;
+
+   *uncertain = true;
+   return -errno;
+}
+
+static int
+pvr_drm_render_submit_impl(struct pvr_drm_ctx *const ctx,
+                           const struct pvr_drm_render_submit *const submit,
+                           bool *uncertain)
 {
    struct drm_pvr_sync_op geom_sync_ops[PVR_DRM_MAX_SYNC_OPS];
    struct drm_pvr_sync_op pr_sync_ops[PVR_DRM_MAX_SYNC_OPS];
@@ -210,15 +230,28 @@ int pvr_drm_render_submit(struct pvr_drm_ctx *const ctx,
    if (has_fragment_job)
       jobs_args[2].sync_ops.count = num_frag_syncs;
 
-   return pvr_drm_ioctl(ctx->drm->render_fd,
-                        DRM_IOCTL_PVR_SUBMIT_JOBS,
-                        &args);
+   return pvr_drm_submit_jobs(ctx->drm->render_fd, &args, uncertain);
 }
 
-int pvr_drm_submit(struct pvr_drm_ctx *const ctx,
-                   const struct pvr_drm_stream *const streams,
-                   const struct pvr_drm_syncs *const syncs,
-                   unsigned count)
+int pvr_drm_render_submit(struct pvr_drm_ctx *ctx,
+                          const struct pvr_drm_render_submit *submit)
+{
+   return pvr_drm_render_submit_impl(ctx, submit, NULL);
+}
+
+int pvr_drm_render_submit_once(struct pvr_drm_ctx *ctx,
+                               const struct pvr_drm_render_submit *submit,
+                               bool *uncertain)
+{
+   *uncertain = false;
+   return pvr_drm_render_submit_impl(ctx, submit, uncertain);
+}
+
+static int
+pvr_drm_submit_impl(struct pvr_drm_ctx *const ctx,
+                    const struct pvr_drm_stream *const streams,
+                    const struct pvr_drm_syncs *const syncs,
+                    unsigned count, bool *uncertain)
 {
    struct drm_pvr_sync_op sync_ops[PVR_DRM_MAX_SYNC_OPS];
    struct drm_pvr_job jobs[PVR_DRM_MAX_SUBMIT_JOBS];
@@ -284,7 +317,22 @@ int pvr_drm_submit(struct pvr_drm_ctx *const ctx,
       .jobs = DRM_PVR_OBJ_ARRAY(count, jobs),
    };
 
-   return pvr_drm_ioctl(ctx->drm->render_fd,
-                        DRM_IOCTL_PVR_SUBMIT_JOBS,
-                        &args);
+   return pvr_drm_submit_jobs(ctx->drm->render_fd, &args, uncertain);
+}
+
+int pvr_drm_submit(struct pvr_drm_ctx *ctx,
+                   const struct pvr_drm_stream *streams,
+                   const struct pvr_drm_syncs *syncs,
+                   unsigned count)
+{
+   return pvr_drm_submit_impl(ctx, streams, syncs, count, NULL);
+}
+
+int pvr_drm_submit_once(struct pvr_drm_ctx *ctx,
+                        const struct pvr_drm_stream *stream,
+                        const struct pvr_drm_syncs *syncs,
+                        bool *uncertain)
+{
+   *uncertain = false;
+   return pvr_drm_submit_impl(ctx, stream, syncs, 1, uncertain);
 }

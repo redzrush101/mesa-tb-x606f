@@ -99,10 +99,8 @@ powervr_query_fold_prefix(struct powervr_context *ctx,
       if (!seg->fence)
          break;
 
-      struct powervr_fence *f = (struct powervr_fence *)seg->fence;
-
-      if (!powervr_fence_wait(f->screen, seg->fence,
-                              wait ? OS_TIMEOUT_INFINITE : 0))
+      if (!powervr_fence_wait(seg->fence, wait ? OS_TIMEOUT_INFINITE : 0,
+                              POWERVR_WAIT_QUERY))
          break;
 
       value += powervr_vis_slot_read(ctx, seg->slot);
@@ -556,7 +554,7 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
       slot = powervr_vis_slot_alloc(ctx);
 
       if (slot == UINT32_MAX) {
-         if (!powervr_context_wait_idle(ctx))
+         if (!powervr_context_wait_idle(ctx, POWERVR_WAIT_QUERY_PRESSURE))
             return false;
 
          powervr_query_sweep(ctx);
@@ -739,7 +737,7 @@ powervr_query_fini(struct pipe_context *pctx)
    /* Only drop the bank mapping and its owners once the render is confirmed
     * idle; otherwise retain them rather than unmap live memory.
     */
-   const bool idle = powervr_context_wait_idle(ctx);
+   const bool idle = powervr_context_wait_idle(ctx, POWERVR_WAIT_IDLE);
 
    /* A last chance to prove orphaned completions. */
    powervr_query_reap_orphans(ctx);

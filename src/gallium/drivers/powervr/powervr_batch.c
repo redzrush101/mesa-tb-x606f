@@ -6,6 +6,7 @@
 #include "powervr_batch.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -698,6 +699,8 @@ void powervr_batch_destroy(struct powervr_batch *batch)
 
 bool powervr_batch_ensure(struct powervr_context *ctx)
 {
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+      return false;
    if (ctx->recording)
       return true;
 
@@ -1543,8 +1546,7 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
 }
 
 bool
-powervr_batch_submit(struct powervr_batch *batch,
-                     struct pipe_fence_handle **fence_out)
+powervr_batch_submit(struct powervr_batch *batch)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_screen *screen = ctx->screen;
@@ -1568,21 +1570,10 @@ powervr_batch_submit(struct powervr_batch *batch,
    uint32_t *scissor;
    uint8_t *frag_stream;
    uint32_t frag_stream_len;
-   struct pvr_drm_point signal = { 0 }, wait = { 0 };
    struct pvr_drm_point waits[1 + POWERVR_MAX_PENDING_WAITS];
-   unsigned wait_count = 0;
-   uint32_t syncobj = 0;
    uint32_t ppp_terminate_words[3];
-   const bool chained = screen->async_chain_enabled;
-   int ret;
 
-   assert(fb && batch->rt);
-
-   if (!batch->has_draws && !batch->has_clear) {
-      if (fence_out)
-         *fence_out = NULL;
-      return true;
-   }
+   assert(fb && batch->rt && (batch->has_draws || batch->has_clear));
 
    tx = DIV_ROUND_UP(fb->base.width, 16);
    ty = DIV_ROUND_UP(fb->base.height, 16);
@@ -1877,75 +1868,10 @@ powervr_batch_submit(struct powervr_batch *batch,
       frag_stream = frag_map;
    }
 
-   /* Writer records: one per accepted submission with write entries. Count
-    * first so an allocation failure is not mistaken for "nothing to record".
-    */
-   unsigned writer_bos = 0;
-
-   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-      if (ref->write)
-         writer_bos++;
-   }
-
-   /* Submission preparation is finished: serialize point reservation,
-    * completion ownership and the ioctl/record insertion order under the
-    * writer lock (lock order writer -> timeline).
-    */
-   simple_mtx_lock(&screen->writer_lock);
-
-   if (chained) {
-      /* One timeline point per submit. The GPU waits for the previous point
-       * of this context, so back-to-back frames stay ordered without any CPU
-       * wait, and no sync object is created or destroyed per batch.
-       */
-      simple_mtx_lock(&screen->timeline_lock);
-      signal = (struct pvr_drm_point){
-         .handle = screen->timeline_handle,
-         .timeline = true,
-         .value = ++screen->timeline_next,
-      };
-      simple_mtx_unlock(&screen->timeline_lock);
-
-      wait = (struct pvr_drm_point){
-         .handle = screen->timeline_handle,
-         .timeline = true,
-         .value = ctx->timeline_tail,
-      };
-   } else {
-      ret = drmSyncobjCreate(pvr_drm_fd(screen->drm), 0, &syncobj);
-      if (ret) {
-         simple_mtx_unlock(&screen->writer_lock);
-         return false;
-      }
-
-      signal = (struct pvr_drm_point){
-         .handle = syncobj,
-         .timeline = false,
-      };
-   }
-
-   /* Own the completion record before the job can be accepted. Allocating it
-    * afterwards would leave accepted work whose only completion record is a
-    * raw sync object, with no safe way to publish it.
-    */
-   struct pipe_fence_handle *completion =
-      powervr_fence_create(screen, signal);
-
-   if (!completion) {
-      if (!chained)
-         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
-      simple_mtx_unlock(&screen->writer_lock);
+   batch->fence = powervr_fence_create(ctx, false);
+   struct powervr_writer_record *writer;
+   if (!batch->fence || !powervr_writer_record_create(screen, batch, &writer))
       return false;
-   }
-
-   struct powervr_writer_record *writer =
-      powervr_writer_record_create(screen, batch, completion);
-
-   if (writer_bos && !writer) {
-      screen->base.fence_reference(&screen->base, &completion, NULL);
-      simple_mtx_unlock(&screen->writer_lock);
-      return false;
-   }
 
    submit.hwrt = batch->rt->hwrt;
    submit.data_index = batch->rt_data_index;
@@ -1983,97 +1909,40 @@ powervr_batch_submit(struct powervr_batch *batch,
       .flags = frag_flags,
    };
 
-   {
-      if (chained && wait.value) {
-         /* The previous point is signalled by its final fragment job; waiting
-          * before this geometry starts serializes whole submissions.
-          */
-         waits[wait_count++] = wait;
-      }
+   const struct powervr_fence *completion = (const struct powervr_fence *)batch->fence;
+   submit.geom_syncs.waits = waits;
+   submit.geom_syncs.wait_count = powervr_context_submit_waits(ctx, waits);
+   submit.frag_syncs.signals = &completion->point;
+   submit.frag_syncs.signal_count = 1;
 
-      /* Cross-context points queued by fence_server_sync: the geometry job
-       * waits for them before touching the buffers they protect.
-       */
-      for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
-         const struct powervr_fence *f =
-            (const struct powervr_fence *)ctx->pending_waits[i];
-
-         if (f->point.handle)
-            waits[wait_count++] = f->point;
-      }
-
-      submit.geom_syncs.waits = waits;
-      submit.geom_syncs.wait_count = wait_count;
-
-      submit.frag_syncs.signals = &signal;
-      submit.frag_syncs.signal_count = 1;
-
-      ret = pvr_drm_render_submit(ctx->job.ctx, &submit);
-   }
-
+   /* Serialize acceptance with the writer snapshot used by dma-buf export. */
+   simple_mtx_lock(&screen->writer_lock);
+   bool uncertain = false;
+   const int ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
+      pvr_drm_render_submit_once(ctx->job.ctx, &submit, &uncertain);
    if (ret) {
-      mesa_loge("powervr: render submit failed (%d)", ret);
+      if (uncertain)
+         powervr_context_quarantine(ctx, batch);
       simple_mtx_unlock(&screen->writer_lock);
       powervr_writer_record_destroy(screen, writer);
-      /* The fence owns the binary signal object: dropping it destroys it.
-       * A queued cross-context wait was not consumed by a rejected job, so
-       * keep its references for the next submission (or a checked drain).
-       */
-      screen->base.fence_reference(&screen->base, &completion, NULL);
+      mesa_loge("powervr: render submit failed (%d), unproven=%d", ret, uncertain);
       return false;
    }
-
    if (writer)
       powervr_writer_record_insert(screen, writer);
-
    simple_mtx_unlock(&screen->writer_lock);
 
-   /* Accepted: the kernel holds the queued waits now. */
-   for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
-      screen->base.fence_reference(&screen->base,
-                                   &ctx->pending_waits[i], NULL);
-   }
-   ctx->num_pending_waits = 0;
-
-   /* The submit was accepted with a final fragment job: rotate the dataset
-    * slot now, not at completion.
-    */
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
 
-   if (chained)
-      ctx->timeline_tail = signal.value;
-
-   batch->fence = completion;
-   completion = NULL;
-
-   /* A BO that is already observable outside this process gets its implicit
-    * fence published now. A failure is latched, never turned into a rejected
-    * submit: the kernel already accepted the work.
+   /* The query segment owns the visibility slot until its result is read
+    * (or discarded after completion), independently of batch retirement.
     */
-   {
-      bool published = true;
-
-      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-         if (ref->write && pvr_drm_bo_is_shared(ref->bo))
-            published = powervr_publish_bo_writers(screen, ref->bo) && published;
-      }
-
-      if (!published) {
-         mesa_loge("powervr: writer publication failed after an accepted "
-                   "submit");
-         powervr_context_mark_sync_failed(ctx);
-      }
-   }
-
    powervr_query_batch_submitted(ctx, batch);
    batch->vis_slot = UINT32_MAX;
    batch->vis_query = NULL;
 
-   if (fence_out) {
-      screen->base.fence_reference(&screen->base, fence_out, batch->fence);
-   }
-
-   list_addtail(&batch->link, &ctx->submitted);
+   ctx->barrier_needs_wait |= batch->non_pbe_write;
+   powervr_context_accept(ctx, batch);
 
    return true;
 }

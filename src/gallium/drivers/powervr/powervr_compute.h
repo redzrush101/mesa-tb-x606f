@@ -20,7 +20,6 @@ struct pipe_context;
 struct pipe_grid_info;
 struct pipe_resource;
 struct powervr_context;
-struct powervr_compute_pending;
 struct powervr_screen;
 struct pvr_device_info;
 
@@ -60,16 +59,6 @@ struct powervr_compute_ctx {
     * to size the context preserve area.
     */
    uint32_t max_shared_regs;
-
-   /* Submissions whose completion wait failed: their storage may still be in
-    * use by the GPU, so it is retained until teardown proves completion.
-    */
-   struct powervr_compute_pending *pending;
-
-   /* A completion wait failed permanently: the GPU state is unknown, so no
-    * further dispatch may be launched until teardown.
-    */
-   bool failed;
 };
 
 /* A PDS data section size is handled in dwords, while the CDM context store /
@@ -97,17 +86,6 @@ bool powervr_indirect_args_valid(const struct pipe_resource *res,
 bool powervr_compute_ctx_init(struct powervr_screen *screen,
                               struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_fini(struct powervr_compute_ctx *compute);
-void powervr_compute_ctx_drain(struct powervr_context *ctx);
-/* Non-blocking reap of retained compute submissions whose fence signalled. */
-void powervr_compute_ctx_reap(struct powervr_context *ctx);
-/* Checked wait on the oldest retained compute submission and release it.
- * Returns false (and retains it) when completion cannot be proven. */
-bool powervr_compute_ctx_wait_oldest(struct powervr_context *ctx);
-/* Does any retained (failed-wait) compute submission touch bo with a
- * conflicting access? */
-bool powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,
-                                     struct pvr_drm_bo *bo,
-                                     bool write);
 
 void powervr_compute_init(struct pipe_context *pctx);
 void powervr_launch_grid(struct pipe_context *pctx,

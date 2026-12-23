@@ -139,6 +139,7 @@ struct powervr_batch {
 
    bool has_clear;
    bool has_draws;
+   bool non_pbe_write;
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
     */
@@ -218,12 +219,10 @@ bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          enum pipe_format format);
 
-/* Seal the batch and submit it. On success the batch is moved to the
- * context's submitted list and fence_out (if non-NULL) receives a reference to
- * the completion fence.
+/* Seal a nonempty render batch and submit it. On acceptance it moves to
+ * submitted; on unproven acceptance it is quarantined instead.
  */
-bool powervr_batch_submit(struct powervr_batch *batch,
-                          struct pipe_fence_handle **fence_out);
+bool powervr_batch_submit(struct powervr_batch *batch);
 
 /* Helpers shared with the draw path. */
 bool powervr_batch_ensure(struct powervr_context *ctx);

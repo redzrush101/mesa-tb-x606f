@@ -13,6 +13,7 @@
 #include "util/u_memory.h"
 
 #include "powervr_context.h"
+#include "powervr_screen.h"
 #include "powervr_shader.h"
 
 static void *
@@ -378,32 +379,19 @@ powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
-   /* Shader writes must be visible to later GPU work. Submissions of this
-    * context are ordered on one timeline, so ending the recording batch and
-    * waiting for it orders every producer before the next consumer. A
-    * full wait also covers a following CPU map of the same buffer.
+   /* Only framebuffer -> framebuffer is covered by the final PBE/ZLS
+    * store and subsequent tile reload. A dependency is not a cache flush
+    * for shader storage, texture sampling or CPU access.
     */
-   if (!ctx->recording)
-      return;
-
-   struct pipe_fence_handle *fence = NULL;
-
-   if (!powervr_context_flush(ctx, &fence, 0)) {
-      mesa_loge("powervr: barrier flush failed; latching the error");
-      powervr_context_mark_sync_failed(ctx);
-      return;
-   }
-
-   if (!fence)
-      return;
-
-   if (!ctx->base.screen->fence_finish(ctx->base.screen, NULL, fence,
-                                      OS_TIMEOUT_INFINITE)) {
-      mesa_loge("powervr: barrier wait failed; latching the error");
+   if (powervr_context_flush(ctx, NULL, 0) &&
+       ((ctx->screen->async_gpu_barrier && ctx->timeline &&
+         flags == PIPE_BARRIER_FRAMEBUFFER && !ctx->barrier_needs_wait) ||
+        powervr_context_wait_idle(ctx, POWERVR_WAIT_BARRIER))) {
+      ctx->barrier_needs_wait = false;
+   } else {
+      mesa_loge("powervr: barrier completion unproven; latching the error");
       powervr_context_mark_sync_failed(ctx);
    }
-
-   ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
 }
 
 void powervr_state_init(struct pipe_context *pctx)
