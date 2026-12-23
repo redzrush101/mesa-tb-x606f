@@ -1373,19 +1373,23 @@ out:
    return ok;
 }
 
-/* R32/RG32 integer surfaces read back into RGBA32 of the same signedness:
- * the GPU blit rejects integer formats and the generic path below silently
- * returns for a format mismatch, leaving the staging buffer unwritten. */
+/* ReadPixels can stage a narrower integer surface into RGBA32 of the same
+ * signedness. The GPU blitter doesn't handle integer conversion.
+ */
 static bool
 powervr_integer_rgba_pair(enum pipe_format src, enum pipe_format dst)
 {
    switch (src) {
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
    case PIPE_FORMAT_R32_UINT:
-      return dst == PIPE_FORMAT_R32G32B32A32_UINT;
-   case PIPE_FORMAT_R32_SINT:
-      return dst == PIPE_FORMAT_R32G32B32A32_SINT;
    case PIPE_FORMAT_R32G32_UINT:
       return dst == PIPE_FORMAT_R32G32B32A32_UINT;
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R32_SINT:
    case PIPE_FORMAT_R32G32_SINT:
       return dst == PIPE_FORMAT_R32G32B32A32_SINT;
    default:
@@ -1440,26 +1444,14 @@ powervr_blit_integer_convert(struct pipe_context *pctx,
       return false;
    }
 
-   /* Raw integer words, never through floats. Alpha is integer 1. The
-    * mapped pointers are relative to each box origin.
+   /* Unpack to 32-bit integers directly, including sign extension and
+    * the integer default components, without rounding via floats.
     */
-   const unsigned src_dwords = util_format_get_blocksize(info->src.format) / 4;
-   const unsigned dst_dwords = util_format_get_blocksize(info->dst.format) / 4;
-
    for (unsigned y = 0; y < (unsigned)sbox->height; y++) {
-      const uint32_t *src_row =
-         (const uint32_t *)(src_map + (uint64_t)y * src_trans->stride);
-      uint32_t *dst_row = (uint32_t *)(dst_map + (uint64_t)y * dst_trans->stride);
-
-      for (unsigned x = 0; x < (unsigned)sbox->width; x++) {
-         const uint32_t *s = src_row + (uint64_t)x * src_dwords;
-         uint32_t *d = dst_row + (uint64_t)x * dst_dwords;
-
-         d[0] = s[0];
-         d[1] = src_dwords > 1 ? s[1] : 0;
-         d[2] = 0;
-         d[3] = 1;
-      }
+      util_format_unpack_rgba(info->src.format,
+                              dst_map + (uint64_t)y * dst_trans->stride,
+                              src_map + (uint64_t)y * src_trans->stride,
+                              sbox->width);
    }
 
    ok = true;

@@ -388,6 +388,15 @@ powervr_format_is_renderable(enum pipe_format format)
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   /* These integer formats have native TPU encodings and matching PBE
+    * packing/accumulator entries in the shared Rogue table.
+    */
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
    /* Integer 32-bit targets: the PBE accumulator has UINT32/SINT32
     * elements and the EOT source format follows the RT format, so these
     * are ordinary renderable formats (ES 3.0 requires at least R32UI).

@@ -780,6 +780,33 @@ test_a8r8g8b8_format(void)
 }
 
 static void
+test_integer_rt_formats(void)
+{
+   const struct {
+      enum pipe_format format;
+      uint32_t packmode;
+      enum pvr_pbe_accum_format accum;
+      unsigned dwords;
+   } cases[] = {
+      { PIPE_FORMAT_R8_UINT, ROGUE_PBESTATE_PACKMODE_U8, PVR_PBE_ACCUM_FORMAT_UINT8, 1 },
+      { PIPE_FORMAT_R8_SINT, ROGUE_PBESTATE_PACKMODE_S8, PVR_PBE_ACCUM_FORMAT_SINT8, 1 },
+      { PIPE_FORMAT_R8G8B8A8_UINT, ROGUE_PBESTATE_PACKMODE_U8U8U8U8, PVR_PBE_ACCUM_FORMAT_UINT8, 1 },
+      { PIPE_FORMAT_R8G8B8A8_SINT, ROGUE_PBESTATE_PACKMODE_S8S8S8S8, PVR_PBE_ACCUM_FORMAT_SINT8, 1 },
+      { PIPE_FORMAT_R16G16B16A16_UINT, ROGUE_PBESTATE_PACKMODE_U16U16U16U16, PVR_PBE_ACCUM_FORMAT_UINT16, 2 },
+      { PIPE_FORMAT_R16G16B16A16_SINT, ROGUE_PBESTATE_PACKMODE_S16S16S16S16, PVR_PBE_ACCUM_FORMAT_SINT16, 2 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const enum pipe_format format = cases[i].format;
+      const struct pvr_format *hw = powervr_rogue_format(format);
+      CHECK(hw && (hw->bind & PVR_BIND_RENDER_TARGET));
+      CHECK(powervr_format_is_renderable(format));
+      CHECK_EQ(powervr_format_pbe_packmode(format), cases[i].packmode);
+      CHECK_EQ(powervr_format_pbe_accum_format(format), cases[i].accum);
+      CHECK_EQ(powervr_pbe_accum_dwords(format), cases[i].dwords);
+   }
+}
+
+static void
 test_cdm_end(void)
 {
    const struct powervr_pds_upload fence = {
@@ -2020,6 +2047,7 @@ int main(void)
    test_pds_size_units();
    test_clear_upload_size();
    test_a8r8g8b8_format();
+   test_integer_rt_formats();
    test_cdm_end();
    test_cdm_pds_data_units();
    test_cdm_fw_stream_lengths(&info);
