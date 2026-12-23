@@ -825,10 +825,17 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    return true;
 }
 
-/* Descriptor DMA program for the vertex stage (UBO0). */
+/* Descriptor DMA program for the vertex stage (UBO0).
+ *
+ * Returns false only on failure. *emitted_out distinguishes "the vertex
+ * shader needs no descriptor program", which is a successful no-op, from
+ * "one was needed and is ready to be recorded": the caller must not treat an
+ * absent program as a failed upload, nor silently skip a failed one.
+ */
 static bool
 powervr_emit_vs_descriptor(struct powervr_batch *batch,
                            struct powervr_variant *variant,
+                           bool *emitted_out,
                            uint32_t *state0_out,
                            uint32_t *state1_out,
                            uint32_t *state2_out)
@@ -843,11 +850,13 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    const bool has_desc0 = vs_data->common.desc_sets[0].used &&
                           vs_data->common.desc_sets[0].range.count;
 
+   *emitted_out = false;
+
    if (!has_desc0 && !vs_data->common.desc_sets[2].used &&
        !vs_data->common.desc_sets[1].used &&
        !vs_data->common.desc_sets[3].used &&
        !vs_data->common.uses.point_sampler)
-      return false;
+      return true;
 
    if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_DESCRIPTOR, 0,
                                    0, &descriptor, &p))
@@ -911,6 +920,7 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       ROGUE_VDMCTRL_PDS_STATE2_pack(state2_out, &state2);
    }
 
+   *emitted_out = true;
    return true;
 }
 
@@ -1709,15 +1719,24 @@ powervr_emit_draw(struct powervr_batch *batch,
                             &fs))
       goto out;
 
-   /* VS descriptor PDS state (UBO0). */
-   if (powervr_emit_vs_descriptor(batch, variant,
-                                  &vs_desc_state0,
-                                  &vs_desc_state1,
-                                  &vs_desc_state2)) {
-      powervr_vdm_emit_pds(&batch->vdm,
-                            vs_desc_state0,
-                            vs_desc_state1,
-                            vs_desc_state2);
+   /* VS descriptor PDS state (UBO0). An absent program is a no-op; a failed
+    * one must abort the draw before anything is recorded for it.
+    */
+   {
+      bool vs_desc_emitted = false;
+
+      if (!powervr_emit_vs_descriptor(batch, variant, &vs_desc_emitted,
+                                      &vs_desc_state0,
+                                      &vs_desc_state1,
+                                      &vs_desc_state2))
+         goto out;
+
+      if (vs_desc_emitted) {
+         powervr_vdm_emit_pds(&batch->vdm,
+                              vs_desc_state0,
+                              vs_desc_state1,
+                              vs_desc_state2);
+      }
    }
 
    /* PPP state. */

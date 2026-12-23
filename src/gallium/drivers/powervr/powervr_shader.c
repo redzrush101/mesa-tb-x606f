@@ -12,6 +12,7 @@
 #include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 #include "util/u_memory.h"
 
 #include "powervr_context.h"
@@ -19,7 +20,11 @@
 #include "powervr_screen.h"
 #include "powervr_state.h"
 
-static uint64_t powervr_shader_serial;
+/* Shader states are created on any context of the screen, so the serial
+ * counter is shared mutable state: allocate ids atomically instead of with a
+ * plain read-modify-write. Serials are never reused.
+ */
+static uint_least64_t powervr_shader_serial;
 
 static void *
 powervr_create_shader_state(struct pipe_context *pctx,
@@ -34,7 +39,7 @@ powervr_create_shader_state(struct pipe_context *pctx,
 
    shader->base = *state;
    shader->stage = stage;
-   shader->serial = ++powervr_shader_serial;
+   shader->serial = p_atomic_inc_return(&powervr_shader_serial);
 
    /* Adopt the input NIR: Gallium transfers ownership of pipe_shader_state's
     * NIR to the driver, and the backend links and rewrites variants of it.
@@ -116,8 +121,8 @@ powervr_variant_key_init(struct powervr_context *ctx,
                          struct powervr_variant_key *key)
 {
    memset(key, 0, sizeof(*key));
-   key->vs_serial = vs ? vs->serial : 0;
-   key->fs_serial = fs ? fs->serial : 0;
+   key->vs_serial = vs ? p_atomic_read(&vs->serial) : 0;
+   key->fs_serial = fs ? p_atomic_read(&fs->serial) : 0;
    key->clip_halfz = clip_halfz;
    key->perf_options = pco_get_perf_options();
 
@@ -191,6 +196,13 @@ powervr_variant_key_init(struct powervr_context *ctx,
 /* Bounded variant cache. Every entry owns one reference; a variant is only
  * evicted while that is the sole reference, i.e. no context or in-flight
  * batch still uses its USC code.
+ *
+ * Reference protocol: refcount is atomic, and the cache owns exactly one
+ * reference for as long as the entry is inserted. A reference may only be
+ * taken from a pointer the caller already owns or from a hash lookup done
+ * under program_lock. Drops happen lock-free from the owning context/batch.
+ * Eviction runs under program_lock: seeing count 1 there means no other
+ * owner can exist, because a new owner is only born under the same lock.
  */
 #define POWERVR_VARIANT_CACHE_MAX 64
 
@@ -204,7 +216,7 @@ powervr_variant_cache_trim(struct powervr_screen *screen)
       hash_table_foreach (screen->programs, entry) {
          struct powervr_variant *variant = entry->data;
 
-         if (variant->refcount == 1) {
+         if (p_atomic_read(&variant->refcount) == 1) {
             victim = entry;
             break;
          }
@@ -236,7 +248,7 @@ powervr_variant_lookup(struct powervr_context *ctx,
    entry = _mesa_hash_table_search(screen->programs, key);
    if (entry) {
       variant = entry->data;
-      variant->refcount++;
+      p_atomic_inc(&variant->refcount);
       simple_mtx_unlock(&screen->program_lock);
       return variant;
    }
@@ -252,7 +264,7 @@ powervr_variant_lookup(struct powervr_context *ctx,
       /* Lost the race: use the existing entry. */
       struct powervr_variant *existing = entry->data;
 
-      existing->refcount++;
+      p_atomic_inc(&existing->refcount);
       simple_mtx_unlock(&screen->program_lock);
       powervr_program_destroy(variant);
       return existing;
@@ -265,7 +277,7 @@ powervr_variant_lookup(struct powervr_context *ctx,
     * the caller receives another, so the entry just inserted can never be
     * evicted (and freed) before it is returned.
     */
-   variant->refcount++;
+   p_atomic_inc(&variant->refcount);
    powervr_variant_cache_trim(screen);
    simple_mtx_unlock(&screen->program_lock);
 
@@ -312,7 +324,8 @@ void powervr_variant_ref(struct powervr_variant *variant)
    if (!variant)
       return;
 
-   variant->refcount++;
+   /* The caller already owns a reference; this only shares it. */
+   p_atomic_inc(&variant->refcount);
 }
 
 void powervr_variant_unref(struct powervr_context *ctx,
@@ -322,11 +335,17 @@ void powervr_variant_unref(struct powervr_context *ctx,
       return;
 
    /* The screen cache keeps one reference (released only by eviction); the
-    * context and any in-flight batch references are dropped here.
+    * context and any in-flight batch references are dropped here. Never let a
+    * buggy double drop take the cache's reference with it: that would free the
+    * variant while the hash table can still return it.
     */
    (void)ctx;
-   assert(variant->refcount > 1);
-   variant->refcount--;
+   int32_t old = (int32_t)p_atomic_dec_return(&variant->refcount);
+
+   if (old < 1) {
+      p_atomic_inc(&variant->refcount);
+      assert(!"variant reference underflow");
+   }
 }
 
 void powervr_shader_context_init(struct pipe_context *pctx)

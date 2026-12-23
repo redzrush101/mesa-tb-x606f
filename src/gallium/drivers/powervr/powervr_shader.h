@@ -99,7 +99,8 @@ struct powervr_variant_key {
 
 struct powervr_variant {
    struct powervr_variant_key key;
-   unsigned refcount;
+   /* Atomic: see the reference protocol in powervr_shader.c. */
+   uint32_t refcount;
 
    pco_data vs_data;
    pco_data fs_data;
