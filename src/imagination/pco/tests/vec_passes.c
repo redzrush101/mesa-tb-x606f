@@ -2,6 +2,33 @@
 
 #include "pco_test_helpers.h"
 
+static void
+check_vreg_copies(void)
+{
+   nir_shader nir = { .info.stage = MESA_SHADER_FRAGMENT };
+   pco_builder b = test_builder(NULL, &nir);
+   pco_func *func = b.func;
+   pco_ref reg = pco_ref_new_vreg(func);
+   pco_ref other = pco_ref_new_vreg(func);
+   pco_ref loaded = pco_ref_new_ssa32(func);
+   pco_ref added = pco_ref_new_ssa32(func);
+   pco_ref old = pco_ref_new_ssa32(func);
+
+   pco_mbyp(&b, loaded, reg);
+   pco_instr *add = pco_fadd(&b, added, loaded, pco_one);
+   pco_mbyp(&b, other, added);
+
+   pco_mbyp(&b, old, reg);
+   pco_mbyp(&b, reg, pco_zero);
+   pco_instr *mul = pco_fmul(&b, pco_ref_new_ssa32(func), old, pco_one);
+
+   CHECK(pco_opt(func->parent_shader));
+   CHECK(pco_refs_are_equal(add->src[0], reg, true));
+   CHECK(pco_refs_are_equal(add->dest[0], other, true));
+   CHECK(pco_refs_are_equal(mul->src[0], old, true));
+   ralloc_free(func->parent_shader);
+}
+
 int
 main(void)
 {
@@ -74,5 +101,6 @@ main(void)
    CHECK(!pco_opt_comp_only_vecs(shader));
 
    ralloc_free(shader);
+   check_vreg_copies();
    return EXIT_SUCCESS;
 }

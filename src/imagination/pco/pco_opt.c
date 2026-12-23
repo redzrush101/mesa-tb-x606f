@@ -243,6 +243,41 @@ static inline void xfer_set_op_mods(pco_instr *to, const pco_instr *from)
    }
 }
 
+/* Register intrinsics translate to MBYP rather than MOV so that the
+ * unrestricted SSA copy passes do not propagate mutable operands. */
+static bool is_skip_target(pco_instr *instr)
+{
+   pco_instr *prev = pco_prev_instr(instr);
+   return prev && prev->op == PCO_OP_BR_SKIP_NEXT;
+}
+
+static bool is_plain_vreg_alu(pco_instr *instr)
+{
+   if (instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT ||
+       instr->parent_func->parent_shader->is_internal || is_skip_target(instr))
+      return false;
+
+   switch (instr->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+      return pco_instr_has_plain_scalar_alu_shape(instr);
+   default:
+      return false;
+   }
+}
+
+static bool is_plain_vreg_copy(pco_instr *instr)
+{
+   return instr->op == PCO_OP_MBYP &&
+          !is_skip_target(instr) &&
+          pco_instr_has_plain_scalar_alu_shape(instr) &&
+          pco_ref_is_scalar(instr->dest[0]) &&
+          pco_ref_get_bits(instr->dest[0]) == 32 &&
+          !pco_ref_has_mods_set(instr->dest[0]) &&
+          !pco_ref_has_mods_set(instr->src[0]);
+}
+
 /**
  * \brief Tries to back-propagate an instruction.
  *
@@ -266,7 +301,15 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
     * Make sure to check in can_back_prop_instr when implementing this.
     * We're fine for now since mov has no settable dest mods.
     */
-   if (use->instr->op != PCO_OP_MOV || pco_ref_has_mods_set(*use->psrc))
+   if (pco_ref_has_mods_set(*use->psrc))
+      return false;
+
+   if (use->instr->op != PCO_OP_MOV &&
+       !(is_plain_vreg_alu(instr) && is_plain_vreg_copy(use->instr) &&
+         pco_ref_is_vreg(use->instr->dest[0]) &&
+         !pco_ref_has_mods_set(*pdest_to) &&
+         instr->parent_block == use->instr->parent_block &&
+         !pco_is_last_instr(instr) && pco_next_instr(instr) == use->instr))
       return false;
 
    if (!can_back_prop_instr(instr, use->instr))
@@ -416,6 +459,26 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
    return true;
 }
 
+static bool can_forward_vreg_load(pco_instr *load, pco_instr *use)
+{
+   if (!is_plain_vreg_copy(load) || !pco_ref_is_vreg(load->src[0]) ||
+       !is_plain_vreg_alu(use) || load->parent_block != use->parent_block)
+      return false;
+
+   /* A local register read is reusable only until its next write. Limit the
+    * walk to nearby consumers and don't forward across a skip-next. */
+   unsigned distance = 0;
+   for (pco_instr *i = pco_next_instr(load); i != use; i = pco_next_instr(i)) {
+      if (++distance > 8 || i->op == PCO_OP_BR_SKIP_NEXT)
+         return false;
+      pco_foreach_instr_dest (dest, i) {
+         if (pco_ref_is_vreg(*dest) && dest->val == load->src[0].val)
+            return false;
+      }
+   }
+   return true;
+}
+
 /**
  * \brief Tries to forward-propagate an instruction.
  *
@@ -430,7 +493,9 @@ static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
    pco_foreach_instr_src_ssa (psrc, instr) {
       pco_instr *parent_instr = writes[psrc->val];
 
-      if (!parent_instr || parent_instr->op != PCO_OP_MOV)
+      if (!parent_instr ||
+          (parent_instr->op != PCO_OP_MOV &&
+           !can_forward_vreg_load(parent_instr, instr)))
          continue;
 
       if (!can_fwd_prop_src(instr, psrc, &parent_instr->src[0]))
