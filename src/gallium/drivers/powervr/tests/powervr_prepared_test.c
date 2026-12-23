@@ -287,7 +287,7 @@ static void
 test_stencil_facing(struct powervr_context *ctx, struct powervr_batch *batch)
 {
    struct powervr_rasterizer_state rast = { .base.cull_face = PIPE_FACE_FRONT };
-   struct powervr_depth_stencil_alpha_state dsa = {
+   struct powervr_dsa_state dsa = {
       .base.stencil = {
          { .enabled = true, .func = PIPE_FUNC_ALWAYS, .valuemask = 0xff },
          { .enabled = true, .func = PIPE_FUNC_NEVER, .valuemask = 0xff },
