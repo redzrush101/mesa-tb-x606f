@@ -67,8 +67,10 @@ atexit_handler(void)
    struct util_queue *iter;
 
    mtx_lock(&exit_mutex);
-   /* Wait for all queues to assert idle. */
    LIST_FOR_EACH_ENTRY(iter, &queue_list, head) {
+      if (iter->flags & UTIL_QUEUE_INIT_DRAIN_ON_EXIT)
+         util_queue_finish(iter);
+
       simple_mtx_lock(&iter->finish_lock);
       mtx_lock(&iter->lock);
       util_queue_kill_threads_locked(iter, 0);

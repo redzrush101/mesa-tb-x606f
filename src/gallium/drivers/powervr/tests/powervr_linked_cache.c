@@ -336,6 +336,20 @@ int main(int argc, char **argv)
    CHECK(compiles == (warm ? 0 : retry || gfx_miss ? 1 : 2));
    CHECK(processes == (warm ? 0 : retry || gfx_miss ? 2 : 3));
 #ifdef ENABLE_SHADER_CACHE
+   if (!strcmp(mode, "exit-cold")) {
+      CHECK(cache);
+      /* Leave more writes queued than can finish before main returns.
+       * The next process checks every entry, including the native shaders.
+       */
+      static uint8_t payload[64 * 1024];
+      for (unsigned i = 0; i < 128; i++) {
+         cache_key id;
+         payload[0] = i;
+         disk_cache_compute_key(cache, payload, sizeof(payload), id);
+         disk_cache_put(cache, id, payload, sizeof(payload), NULL);
+      }
+      return 0;
+   }
    if (cache) {
       disk_cache_wait_for_idle(cache);
       for (unsigned i = 0; i < 2; i++) {

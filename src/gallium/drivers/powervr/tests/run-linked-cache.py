@@ -45,6 +45,14 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     run('cold', PCO_COISSUE='true')
     run('warm', PCO_COISSUE='true')
 
+    restart = Path(tmp) / 'exit'
+    restart.mkdir()
+    exit_cold = run('exit-cold', MESA_SHADER_CACHE_DIR=str(restart))
+    if len(list((restart / 'mesa_shader_cache').glob('[0-9a-f][0-9a-f]/*'))) != 130:
+        sys.exit('Normal exit without screen destruction lost queued writes')
+    if run('warm', MESA_SHADER_CACHE_DIR=str(restart))['USC'] != exit_cold['USC']:
+        sys.exit('Expected all native entries to hit immediately after restart')
+
     tex = Path(tmp) / 'tex'
     tex.mkdir()
     env.update(MESA_SHADER_CACHE_DIR=str(tex), POWERVR_FS_TEX_PROOF='true')

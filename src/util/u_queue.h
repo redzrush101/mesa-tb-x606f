@@ -55,6 +55,8 @@ extern "C" {
  * is half empty instead of after every job.
  */
 #define UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY        (1 << 3)
+/* Finish already queued jobs on normal process exit, then stop workers. */
+#define UTIL_QUEUE_INIT_DRAIN_ON_EXIT              (1 << 4)
 
 #if UTIL_FUTEX_SUPPORTED
 #define UTIL_QUEUE_FENCE_FUTEX
