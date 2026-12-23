@@ -697,16 +697,16 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
 
    if (!powervr_batch_pds_raw_upload(batch,
                                      NULL,
-                                     info.data_size_in_dwords,
+                                     PVR_DW_TO_BYTES(info.data_size_in_dwords),
                                      NULL,
-                                     info.code_size_in_dwords,
+                                     PVR_DW_TO_BYTES(info.code_size_in_dwords),
                                      &raw)) {
       ralloc_free(entries);
       return false;
    }
 
    data_map = raw.map;
-   code_map = (uint32_t *)((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_size));
+   code_map = (uint32_t *)((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_dwords));
 
    /* Emit pass. */
    pvr_pds_generate_vertex_primary_program(&input,
@@ -731,7 +731,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
             powervr_write_dword(data_map,
                                 literal->literal_value,
                                 literal->const_offset,
-                                raw.data_size);
+                                raw.data_dwords);
             entry_ptr += sizeof(*literal);
             break;
          }
@@ -747,7 +747,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
             powervr_write_qword(data_map,
                                 addr | doutu_addr->doutu_control,
                                 doutu_addr->const_offset,
-                                raw.data_size);
+                                raw.data_dwords);
             entry_ptr += sizeof(*doutu_addr);
             break;
          }
@@ -759,7 +759,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
             powervr_write_dword(data_map,
                                 base_instance,
                                 base_instance_entry->const_offset,
-                                raw.data_size);
+                                raw.data_dwords);
             entry_ptr += sizeof(*base_instance_entry);
             break;
          }
@@ -771,7 +771,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
             powervr_write_dword(data_map,
                                 base_vertex,
                                 base_vertex_entry->const_offset,
-                                raw.data_size);
+                                raw.data_dwords);
             entry_ptr += sizeof(*base_vertex_entry);
             break;
          }
@@ -788,7 +788,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
             powervr_write_qword(data_map,
                                 addr.addr,
                                 attribute->const_offset,
-                                raw.data_size);
+                                raw.data_dwords);
             entry_ptr += sizeof(*attribute);
             break;
          }
@@ -815,7 +815,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
             powervr_write_dword(data_map,
                                 stride,
                                 attribute->const_offset,
-                                raw.data_size);
+                                raw.data_dwords);
             entry_ptr += sizeof(*attribute);
             break;
          }
@@ -831,7 +831,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
 
    out->data_offset = raw.data_offset;
    out->code_offset = raw.code_offset;
-   out->data_dwords = raw.data_size;
+   out->data_dwords = raw.data_dwords;
    out->temps = info.temps_required;
 
    return true;
@@ -1013,15 +1013,13 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          return false;
       }
 
-      void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
-
       struct pdsc_doutu_src0 doutu = {
          .exe_off = variant->fs_usc.dev_addr.addr + variant->fs_entry,
          .temps = fs_data->common.temps,
          .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
          .dual_phase = fs_data->fs.uses.phase_change,
       };
-      pdsc_patch_kick_usc(p, &doutu, patch_addr);
+      pdsc_patch_kick_usc(p, &doutu, kick.map);
       ralloc_free(p);
    }
 
@@ -2457,7 +2455,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       return false;
    }
 
-   memcpy((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_size),
+   memcpy((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_dwords),
           pdsc_program_code(vertex_shader),
           pdsc_program_code_size(vertex_shader));
 
@@ -2475,7 +2473,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       .vtxins = 3,
       .vtxouts = 4,
       .pds_temps = pdsc_program_temps_used(vertex_shader),
-      .pds_data_dwords = raw.data_size,
+      .pds_data_dwords = raw.data_dwords,
       .vs_data_addr = raw.data_offset,
       .vs_code_addr = raw.code_offset,
       .flatshade_control = ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0,

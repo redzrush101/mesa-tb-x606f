@@ -292,28 +292,45 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
    return true;
 }
 
-bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
-                                  const uint32_t *data,
-                                  uint32_t data_dwords,
-                                  const uint32_t *code,
-                                  uint32_t code_dwords,
-                                  struct powervr_pds_raw *raw_out)
+bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
+                            struct powervr_pds_raw_layout *layout)
 {
    const uint32_t alignment = 16;
-   uint32_t data_bytes = PVR_DW_TO_BYTES(data_dwords);
-   uint32_t code_bytes = PVR_DW_TO_BYTES(code_dwords);
-   uint32_t data_aligned = ALIGN_POT(data_bytes, alignment);
-   uint32_t total = data_aligned + ALIGN_POT(code_bytes, alignment);
-   pvr_dev_addr_t heap_base;
-   struct powervr_pool_alloc alloc;
-   uint8_t *map;
+   const uint32_t code_start = ALIGN_POT(data_size, alignment);
+   const uint32_t code_aligned = ALIGN_POT(code_size, alignment);
+   const uint32_t total = code_start + code_aligned;
 
    if (!total)
       return false;
 
+   *layout = (struct powervr_pds_raw_layout){
+      .code_start = code_start,
+      .total_bytes = total,
+      .data_dwords = code_start / sizeof(uint32_t),
+      .code_dwords = code_size / sizeof(uint32_t),
+   };
+
+   return true;
+}
+
+bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
+                                  const uint32_t *data,
+                                  uint32_t data_size,
+                                  const uint32_t *code,
+                                  uint32_t code_size,
+                                  struct powervr_pds_raw *raw_out)
+{
+   struct powervr_pds_raw_layout layout;
+   pvr_dev_addr_t heap_base;
+   struct powervr_pool_alloc alloc;
+   uint8_t *map;
+
+   if (!powervr_pds_raw_layout(data_size, code_size, &layout))
+      return false;
+
    map = powervr_batch_upload(batch,
                               &batch->ctx->screen->pds_pool,
-                              total,
+                              layout.total_bytes,
                               64,
                               &alloc);
    if (!map)
@@ -322,10 +339,10 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
    /* The size pass passes NULL for both sources: it only reserves space and
     * reports the offsets, and the caller writes the code in a later pass.
     */
-   if (data && data_dwords)
-      memcpy(map, data, data_bytes);
-   if (code && code_dwords)
-      memcpy(map + data_aligned, code, code_bytes);
+   if (data && data_size)
+      memcpy(map, data, data_size);
+   if (code && code_size)
+      memcpy(map + layout.code_start, code, code_size);
 
    heap_base = pvr_drm_heap_base_addr(
       pvr_drm_heap(batch->ctx->screen->drm, DRM_PVR_HEAP_PDS_CODE_DATA));
@@ -334,11 +351,11 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
       .alloc = alloc,
       .map = map,
       .data_offset = alloc.dev_addr.addr - heap_base.addr,
-      .data_size = data_aligned / sizeof(uint32_t),
-      .code_offset = code_dwords ? (alloc.dev_addr.addr + data_aligned) -
-                                      heap_base.addr
-                                : 0,
-      .code_size = code_bytes / sizeof(uint32_t),
+      .data_dwords = layout.data_dwords,
+      .code_offset = code_size ? (alloc.dev_addr.addr + layout.code_start) -
+                                    heap_base.addr
+                              : 0,
+      .code_dwords = layout.code_dwords,
    };
 
    return true;
@@ -594,6 +611,17 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
    (void)fs_output_format;
 }
 
+/* Dwords of accumulated color the background clear program stores for a
+ * format: the accumulator is four bytes per dword at most, and the program
+ * always writes at least one dword.
+ */
+uint32_t powervr_clear_color_dwords(enum pipe_format format)
+{
+   return MAX2(DIV_ROUND_UP(powervr_pbe_accum_format_size(format),
+                           sizeof(uint32_t)),
+               1);
+}
+
 static bool
 powervr_batch_setup_clear(struct powervr_batch *batch,
                           uint64_t bgnd_words[3],
@@ -620,12 +648,9 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
    memcpy(color, batch->clear_color, sizeof(batch->clear_color));
 
    const unsigned clear_dwords =
-      MAX2(DIV_ROUND_UP(powervr_pbe_accum_format_size(
-                           batch->fb->att[0].present
-                              ? batch->fb->att[0].format
-                              : PIPE_FORMAT_R8G8B8A8_UNORM),
-                        4),
-           1);
+      powervr_clear_color_dwords(batch->fb->att[0].present
+                                    ? batch->fb->att[0].format
+                                    : PIPE_FORMAT_R8G8B8A8_UNORM);
    /* Bit 63 separates clear programs from load programs. */
    const uint64_t bg_key = BITFIELD_BIT(63) | clear_dwords;
 
@@ -655,15 +680,13 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
          return false;
       }
 
-      void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
-
       struct pdsc_doutu_src0 doutu = {
          .exe_off = bg.code.dev_addr.addr,
          .temps = bg.temps,
          .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
          .dual_phase = bg.dual_phase,
       };
-      pdsc_patch_kick_usc(p, &doutu, patch_addr);
+      pdsc_patch_kick_usc(p, &doutu, kick.map);
       ralloc_free(p);
    }
 
@@ -879,8 +902,6 @@ powervr_batch_setup_load(struct powervr_batch *batch,
          return false;
       }
 
-      void *patch_addr = pdsc_program_write_linked(p, kick.map, 32);
-
       struct pdsc_doutu_src0 doutu = {
          .exe_off = bg.code.dev_addr.addr + bg.entry_offset,
          .temps = bg.temps,
@@ -888,7 +909,7 @@ powervr_batch_setup_load(struct powervr_batch *batch,
                              : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
          .dual_phase = bg.dual_phase,
       };
-      pdsc_patch_kick_usc(p, &doutu, patch_addr);
+      pdsc_patch_kick_usc(p, &doutu, kick.map);
       ralloc_free(p);
    }
 

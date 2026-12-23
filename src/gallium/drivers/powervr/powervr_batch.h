@@ -156,16 +156,35 @@ struct powervr_pds_raw {
    void *map;
 
    uint32_t data_offset;
-   uint32_t data_size;
+   /* Hardware-visible section sizes are dwords. */
+   uint32_t data_dwords;
    uint32_t code_offset;
-   uint32_t code_size;
+   uint32_t code_dwords;
 };
+
+/* Section layout of a raw PDS upload. The inputs are byte sizes; the
+ * hardware fields are derived in dwords.
+ */
+struct powervr_pds_raw_layout {
+   /* Byte offset where the code section starts and total allocation size. */
+   uint32_t code_start;
+   uint32_t total_bytes;
+   /* Dword counts carried in the VDM/PPP records. */
+   uint32_t data_dwords;
+   uint32_t code_dwords;
+};
+
+bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
+                            struct powervr_pds_raw_layout *layout);
+
+/* Dwords of accumulated color stored by the background clear program. */
+uint32_t powervr_clear_color_dwords(enum pipe_format format);
 
 bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                   const uint32_t *data,
-                                  uint32_t data_dwords,
+                                  uint32_t data_size,
                                   const uint32_t *code,
-                                  uint32_t code_dwords,
+                                  uint32_t code_size,
                                   struct powervr_pds_raw *raw_out);
 
 void powervr_eot_cache_init(struct powervr_screen *screen);

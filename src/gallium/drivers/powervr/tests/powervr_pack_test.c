@@ -683,6 +683,42 @@ test_x8_formats(void)
    }
 }
 
+/* PDS section sizes cross the API in bytes and reach the hardware in
+ * dwords. The sentinel values differ by 4x when the units are mixed up.
+ */
+static void
+test_pds_size_units(void)
+{
+   struct powervr_pds_raw_layout layout;
+
+   CHECK(powervr_pds_raw_layout(20, 12, &layout));
+   /* 20 bytes align to 32 bytes, 8 dwords; 20 dwords would be 80 bytes. */
+   CHECK_EQ(layout.code_start, 32);
+   CHECK_EQ(layout.data_dwords, 8);
+   CHECK_EQ(layout.code_dwords, 3);
+   CHECK_EQ(layout.total_bytes, 32 + 16);
+
+   CHECK(powervr_pds_raw_layout(16, 8, &layout));
+   CHECK_EQ(layout.code_start, 16);
+   CHECK_EQ(layout.data_dwords, 4);
+   CHECK_EQ(layout.code_dwords, 2);
+   CHECK_EQ(layout.total_bytes, 16 + 16);
+
+   CHECK(!powervr_pds_raw_layout(0, 0, &layout));
+}
+
+/* The background clear uploads one dword per four accumulator bytes and
+ * never less than one dword.
+ */
+static void
+test_clear_upload_size(void)
+{
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8G8B8A8_UNORM), 1);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R16G16B16A16_FLOAT), 2);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R32G32B32A32_FLOAT), 4);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8_UNORM), 1);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -702,6 +738,8 @@ int main(void)
    test_layout();
    test_point_sampler();
    test_x8_formats();
+   test_pds_size_units();
+   test_clear_upload_size();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);
