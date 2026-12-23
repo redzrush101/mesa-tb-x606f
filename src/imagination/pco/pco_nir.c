@@ -991,6 +991,22 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
                           });
 }
 
+static bool
+clamp_gallium_frag_depth(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DEPTH)
+      return false;
+
+   /* GLES clamps explicit fragment depth to [0, 1] before the depth
+    * comparison as well as the write, independently of the viewport.
+    */
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0], nir_fsat(b, intr->src[0].ssa));
+   return true;
+}
+
 bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
                             const struct pco_lower_nir_opts *opts)
 {
@@ -1153,6 +1169,9 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
       if (!internal)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+      if (gallium)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, clamp_gallium_frag_depth,
+                  nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
