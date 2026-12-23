@@ -652,7 +652,7 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
                                     ? batch->fb->att[0].format
                                     : PIPE_FORMAT_R8G8B8A8_UNORM);
    /* Bit 63 separates clear programs from load programs. */
-   const uint64_t bg_key = BITFIELD_BIT(63) | clear_dwords;
+   const uint64_t bg_key = BITFIELD64_BIT(63) | clear_dwords;
 
    if (!powervr_bg_cache_get(batch, bg_key, &bg)) {
       struct pvr_rogue_usc_binary clear_usc;
