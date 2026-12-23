@@ -460,6 +460,18 @@ static inline bool is_inline_ubo(unsigned desc_set,
    return binding_data->is_inline_ubo;
 }
 
+static inline bool no_ubo_vectorize(unsigned desc_set,
+                                    unsigned binding,
+                                    const pco_common_data *common)
+{
+   assert(desc_set < ARRAY_SIZE(common->desc_sets));
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
+
+   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
+   return binding_data->no_ubo_vectorize;
+}
+
 static bool should_vectorize_mem_cb(unsigned align_mul,
                                     unsigned align_offset,
                                     unsigned bit_size,
@@ -501,7 +513,11 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
       uint32_t packed_desc = nir_scalar_as_uint(scalar);
 
       pco_unpack_desc(packed_desc, &desc_set, &binding);
-      return !is_inline_ubo(desc_set, binding, common);
+      /* Inline UBOs live in shared registers, and address-mode CB0 loads are
+       * already at their checked lane width: widening either would bypass the
+       * bound. */
+      return !is_inline_ubo(desc_set, binding, common) &&
+             !no_ubo_vectorize(desc_set, binding, common);
    }
 
    return true;

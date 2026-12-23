@@ -31,6 +31,118 @@ powervr_pack_desc(unsigned desc_set, unsigned binding)
    return desc_set | (binding << 16);
 }
 
+/* Issue one scalar UBO load from an already range-checked byte offset. */
+static nir_def *
+powervr_load_ubo_scalar(nir_builder *b,
+                        nir_def *desc,
+                        nir_def *offset,
+                        unsigned bit_size,
+                        unsigned range,
+                        unsigned align)
+{
+   nir_intrinsic_instr *load =
+      nir_intrinsic_instr_create(b->shader, nir_intrinsic_load_ubo);
+
+   load->num_components = 1;
+   nir_def_init(&load->instr, &load->def, 1, bit_size);
+   load->src[0] = nir_src_for_ssa(desc);
+   load->src[1] = nir_src_for_ssa(offset);
+   nir_intrinsic_set_range(load, MAX2(range, 1));
+   nir_intrinsic_set_align(load, align, 0);
+   nir_builder_instr_insert(b, &load->instr);
+
+   return &load->def;
+}
+
+static unsigned
+powervr_scalar_align(uint32_t offset, unsigned lane_B)
+{
+   unsigned align = 1;
+
+   while (align * 2 <= lane_B && !(offset & (align * 2 - 1)))
+      align *= 2;
+
+   return align;
+}
+
+/* Range-guard a CB0 address-mode load. The hardware descriptor range is not
+ * enforced by PCO, so every lane is either a scalar load from an offset
+ * proven inside the declared range or a literal zero. Returns true when a
+ * load remains (the vector access was fully in range, or lanes were emitted).
+ */
+static bool
+powervr_guard_cb0_load(nir_builder *b,
+                       nir_intrinsic_instr *intr,
+                       unsigned range)
+{
+   const unsigned bit_size = intr->def.bit_size;
+   const unsigned lane_B = bit_size / 8;
+   const unsigned ncomp = intr->num_components;
+   nir_def *desc = intr->src[0].ssa;
+   nir_def *base = intr->src[1].ssa;
+   nir_def *lanes[4];
+   bool emitted = false;
+
+   if (!lane_B || ncomp > ARRAY_SIZE(lanes))
+      return false;
+
+   /* Fully in-range constant vector: keep the wide load. */
+   if (nir_src_is_const(intr->src[1])) {
+      const uint64_t off = nir_src_as_uint(intr->src[1]);
+
+      if (off <= range && (uint64_t)ncomp * lane_B <= range - off)
+         return true;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   for (unsigned i = 0; i < ncomp; i++) {
+      const unsigned d = i * lane_B;
+      nir_def *zero = nir_imm_zero(b, 1, bit_size);
+
+      /* This lane can never be fully inside the range. */
+      if (range < d + lane_B) {
+         lanes[i] = zero;
+         continue;
+      }
+
+      if (nir_src_is_const(intr->src[1])) {
+         const uint32_t off = nir_src_as_uint(intr->src[1]);
+
+         if (off > range - d - lane_B) {
+            lanes[i] = zero;
+            continue;
+         }
+
+         lanes[i] = powervr_load_ubo_scalar(b, desc, nir_imm_int(b, off + d),
+                                            bit_size, range,
+                                            powervr_scalar_align(off + d,
+                                                                 lane_B));
+         emitted = true;
+      } else {
+         /* ok = base <= range - d - lane_B. Select a safe base first, then
+          * add the lane delta, so no intermediate can wrap.
+          */
+         nir_def *ok = nir_ult(b, base,
+                               nir_imm_int(b, range - d - lane_B + 1));
+         nir_def *safe_base = nir_bcsel(b, ok, base, nir_imm_int(b, 0));
+         nir_def *offset = nir_iadd_imm(b, safe_base, d);
+         nir_def *value = powervr_load_ubo_scalar(b, desc, offset, bit_size,
+                                                 range, 1);
+
+         lanes[i] = nir_bcsel(b, ok, value, zero);
+         emitted = true;
+      }
+   }
+
+   nir_def *vec = ncomp == 1 ? lanes[0] : nir_vec(b, lanes, ncomp);
+
+   nir_def_rewrite_uses(&intr->def, vec);
+   nir_instr_remove(&intr->instr);
+
+   return emitted;
+}
+
 static bool
 powervr_lower_load_ubo(nir_builder *b,
                        nir_intrinsic_instr *intr,
@@ -51,17 +163,25 @@ powervr_lower_load_ubo(nir_builder *b,
    b->cursor = nir_before_instr(&intr->instr);
 
    /* PCO only knows load_ubo with a byte offset. Undo load_ubo_vec4's vec4
-    * offset and component encoding first.
+    * offset and component encoding first. The element offset is unsigned; a
+    * saturating check keeps a huge index from wrapping into a valid-looking
+    * small byte offset (the CB0 guard then treats it as out of range).
     */
    if (intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
-      nir_def *offset = nir_imul_imm(
-         b, nir_iadd_imm(b, intr->src[1].ssa, nir_intrinsic_base(intr)), 16);
-      unsigned component = nir_intrinsic_component(intr);
+      const unsigned component = nir_intrinsic_component(intr);
+      const unsigned component_bytes = component * (intr->def.bit_size / 8);
+      const unsigned limit =
+         component_bytes > UINT32_MAX - 15
+            ? 0
+            : (UINT32_MAX - component_bytes) / 16;
+      nir_def *elem = nir_iadd_imm(b, intr->src[1].ssa,
+                                  nir_intrinsic_base(intr));
+      nir_def *overflow = nir_uge(b, elem, nir_imm_int(b, limit + 1));
+      nir_def *safe_elem = nir_bcsel(b, overflow, nir_imm_int(b, limit), elem);
+      nir_def *offset = nir_imul_imm(b, safe_elem, 16);
 
-      if (component) {
-         offset = nir_iadd_imm(b, offset,
-                               component * (intr->def.bit_size / 8));
-      }
+      if (component_bytes)
+         offset = nir_iadd_imm(b, offset, component_bytes);
       nir_src_rewrite(&intr->src[1], offset);
 
       intr->intrinsic = nir_intrinsic_load_ubo;
@@ -111,7 +231,15 @@ powervr_lower_load_ubo(nir_builder *b,
                    elem);
    nir_src_rewrite(&intr->src[0], desc);
 
-   lower->used_mask |= 1u << binding;
+   /* Address-mode CB0 has no hardware range guard: the descriptor range must
+    * be enforced here. Inline CB0 reads shared registers, not memory.
+    */
+   if (binding == 0 && !lower->ubo_inline) {
+      if (powervr_guard_cb0_load(b, intr, lower->ubo_size))
+         lower->used_mask |= 1u << binding;
+   } else {
+      lower->used_mask |= 1u << binding;
+   }
 
    return true;
 }

@@ -343,10 +343,19 @@ powervr_layout_copy_in(const struct powervr_layout *layout,
                        unsigned height,
                        unsigned depth,
                        const void *src,
-                       unsigned src_stride,
-                       unsigned src_layer_stride)
+                       uint64_t src_stride,
+                       uint64_t src_layer_stride)
 {
    const uint8_t *src_bytes = src;
+   const unsigned bb = layout->block_bytes;
+   const unsigned lvl_index = layout->levels ? MIN2(level, layout->levels - 1)
+                                             : 0;
+   const bool is_3d = layout->level[lvl_index].depth > 1;
+   const bool scalar_only =
+      is_3d || util_format_is_compressed(layout->format);
+
+   if (!width || !height || !depth)
+      return;
 
    for (unsigned dz = 0; dz < depth; dz++) {
       /* For arrays the box depth walks layers; for volumes it walks slices.
@@ -355,17 +364,127 @@ powervr_layout_copy_in(const struct powervr_layout *layout,
       const unsigned elem_layer =
          layout->array_size > 1 ? layer + dz : layer;
       const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
+      const uint8_t *layer_src =
+         src_bytes + (uint64_t)dz * src_layer_stride;
 
-      for (unsigned dy = 0; dy < height; dy++) {
-         for (unsigned dx = 0; dx < width; dx++) {
+      if (!layout->twiddled) {
+         /* Linear: each row is contiguous, so one copy per row/layer. */
+         for (unsigned dy = 0; dy < height; dy++) {
             const uint64_t offset =
                powervr_layout_element_offset(layout, level, elem_layer, elem_z,
-                                             x + dx, y + dy);
-            const uint8_t *src_elem =
-               src_bytes + (uint64_t)dz * src_layer_stride +
-               (uint64_t)dy * src_stride + (uint64_t)dx * layout->block_bytes;
+                                             x, y + dy);
 
-            memcpy((uint8_t *)map + offset, src_elem, layout->block_bytes);
+            memcpy((uint8_t *)map + offset,
+                   layer_src + (uint64_t)dy * src_stride,
+                   (uint64_t)width * bb);
+         }
+         continue;
+      }
+
+      if (scalar_only) {
+         for (unsigned dy = 0; dy < height; dy++) {
+            for (unsigned dx = 0; dx < width; dx++) {
+               const uint64_t offset =
+                  powervr_layout_element_offset(layout, level, elem_layer,
+                                                elem_z, x + dx, y + dy);
+               const uint8_t *src_elem =
+                  layer_src + (uint64_t)dy * src_stride + (uint64_t)dx * bb;
+
+               memcpy((uint8_t *)map + offset, src_elem, bb);
+            }
+         }
+         continue;
+      }
+
+      /* 2D twiddled: aligned 2x2 blocks are four consecutive Morton elements
+       * in [s00, s01, s10, s11] order. Peel fringes until the origin and both
+       * extents are even; never assume a horizontal span is contiguous.
+       * Source indices are tracked separately from the absolute ones.
+       */
+      unsigned px = x, py = y;
+      unsigned sx = 0, sy = 0;
+      unsigned w = width, h = height;
+
+      /* Leading odd row, then leading odd column. */
+      if ((py & 1) && h) {
+         for (unsigned dx = 0; dx < w; dx++) {
+            const uint64_t offset =
+               powervr_layout_element_offset(layout, level, elem_layer,
+                                             elem_z, px + dx, py);
+
+            memcpy((uint8_t *)map + offset,
+                   layer_src + (uint64_t)sy * src_stride +
+                      (uint64_t)(sx + dx) * bb,
+                   bb);
+         }
+         py++;
+         sy++;
+         h--;
+      }
+
+      if ((px & 1) && w) {
+         for (unsigned dy = 0; dy < h; dy++) {
+            const uint64_t offset =
+               powervr_layout_element_offset(layout, level, elem_layer,
+                                             elem_z, px, py + dy);
+
+            memcpy((uint8_t *)map + offset,
+                   layer_src + (uint64_t)(sy + dy) * src_stride +
+                      (uint64_t)sx * bb,
+                   bb);
+         }
+         px++;
+         sx++;
+         w--;
+      }
+
+      /* Trailing odd row, then trailing odd column. */
+      if (h & 1) {
+         for (unsigned dx = 0; dx < w; dx++) {
+            const uint64_t offset =
+               powervr_layout_element_offset(layout, level, elem_layer,
+                                             elem_z, px + dx, py + h - 1);
+
+            memcpy((uint8_t *)map + offset,
+                   layer_src + (uint64_t)(sy + h - 1) * src_stride +
+                      (uint64_t)(sx + dx) * bb,
+                   bb);
+         }
+         h--;
+      }
+
+      if (w & 1) {
+         for (unsigned dy = 0; dy < h; dy++) {
+            const uint64_t offset =
+               powervr_layout_element_offset(layout, level, elem_layer,
+                                             elem_z, px + w - 1, py + dy);
+
+            memcpy((uint8_t *)map + offset,
+                   layer_src + (uint64_t)(sy + dy) * src_stride +
+                      (uint64_t)(sx + w - 1) * bb,
+                   bb);
+         }
+         w--;
+      }
+
+      for (unsigned dy = 0; dy < h; dy += 2) {
+         const uint8_t *row0 = layer_src + (uint64_t)(sy + dy) * src_stride;
+         const uint8_t *row1 = row0 + src_stride;
+
+         for (unsigned dx = 0; dx < w; dx += 2) {
+            const uint64_t tile =
+               powervr_layout_element_offset(layout, level, elem_layer,
+                                             elem_z, px + dx, py + dy);
+            const uint8_t *s00 = row0 + (uint64_t)(sx + dx) * bb;
+            const uint8_t *s01 = row1 + (uint64_t)(sx + dx) * bb;
+            const uint8_t *s10 = s00 + bb;
+            const uint8_t *s11 = s01 + bb;
+
+            /* Y-low Morton order: (x,y), (x,y+1), (x+1,y), (x+1,y+1). */
+            memcpy((uint8_t *)map + tile + 0 * bb, s00, bb);
+            memcpy((uint8_t *)map + tile + 1 * bb, s01, bb);
+            memcpy((uint8_t *)map + tile + 2 * bb, s10, bb);
+            memcpy((uint8_t *)map + tile + 3 * bb, s11, bb);
          }
       }
    }
@@ -383,15 +502,33 @@ powervr_layout_copy_out(const struct powervr_layout *layout,
                         unsigned height,
                         unsigned depth,
                         void *dst,
-                        unsigned dst_stride,
-                        unsigned dst_layer_stride)
+                        uint64_t dst_stride,
+                        uint64_t dst_layer_stride)
 {
    uint8_t *dst_bytes = dst;
+   const unsigned bb = layout->block_bytes;
+
+   if (!width || !height || !depth)
+      return;
 
    for (unsigned dz = 0; dz < depth; dz++) {
       const unsigned elem_layer =
          layout->array_size > 1 ? layer + dz : layer;
       const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
+      uint8_t *layer_dst = dst_bytes + (uint64_t)dz * dst_layer_stride;
+
+      if (!layout->twiddled) {
+         /* Linear source rows are contiguous. */
+         for (unsigned dy = 0; dy < height; dy++) {
+            const uint64_t offset =
+               powervr_layout_element_offset(layout, level, elem_layer, elem_z,
+                                             x, y + dy);
+
+            memcpy(layer_dst + (uint64_t)dy * dst_stride,
+                   (const uint8_t *)map + offset, (uint64_t)width * bb);
+         }
+         continue;
+      }
 
       for (unsigned dy = 0; dy < height; dy++) {
          for (unsigned dx = 0; dx < width; dx++) {
@@ -399,11 +536,9 @@ powervr_layout_copy_out(const struct powervr_layout *layout,
                powervr_layout_element_offset(layout, level, elem_layer, elem_z,
                                              x + dx, y + dy);
             uint8_t *dst_elem =
-               dst_bytes + (uint64_t)dz * dst_layer_stride +
-               (uint64_t)dy * dst_stride + (uint64_t)dx * layout->block_bytes;
+               layer_dst + (uint64_t)dy * dst_stride + (uint64_t)dx * bb;
 
-            memcpy(dst_elem, (const uint8_t *)map + offset,
-                   layout->block_bytes);
+            memcpy(dst_elem, (const uint8_t *)map + offset, bb);
          }
       }
    }

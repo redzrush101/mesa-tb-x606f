@@ -672,6 +672,10 @@ powervr_desc_set_init(pco_data *data, bool inline_ubo)
    set->bindings =
       rzalloc_array(NULL, pco_binding_data, set->binding_count);
    set->bindings[0].is_inline_ubo = inline_ubo;
+   /* Address-mode CB0 relies on Gallium lane guarding, so PCO must not widen
+    * the checked scalar loads back into an unguarded vector access.
+    */
+   set->bindings[0].no_ubo_vectorize = !inline_ubo;
    set->bindings[0].is_img_smp = false;
    set->bindings[1].is_inline_ubo = false;
    set->bindings[1].is_img_smp = false;

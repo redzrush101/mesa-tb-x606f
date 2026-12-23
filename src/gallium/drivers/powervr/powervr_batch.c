@@ -399,6 +399,40 @@ powervr_batch_upload(struct powervr_batch *batch,
    return alloc.map;
 }
 
+bool powervr_pack_cb_address_record(uint32_t record[4],
+                                    pvr_dev_addr_t resource_base,
+                                    uint64_t resource_size,
+                                    uint64_t offset,
+                                    uint32_t range)
+{
+   uint64_t va;
+
+   if (!record || !range)
+      return false;
+
+   /* Subtraction form: the active range must be inside the logical buffer. */
+   if (offset > resource_size || range > resource_size - offset)
+      return false;
+
+   if (resource_base.addr > UINT64_MAX - offset)
+      return false;
+
+   va = resource_base.addr + offset;
+
+   /* The record holds a native GPU VA: dword aligned and inside the 40-bit
+    * device virtual address space.
+    */
+   if ((va & (sizeof(uint32_t) - 1)) || va >> 40)
+      return false;
+
+   record[0] = (uint32_t)va;
+   record[1] = (uint32_t)(va >> 32);
+   record[2] = range;
+   record[3] = 0;
+
+   return true;
+}
+
 bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               pdsc_program *program,
                               uint32_t code_offset,
@@ -1238,7 +1272,8 @@ powervr_usc_cache_victim(const struct powervr_usc_cache *cache)
 /* One pin per batch and slot: the batch's PDS may reference the program until
  * the batch completes, and a second draw in the same batch does not add a
  * second reason to keep it. The appended upload reference keeps the code
- * alive; the returned allocation is owned by batch->uploads.
+ * alive; the returned allocation is a long-lived pool reference held by the
+ * batch until completion.
  */
 static void
 powervr_usc_cache_pin(struct powervr_batch *batch,

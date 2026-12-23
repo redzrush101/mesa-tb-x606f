@@ -184,10 +184,12 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
                              const struct pipe_constant_buffer *buf)
 {
    struct powervr_context *ctx = powervr_context(pctx);
-   struct pipe_constant_buffer *dst = &ctx->stage[shader].const_bufs[index];
+   struct pipe_constant_buffer *dst;
 
    if (index >= PIPE_MAX_CONSTANT_BUFFERS)
       return;
+
+   dst = &ctx->stage[shader].const_bufs[index];
 
    pipe_resource_reference(&dst->buffer, buf ? buf->buffer : NULL);
    if (buf) {
@@ -382,17 +384,27 @@ powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
     * waiting for it orders every producer before the next consumer. A
     * full wait also covers a following CPU map of the same buffer.
     */
-   if (ctx->recording) {
-      struct pipe_fence_handle *fence = NULL;
+   if (!ctx->recording)
+      return;
 
-      if (powervr_context_flush(ctx, &fence, 0) && fence) {
-         ctx->base.screen->fence_finish(ctx->base.screen,
-                                       NULL,
-                                       fence,
-                                       OS_TIMEOUT_INFINITE);
-         ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
-      }
+   struct pipe_fence_handle *fence = NULL;
+
+   if (!powervr_context_flush(ctx, &fence, 0)) {
+      mesa_loge("powervr: barrier flush failed; latching the error");
+      powervr_context_mark_sync_failed(ctx);
+      return;
    }
+
+   if (!fence)
+      return;
+
+   if (!ctx->base.screen->fence_finish(ctx->base.screen, NULL, fence,
+                                      OS_TIMEOUT_INFINITE)) {
+      mesa_loge("powervr: barrier wait failed; latching the error");
+      powervr_context_mark_sync_failed(ctx);
+   }
+
+   ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
 }
 
 void powervr_state_init(struct pipe_context *pctx)

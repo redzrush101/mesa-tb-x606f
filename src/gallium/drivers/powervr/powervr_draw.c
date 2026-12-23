@@ -249,68 +249,67 @@ powervr_emit_texture_state(struct powervr_batch *batch,
    return true;
 }
 
+/* Validated user constant-buffer origin. The caller still owns the span of
+ * buffer_size bytes starting there.
+ */
 static bool
-powervr_constant_buffer_copy(struct powervr_context *ctx,
-                             const struct pipe_constant_buffer *cb,
-                             void *dst,
-                             unsigned size)
+powervr_user_cb_ptr(const struct pipe_constant_buffer *cb,
+                    const uint8_t **ptr_out)
 {
-   size = MIN2(size, cb->buffer_size);
+   const uintptr_t base = (uintptr_t)cb->user_buffer;
 
-   if (cb->user_buffer) {
-      memcpy(dst, (const uint8_t *)cb->user_buffer + cb->buffer_offset, size);
-      return true;
-   }
-
-   struct powervr_resource *res = powervr_resource(cb->buffer);
-   void *map;
-   int ret;
-
-   if (!powervr_context_wait_on_bo(ctx, res->bo))
+   if (!base || base > UINTPTR_MAX - cb->buffer_offset)
       return false;
 
-   ret = pvr_drm_bo_map(res->bo, NULL, &map);
-   if (ret)
-      return false;
-
-   memcpy(dst, (const uint8_t *)map + cb->buffer_offset, size);
-
-   pvr_drm_bo_unmap(res->bo, false);
+   *ptr_out = (const uint8_t *)cb->user_buffer + cb->buffer_offset;
    return true;
 }
 
+/* Resolve a constant buffer to a GPU address and the logical byte size of
+ * the backing it came from. User data is uploaded through the stream
+ * uploader; a resource is pinned by the batch and addressed directly, with no
+ * CPU wait or map.
+ */
 static bool
 powervr_constant_buffer_addr(struct powervr_context *ctx,
                              struct powervr_batch *batch,
                              const struct pipe_constant_buffer *cb,
-                             pvr_dev_addr_t *addr_out)
+                             pvr_dev_addr_t *addr_out,
+                             uint64_t *resource_size_out)
 {
+   if (cb->buffer && cb->user_buffer)
+      return false;
+
    if (cb->user_buffer) {
       struct pipe_resource *upload = NULL;
+      const uint8_t *data;
       pvr_dev_addr_t addr;
 
-      if (!powervr_upload_user_data(ctx,
-                                    batch,
-                                    (const uint8_t *)cb->user_buffer +
-                                       cb->buffer_offset,
-                                    cb->buffer_size,
-                                    16,
-                                    &addr,
-                                    &upload))
+      if (!powervr_user_cb_ptr(cb, &data))
+         return false;
+
+      if (!powervr_upload_user_data(ctx, batch, data, cb->buffer_size, 16,
+                                    &addr, &upload))
          return false;
 
       pipe_resource_reference(&upload, NULL);
       *addr_out = addr;
+      *resource_size_out = cb->buffer_size;
       return true;
    }
+
+   if (!cb->buffer)
+      return false;
 
    /* The shader reads this buffer and a rebind can drop the application
     * reference before the batch runs: hold the resource (and its BO) until
     * completion before publishing the address.
     */
-   powervr_batch_add_resource(batch, cb->buffer);
-   *addr_out = PVR_DEV_ADDR_OFFSET(powervr_resource(cb->buffer)->dev_addr,
-                                   cb->buffer_offset);
+   if (!powervr_batch_add_resource(batch, cb->buffer))
+      return false;
+
+   *addr_out = powervr_resource(cb->buffer)->dev_addr;
+   *resource_size_out = cb->buffer->width0;
    return true;
 }
 
@@ -396,18 +395,40 @@ powervr_emit_desc_set0(struct powervr_batch *batch,
       if (!inline_ubo) {
          if (cb->buffer || cb->user_buffer) {
             pvr_dev_addr_t va;
+            uint64_t resource_size;
+            uint64_t record_offset = 0;
 
-            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va))
+            /* Native CB0 is 4096 bytes on every stage. */
+            if (cb->buffer_size > 4096)
                return false;
 
-            map[0] = (uint32_t)va.addr;
-            map[1] = (uint32_t)(va.addr >> 32);
-            map[2] = cb->buffer_size;
-            map[3] = 0;
+            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va,
+                                              &resource_size))
+               return false;
+
+            if (cb->buffer)
+               record_offset = cb->buffer_offset;
+
+            if (!powervr_pack_cb_address_record(&map[0], va, resource_size,
+                                                record_offset,
+                                                cb->buffer_size))
+               return false;
          }
-      } else if ((cb->buffer || cb->user_buffer) &&
-                 !powervr_constant_buffer_copy(ctx, cb, map, count * 4)) {
-         return false;
+      } else if (cb->user_buffer || cb->buffer) {
+         /* Inline mode is user data only: a resource-backed CB0 always takes
+          * the address record. Reject an ambiguous dual-source binding.
+          */
+         const uint8_t *src;
+         uint64_t copy = MIN2((uint64_t)cb->buffer_size,
+                              (uint64_t)count * sizeof(uint32_t));
+
+         if (cb->buffer || !powervr_user_cb_ptr(cb, &src))
+            return false;
+
+         if (copy > UINTPTR_MAX - (uintptr_t)src)
+            return false;
+
+         memcpy(map, src, copy);
       }
 
       pos += count;
@@ -421,14 +442,20 @@ powervr_emit_desc_set0(struct powervr_batch *batch,
 
          if (cb->buffer || cb->user_buffer) {
             pvr_dev_addr_t va;
+            uint64_t resource_size;
+            uint64_t record_offset = 0;
 
-            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va))
+            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va,
+                                              &resource_size))
                return false;
 
-            map[pos + 0] = (uint32_t)va.addr;
-            map[pos + 1] = (uint32_t)(va.addr >> 32);
-            map[pos + 2] = cb->buffer_size;
-            map[pos + 3] = 0;
+            if (cb->buffer)
+               record_offset = cb->buffer_offset;
+
+            if (!powervr_pack_cb_address_record(&map[pos], va, resource_size,
+                                                record_offset,
+                                                cb->buffer_size))
+               return false;
          }
 
          pos += 4;

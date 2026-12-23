@@ -94,7 +94,8 @@ uint64_t powervr_layout_element_offset(const struct powervr_layout *layout,
 
 /* Copy a rectangular box between linear source/destination memory and the
  * resource layout. Extents are in format elements. Source/destination row
- * strides are in bytes.
+ * strides and layer strides are in bytes and are 64-bit: a logical stride can
+ * exceed 32 bits even when the copied extent is small.
  */
 void powervr_layout_copy_in(const struct powervr_layout *layout,
                             void *map,
@@ -107,8 +108,8 @@ void powervr_layout_copy_in(const struct powervr_layout *layout,
                             unsigned height,
                             unsigned depth,
                             const void *src,
-                            unsigned src_stride,
-                            unsigned src_layer_stride);
+                            uint64_t src_stride,
+                            uint64_t src_layer_stride);
 
 void powervr_layout_copy_out(const struct powervr_layout *layout,
                              const void *map,
@@ -121,7 +122,7 @@ void powervr_layout_copy_out(const struct powervr_layout *layout,
                              unsigned height,
                              unsigned depth,
                              void *dst,
-                             unsigned dst_stride,
-                             unsigned dst_layer_stride);
+                             uint64_t dst_stride,
+                             uint64_t dst_layer_stride);
 
 #endif /* POWERVR_LAYOUT_H */

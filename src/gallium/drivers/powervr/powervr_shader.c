@@ -122,6 +122,33 @@ powervr_delete_shader_state(struct pipe_context *pctx, void *state)
    FREE(shader);
 }
 
+/* CB0 key mode: the (has, inline, size) triple encodes unbound, inline user
+ * data, or an address record. A resource is always addressed, even when small;
+ * user data is inlined only up to the shared-register threshold. Contents and
+ * addresses never enter the key.
+ */
+static void
+powervr_cb0_key(const struct pipe_constant_buffer *cb,
+                uint8_t *has,
+                uint8_t *inl,
+                uint32_t *size)
+{
+   if (!cb || (!cb->buffer && !cb->user_buffer) || !cb->buffer_size) {
+      *has = 0;
+      *inl = 0;
+      *size = 0;
+      return;
+   }
+
+   *has = 1;
+   *size = cb->buffer_size;
+   /* Ambiguous dual-source bindings are not inlined; the emitter rejects
+    * them instead of silently choosing one source.
+    */
+   *inl = !cb->buffer &&
+          cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+}
+
 static void
 powervr_variant_key_init(struct powervr_context *ctx,
                          struct powervr_shader_state *vs,
@@ -187,18 +214,16 @@ powervr_variant_key_init(struct powervr_context *ctx,
       struct pipe_constant_buffer *cb =
          &ctx->stage[MESA_SHADER_VERTEX].const_bufs[0];
 
-      key->vs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
-      key->vs_ubo_size = cb->buffer_size;
-      key->vs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+      powervr_cb0_key(cb, &key->vs_has_ubo, &key->vs_ubo_inline,
+                      &key->vs_ubo_size);
    }
 
    if (fs) {
       struct pipe_constant_buffer *cb =
          &ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0];
 
-      key->fs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
-      key->fs_ubo_size = cb->buffer_size;
-      key->fs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+      powervr_cb0_key(cb, &key->fs_has_ubo, &key->fs_ubo_inline,
+                      &key->fs_ubo_size);
    }
 }
 
@@ -320,9 +345,8 @@ powervr_compute_variant_get(struct powervr_context *ctx,
       struct pipe_constant_buffer *cb =
          &ctx->stage[MESA_SHADER_COMPUTE].const_bufs[0];
 
-      key.cs_has_ubo = cb->buffer != NULL || cb->user_buffer != NULL;
-      key.cs_ubo_size = cb->buffer_size;
-      key.cs_ubo_inline = cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+      powervr_cb0_key(cb, &key.cs_has_ubo, &key.cs_ubo_inline,
+                      &key.cs_ubo_size);
    }
 
    return powervr_variant_lookup(ctx, NULL, NULL, cs, &key);

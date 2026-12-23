@@ -206,6 +206,11 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /** Whether UBO loads must stay at their checked lane width (Gallium
+    * address-mode CB0, whose descriptor range is not a hardware guard).
+    */
+   bool no_ubo_vectorize;
 } pco_binding_data;
 
 /** PCO descriptor set data. */

@@ -42,12 +42,16 @@
 #include "powervr_fence.h"
 #include "powervr_format.h"
 #include "powervr_layout.h"
+#include "powervr_nir.h"
+#include "powervr_shader.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
 #include "powervr_transfer.h"
 #include "powervr_vdm.h"
 #include "powervr_xfb.h"
 #include "powervr_vs_pds.h"
+
+#include "pco/pco_data.h"
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
@@ -1482,6 +1486,391 @@ test_arena_bump(void)
    CHECK(!powervr_pds_upload_layout(UINT32_MAX - 15, 16, 0, &layout));
 }
 
+/* 4-dword address-mode CB0 record: full 64-bit VA split into low/high words,
+ * the range in DW2 (never the VA), and an explicit 32-bit bound. */
+static void
+test_cb0_address_record(void)
+{
+   uint32_t rec[4];
+
+   memset(rec, 0xdead, sizeof(rec));
+   CHECK(powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1fffffff0ULL),
+                                        64, 32, 28));
+   CHECK_EQ(rec[0], 0x10);
+   CHECK_EQ(rec[1], 2);
+   CHECK_EQ(rec[2], 28);
+   CHECK_EQ(rec[3], 0);
+
+   /* Range exactly to the end of the logical resource. */
+   CHECK(powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1000), 64, 60, 4));
+   CHECK_EQ(rec[0], 0x103c);
+   CHECK_EQ(rec[1], 0);
+   CHECK_EQ(rec[2], 4);
+
+   /* Zero range is the unbound record, not an address. */
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1000), 64, 0, 0));
+   /* Range past the logical size, offset past it, and offset+range wrap. */
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1000), 64, 0, 65));
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1000), 64, 68, 4));
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1000), 64, 32, 40));
+   /* Offset addition must not carry out of 64 bits. */
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(UINT64_MAX - 3),
+                                        8, 4, 4));
+   /* Dword alignment and the native 40-bit VA window. */
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(0x1002), 64, 0, 4));
+   CHECK(!powervr_pack_cb_address_record(rec, PVR_DEV_ADDR(1ULL << 40),
+                                        64, 0, 4));
+   /* Highest representable 40-bit address with a dword-aligned range. */
+   CHECK(powervr_pack_cb_address_record(rec, PVR_DEV_ADDR((1ULL << 40) - 8),
+                                        8, 0, 8));
+   CHECK_EQ(rec[0], 0xfffffff8);
+   CHECK_EQ(rec[1], 0xff);
+}
+
+struct cb0_stats {
+   unsigned loads;
+   unsigned max_components;
+   unsigned multi_component;
+   /* Constant offsets that would read past the declared range. */
+   unsigned bad_offsets;
+};
+
+static void
+cb0_scan(struct cb0_stats *st, nir_shader *nir, unsigned range)
+{
+   memset(st, 0, sizeof(*st));
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+
+            st->loads++;
+            st->max_components = MAX2(st->max_components,
+                                      intr->num_components);
+            if (intr->num_components > 1)
+               st->multi_component++;
+
+            const unsigned lane_B = intr->def.bit_size / 8;
+            if (nir_src_is_const(intr->src[1]) &&
+                (range < lane_B ||
+                 nir_src_as_uint(intr->src[1]) > range - lane_B))
+               st->bad_offsets++;
+         }
+      }
+   }
+}
+
+/* Run the real Gallium CB0 lowering on a hand-built shader and inspect the
+ * result: no lane may be loaded without an in-range offset. */
+static void
+cb0_lower(nir_shader *nir, struct cb0_stats *st, unsigned range,
+          bool inline_ubo)
+{
+   pco_data data = { 0 };
+   struct powervr_lower_data lower = {
+      .ubo_inline = inline_ubo,
+      .ubo_size = range,
+      .binding_count = POWERVR_UBO_BINDING_COUNT,
+   };
+
+   data.common.desc_sets[0].bindings =
+      rzalloc_array(NULL, pco_binding_data, POWERVR_UBO_BINDING_COUNT);
+   data.common.desc_sets[0].binding_count = POWERVR_UBO_BINDING_COUNT;
+
+   CHECK(powervr_lower_nir_resources(nir, &data, &lower));
+   nir_opt_constant_folding(nir);
+   cb0_scan(st, nir, range);
+   CHECK_EQ(st->bad_offsets, 0);
+
+   ralloc_free(data.common.desc_sets[0].bindings);
+}
+
+static void
+test_cb0_bound_nir(void)
+{
+   struct cb0_stats st;
+
+   /* 32-bit vec4 at offset 0 for a 16-byte range: the wide load is kept. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-full");
+      nir_def *off = nir_imm_int(&b, 0);
+
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), off, .range = 16);
+
+      cb0_lower(b.shader, &st, 16, false);
+      CHECK_EQ(st.loads, 1);
+      CHECK_EQ(st.multi_component, 1);
+      CHECK_EQ(st.max_components, 4);
+      ralloc_free(b.shader);
+   }
+
+   /* Offset 12 of a 16-byte range: only lane 0 is fully inside. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-part");
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 12),
+                   .range = 16);
+
+      cb0_lower(b.shader, &st, 16, false);
+      CHECK_EQ(st.loads, 1);
+      CHECK_EQ(st.max_components, 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Offset 16 of a 16-byte range: every lane is out, no load at all. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-out");
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                   .range = 16);
+
+      cb0_lower(b.shader, &st, 16, false);
+      CHECK_EQ(st.loads, 0);
+      ralloc_free(b.shader);
+   }
+
+   /* A 3-byte binding cannot hold one 32-bit lane. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-3B");
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                   .range = 3);
+
+      cb0_lower(b.shader, &st, 3, false);
+      CHECK_EQ(st.loads, 0);
+      CHECK_EQ(st.max_components, 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Dynamic offset: every surviving load is scalar and selected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-dyn");
+      /* Not a constant instruction, so the pass takes the dynamic lane path
+       * even though the value is 12.
+       */
+      nir_def *dyn = nir_iadd(&b, nir_imm_int(&b, 5), nir_imm_int(&b, 7));
+
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), dyn, .range = 16);
+
+      cb0_lower(b.shader, &st, 16, false);
+      CHECK_EQ(st.loads, 4);
+      CHECK_EQ(st.multi_component, 0);
+      CHECK_EQ(st.max_components, 1);
+      ralloc_free(b.shader);
+   }
+
+   /* load_ubo_vec4 element index overflow saturates instead of wrapping into
+    * an in-range byte offset.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-vec4-wrap");
+      nir_load_ubo_vec4(&b, 4, 32, nir_imm_int(&b, 0),
+                        nir_imm_int(&b, 0x0fffffff), .base = 16);
+
+      cb0_lower(b.shader, &st, 16, false);
+      CHECK(st.max_components <= 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Inline mode reads shared registers: the loads stay wide. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                     "cb0-inline");
+      nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 12),
+                   .range = 16);
+
+      cb0_lower(b.shader, &st, 16, true);
+      CHECK_EQ(st.loads, 1);
+      CHECK_EQ(st.max_components, 4);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Scalar authority oracle for layout copies: one element at a time through
+ * the exported Morton order.
+ */
+static void
+twiddle_reference_copy_in(const struct powervr_layout *layout,
+                          uint8_t *dst,
+                          unsigned level,
+                          unsigned layer,
+                          unsigned x,
+                          unsigned y,
+                          unsigned z,
+                          unsigned width,
+                          unsigned height,
+                          unsigned depth,
+                          const uint8_t *src,
+                          uint64_t src_stride,
+                          uint64_t src_layer_stride)
+{
+   const unsigned bb = layout->block_bytes;
+
+   for (unsigned dz = 0; dz < depth; dz++) {
+      const unsigned elem_layer = layout->array_size > 1 ? layer + dz : layer;
+      const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
+
+      for (unsigned dy = 0; dy < height; dy++) {
+         for (unsigned dx = 0; dx < width; dx++) {
+            const uint64_t offset =
+               powervr_layout_element_offset(layout, level, elem_layer, elem_z,
+                                             x + dx, y + dy);
+            const uint8_t *s = src + dz * src_layer_stride + dy * src_stride +
+                               (uint64_t)dx * bb;
+
+            memcpy(dst + offset, s, bb);
+         }
+      }
+   }
+}
+
+/* One fast-path case: fill the source with a position-dependent pattern,
+ * copy through the optimized path and compare every byte against the scalar
+ * oracle while untouched destination bytes keep their canary.
+ */
+static const char *twiddle_case;
+
+static void
+check_twiddle_upload(const struct powervr_layout *layout,
+                     unsigned level,
+                     unsigned layer,
+                     unsigned x,
+                     unsigned y,
+                     unsigned z,
+                     unsigned width,
+                     unsigned height,
+                     unsigned depth,
+                     uint64_t src_stride,
+                     uint64_t src_layer_stride)
+{
+   const unsigned bb = layout->block_bytes;
+   const uint64_t src_size =
+      (depth - 1) * src_layer_stride + (height - 1) * src_stride + width * bb;
+   uint8_t *src = malloc(MAX2(src_size, 1));
+   uint8_t *dst = malloc(MAX2(layout->total_size, 1));
+   uint8_t *ref = malloc(MAX2(layout->total_size, 1));
+
+   CHECK(src && dst && ref);
+   if (!src || !dst || !ref)
+      goto out;
+
+   for (uint64_t i = 0; i < src_size; i++)
+      src[i] = (uint8_t)(i * 37 + 11);
+
+   memset(dst, 0xa5, layout->total_size);
+   memset(ref, 0xa5, layout->total_size);
+
+   powervr_layout_copy_in(layout, dst, level, layer, x, y, z,
+                          width, height, depth, src, src_stride,
+                          src_layer_stride);
+   twiddle_reference_copy_in(layout, ref, level, layer, x, y, z,
+                             width, height, depth, src, src_stride,
+                             src_layer_stride);
+
+   if (memcmp(dst, ref, layout->total_size) != 0)
+      fprintf(stderr, "FAIL twiddle case %s\n", twiddle_case ? twiddle_case : "?");
+
+   CHECK(memcmp(dst, ref, layout->total_size) == 0);
+
+out:
+   free(src);
+   free(dst);
+   free(ref);
+}
+
+static void
+test_strided_twiddle_upload(void)
+{
+   struct powervr_layout layout;
+   const uint64_t padded_stride = 40; /* 7 RGBA8 texels + 12 pad */
+
+   /* 2D twiddled NPOT: full copy, an odd-origin crop with a padded source,
+    * and the degenerate axes.
+    */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, true, 4096, 1));
+   twiddle_case = "2d-full";
+   check_twiddle_upload(&layout, 0, 0, 0, 0, 0, 7, 5, 1, padded_stride,
+                        padded_stride * 5);
+   twiddle_case = "2d-crop";
+   check_twiddle_upload(&layout, 0, 0, 1, 1, 0, 5, 3, 1, padded_stride,
+                        padded_stride * 5);
+   twiddle_case = "2d-1x1";
+   check_twiddle_upload(&layout, 0, 0, 0, 0, 0, 1, 1, 1, padded_stride, 0);
+   twiddle_case = "2d-corner";
+   check_twiddle_upload(&layout, 0, 0, 6, 4, 0, 1, 1, 1, padded_stride, 0);
+
+   /* Mip 1 of a mipmapped twiddled texture. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1,
+                             3, true, 4096, 1));
+   twiddle_case = "mip1";
+   check_twiddle_upload(&layout, 1, 0, 0, 0, 0, 3, 3, 1, 16, 64);
+
+   /* Compressed ETC2: 4x4 texels per 8-byte block, odd block counts. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
+                             true, 4096, 1));
+   twiddle_case = "etc2";
+   check_twiddle_upload(&layout, 0, 0, 0, 0, 0, 4, 2, 1, 4 * 8, 2 * 4 * 8);
+
+   /* Two array layers: depth walks layers, not volume slices. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 2,
+                             0, true, 4096, 1));
+   twiddle_case = "array2";
+   check_twiddle_upload(&layout, 0, 0, 1, 2, 0, 4, 3, 2, padded_stride, 4096);
+
+   /* 3D slices keep the scalar authority. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 4, 1,
+                             0, true, 4096, 1));
+   twiddle_case = "3d";
+   check_twiddle_upload(&layout, 0, 0, 1, 1, 1, 4, 4, 2, padded_stride,
+                        padded_stride * 8);
+
+   /* A logical source stride above 32 bits is carried whole: with one row it
+    * is not dereferenced, and nothing is truncated into the copy.
+    */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 1, 1, 1,
+                             0, true, 4096, 1));
+   twiddle_case = "wide-stride";
+   check_twiddle_upload(&layout, 0, 0, 0, 0, 0, 7, 1, 1,
+                        0x100000004ULL, 0x200000008ULL);
+
+   /* Linear upload/download roundtrip, padded pitch. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, false, 4096, 1));
+   {
+      const uint64_t stride = 7 * 4;
+      const uint64_t layer_stride = stride * 5;
+      uint8_t *src = malloc(layer_stride);
+      uint8_t *mapped = calloc(1, layout.total_size);
+      uint8_t *back = malloc(layer_stride);
+
+      CHECK(src && mapped && back);
+      if (src && mapped && back) {
+         for (uint64_t i = 0; i < layer_stride; i++)
+            src[i] = (uint8_t)(i ^ (i >> 8));
+
+         powervr_layout_copy_in(&layout, mapped, 0, 0, 0, 0, 0, 7, 5, 1, src,
+                                stride, layer_stride);
+         powervr_layout_copy_out(&layout, mapped, 0, 0, 0, 0, 0, 7, 5, 1, back,
+                                 stride, layer_stride);
+         CHECK(memcmp(src, back, layer_stride) == 0);
+      }
+
+      free(src);
+      free(mapped);
+      free(back);
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -1520,6 +1909,9 @@ int main(void)
    test_vs_pds_patch();
    test_dirty_groups();
    test_arena_bump();
+   test_cb0_address_record();
+   test_cb0_bound_nir();
+   test_strided_twiddle_upload();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

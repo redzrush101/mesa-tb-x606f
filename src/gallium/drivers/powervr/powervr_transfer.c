@@ -710,6 +710,50 @@ powervr_buffer_subdata(struct pipe_context *pctx,
    pctx->buffer_unmap(pctx, trans);
 }
 
+static bool
+powervr_u64_mul(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (a && b > UINT64_MAX / a)
+      return false;
+
+   *out = a * b;
+   return true;
+}
+
+static bool
+powervr_u64_add(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (b > UINT64_MAX - a)
+      return false;
+
+   *out = a + b;
+   return true;
+}
+
+/* Does the source byte span [src, src+span) overlap the mapped backing?
+ * Conservative: the whole resource BO span counts, not only the copied texels.
+ */
+static bool
+powervr_source_aliases_bo(const void *src,
+                          uint64_t span,
+                          const void *map,
+                          uint64_t cpu_offset,
+                          uint64_t bo_span)
+{
+   const uintptr_t s = (uintptr_t)src;
+   const uintptr_t m = (uintptr_t)map;
+
+   if (m > UINTPTR_MAX - cpu_offset)
+      return true;
+
+   const uintptr_t origin = m + cpu_offset;
+
+   if (origin <= s)
+      return s - origin < bo_span;
+
+   return origin - s < span;
+}
+
 static void
 powervr_texture_subdata(struct pipe_context *pctx,
                         struct pipe_resource *pres,
@@ -720,26 +764,109 @@ powervr_texture_subdata(struct pipe_context *pctx,
                         unsigned stride,
                         uintptr_t layer_stride)
 {
+   struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_resource *res = powervr_resource(pres);
+   const struct powervr_layout *layout = &res->layout;
+   struct powervr_block_box block;
+   const uint8_t *src = data;
+   uint64_t row_bytes, src_stride, src_layer_stride, per_layer, last;
    struct pipe_transfer *trans;
    uint8_t *map;
-   const struct powervr_layout *layout = &powervr_resource(pres)->layout;
-   unsigned row_bytes =
-      DIV_ROUND_UP(box->width + box->x % layout->block_w, layout->block_w) *
-      layout->block_bytes;
-   unsigned nblocksy =
-      DIV_ROUND_UP(box->height + box->y % layout->block_h, layout->block_h);
 
+   /* Normalize and validate the box once; the direct and staged paths share
+    * the same block geometry.
+    */
+   if (!powervr_block_box_init(layout, pres, level, box, &block))
+      return;
+
+   if (!block.bw || !block.bh || !block.bd)
+      return;
+
+   row_bytes = (uint64_t)block.bw * layout->block_bytes;
+   src_stride = stride ? stride : row_bytes;
+   src_layer_stride = layer_stride
+                         ? (uint64_t)layer_stride
+                         : (uint64_t)block.bh * src_stride;
+
+   /* Reject short rows and spans that would read past the source instead of
+    * silently clamping.
+    */
+   if (src_stride < row_bytes)
+      return;
+
+   if (!powervr_u64_mul(block.bh - 1, src_stride, &per_layer) ||
+       !powervr_u64_add(per_layer, row_bytes, &per_layer))
+      return;
+
+   if (!powervr_u64_mul(block.bd - 1, src_layer_stride, &last) ||
+       !powervr_u64_add(last, per_layer, &last))
+      return;
+
+   /* The final source byte must be representable. */
+   if ((uintptr_t)src > UINTPTR_MAX - last)
+      return;
+
+   /* Legal direct write: single-sample storage we can map, with the source
+    * span already validated. Compressed boxes are fine here because the block
+    * geometry is exact; misalignment was rejected above.
+    */
+   if (layout->samples == 1) {
+      bool ordered = !(usage & PIPE_MAP_UNSYNCHRONIZED);
+
+      if (ordered && !powervr_context_sync_bo(ctx, res->bo, true, false))
+         ordered = false;
+
+      if (ordered) {
+         struct powervr_cpu_access cpu;
+
+         if (powervr_cpu_begin(&cpu, res->bo, PIPE_MAP_WRITE, true)) {
+            if (powervr_source_aliases_bo(src, last, cpu.map,
+                                          res->cpu_offset,
+                                          layout->total_size)) {
+               /* Staging snapshots the source before any destination write. */
+               powervr_cpu_end(&cpu);
+               powervr_cpu_fini(&cpu);
+            } else {
+               powervr_layout_copy_in(layout,
+                                      (uint8_t *)cpu.map + res->cpu_offset,
+                                      level,
+                                      block.layer,
+                                      block.bx,
+                                      block.by,
+                                      block.z,
+                                      block.bw,
+                                      block.bh,
+                                      block.bd,
+                                      src,
+                                      src_stride,
+                                      src_layer_stride);
+
+               /* A failed END is a real failure: there is no fallback after
+                * the destination was written.
+                */
+               if (!powervr_cpu_end(&cpu)) {
+                  mesa_loge("powervr: direct subdata end-of-access failed");
+                  powervr_context_mark_sync_failed(ctx);
+               }
+               powervr_cpu_fini(&cpu);
+               return;
+            }
+         }
+      }
+   }
+
+   /* Staged fallback: only reached before any destination write. */
    map = powervr_texture_map(pctx, pres, level, usage | PIPE_MAP_WRITE, box,
                              &trans);
    if (!map)
       return;
 
-   for (unsigned z = 0; z < MAX2(box->depth, 1); z++) {
-      for (unsigned y = 0; y < nblocksy; y++) {
+   for (unsigned z = 0; z < block.bd; z++) {
+      for (unsigned y = 0; y < block.bh; y++) {
          memcpy(map + (uint64_t)z * trans->layer_stride +
                    (uint64_t)y * trans->stride,
-                (const uint8_t *)data + (uint64_t)z * layer_stride +
-                   (uint64_t)y * stride,
+                src + (uint64_t)z * src_layer_stride +
+                   (uint64_t)y * src_stride,
                 row_bytes);
       }
    }

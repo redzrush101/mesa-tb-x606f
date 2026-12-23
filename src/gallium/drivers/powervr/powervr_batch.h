@@ -234,6 +234,17 @@ bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
                                uint32_t code_hint,
                                struct powervr_pds_raw_layout *layout);
 
+/* Pack one 4-dword address-mode constant-buffer record:
+ * {va_lo, va_hi, range_B, dynamic_offset_B}. The range is checked against the
+ * logical resource size and the VA against the native 40-bit window; a zero
+ * range is unbound and rejected here (callers leave an all-zero record).
+ */
+bool powervr_pack_cb_address_record(uint32_t record[4],
+                                    pvr_dev_addr_t resource_base,
+                                    uint64_t resource_size,
+                                    uint64_t offset,
+                                    uint32_t range);
+
 /* Dwords of accumulated color stored by the background clear program. */
 uint32_t powervr_clear_color_dwords(enum pipe_format format);
 
