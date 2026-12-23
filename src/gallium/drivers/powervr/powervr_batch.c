@@ -918,7 +918,7 @@ powervr_bg_load_plan(const struct powervr_attachment *atts,
 
       if ((load_mask & BITFIELD_BIT(i)) && count < max_rts) {
          rts[count] = (struct pvr_rogue_bg_load_rt){
-            .format = att->format,
+            .format = powervr_fs_output_format(att->format),
             .reg = reg,
             .dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1),
          };
