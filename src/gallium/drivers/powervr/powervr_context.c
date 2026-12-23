@@ -109,7 +109,7 @@ powervr_context_destroy(struct pipe_context *pctx)
    FREE(ctx);
 }
 
-static bool
+bool
 powervr_context_drain_pending_waits(struct powervr_context *ctx)
 {
    struct pipe_screen *pscreen = ctx->base.screen;
@@ -141,12 +141,6 @@ powervr_context_drain_pending_waits(struct powervr_context *ctx)
 
    ctx->retry_pending_wait = false;
    return true;
-}
-
-bool
-powervr_context_retry_pending_waits(struct powervr_context *ctx)
-{
-   return !ctx->retry_pending_wait || powervr_context_drain_pending_waits(ctx);
 }
 
 bool
