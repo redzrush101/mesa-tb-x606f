@@ -18,12 +18,6 @@ struct pvr_drm_bo;
 struct pvr_drm_vma;
 struct renderonly_scanout;
 
-struct powervr_slice {
-   uint64_t offset;
-   unsigned pitch;
-   uint64_t layer_stride;
-};
-
 struct powervr_resource {
    struct pipe_resource base;
 
@@ -32,6 +26,7 @@ struct powervr_resource {
    struct renderonly_scanout *scanout;
 
    uint64_t modifier;
+   /* Resource-relative span of the allocation, not the whole PRIME object. */
    uint64_t size;
 
    /* Byte offset of the resource inside the BO for CPU mappings. The GPU
@@ -39,15 +34,12 @@ struct powervr_resource {
     */
    uint64_t cpu_offset;
 
-   bool is_imported;
-
    /* GPU virtual address of the mapped resource (including any intra-page
     * offset that the kernel placed in the VMA).
     */
    pvr_dev_addr_t dev_addr;
 
    struct powervr_layout layout;
-   struct powervr_slice level[PIPE_MAX_TEXTURE_LEVELS];
 };
 
 static inline struct powervr_resource *

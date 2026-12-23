@@ -161,6 +161,22 @@ void pvr_drm_bo_ref(struct pvr_drm_bo *const bo)
    pvr_drm_bo_acquire(bo);
 }
 
+uint64_t pvr_drm_bo_size(const struct pvr_drm_bo *const bo)
+{
+   return bo->size;
+}
+
+void pvr_drm_bo_mark_shared(struct pvr_drm_bo *const bo)
+{
+   if (bo)
+      p_atomic_set(&bo->shared, 1);
+}
+
+bool pvr_drm_bo_is_shared(const struct pvr_drm_bo *const bo)
+{
+   return bo && p_atomic_read((uint32_t *)&bo->shared);
+}
+
 int pvr_drm_bo_create(struct pvr_drm *const drm,
                       uint64_t size,
                       uint64_t alignment,
@@ -232,6 +248,11 @@ int pvr_drm_bo_import(struct pvr_drm *const drm,
    } else {
       pvr_drm_bo_acquire(bo);
    }
+
+   /* Every import is potentially shared with another process, including a
+    * repeat import that aliases an existing canonical BO.
+    */
+   p_atomic_set(&bo->shared, 1);
 
    u_rwlock_wrunlock(&drm->bo_lock);
 

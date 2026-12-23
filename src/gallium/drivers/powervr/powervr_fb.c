@@ -533,20 +533,25 @@ powervr_framebuffer_idle_fini(struct powervr_context *ctx)
    ctx->idle_fb_bytes = 0;
 }
 
-static void
+static bool
 powervr_attachment_init(struct powervr_attachment *att,
                         const struct pipe_surface *surf)
 {
    struct powervr_resource *res = powervr_resource(surf->texture);
    const struct util_format_description *desc =
       util_format_description(surf->format);
+   const uint64_t pitch = powervr_layout_pitch(&res->layout, surf->level);
+
+   /* The PBE/TPU attachment pitch field is 32 bits. */
+   if (pitch > UINT32_MAX)
+      return false;
 
    memset(att, 0, sizeof(*att));
    att->format = surf->format;
    att->level = surf->level;
    att->first_layer = surf->first_layer;
    att->last_layer = surf->last_layer;
-   att->pitch = res->level[surf->level].pitch;
+   att->pitch = pitch;
    att->width = MAX2(surf->texture->width0 >> surf->level, 1);
    att->height = MAX2(surf->texture->height0 >> surf->level, 1);
    /* The PBE addresses the whole allocated mip level, which can be larger
@@ -577,17 +582,12 @@ powervr_attachment_init(struct powervr_attachment *att,
                                              0) == 8 &&
                desc->swizzle[0] == PIPE_SWIZZLE_Z;
    att->twiddled = res->layout.twiddled;
-   const unsigned samples = MAX2(surf->texture->nr_samples, 1);
+   /* Byte size of one layer: the layout already accounts for the sample
+    * planes and any ZLS/array padding.
+    */
+   att->layer_size = res->layout.layer_stride;
 
-   if (att->twiddled) {
-      att->layer_size = res->layout.layer_stride;
-   } else if (util_format_is_depth_or_stencil(surf->format)) {
-      /* The ZLS works on 32x32 tiles: the resource layout pads the extent. */
-      att->layer_size = (uint64_t)att->pitch * align(att->height, 32) *
-                        samples;
-   } else {
-      att->layer_size = (uint64_t)att->pitch * att->height * samples;
-   }
+   return true;
 }
 
 struct powervr_framebuffer_state *
@@ -608,13 +608,17 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
       if (!fb->cbufs[i].texture)
          continue;
 
-      powervr_attachment_init(&state->att[i], &fb->cbufs[i]);
+      if (!powervr_attachment_init(&state->att[i], &fb->cbufs[i]))
+         goto err_free;
+
       state->att[i].present = true;
       state->att[i].emit_index = state->nr_present++;
    }
 
    if (fb->zsbuf.texture) {
-      powervr_attachment_init(&state->zs, &fb->zsbuf);
+      if (!powervr_attachment_init(&state->zs, &fb->zsbuf))
+         goto err_free;
+
       state->has_zs = true;
    }
 
@@ -642,6 +646,11 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
    }
 
    return state;
+
+err_free:
+   util_unreference_framebuffer_state(&state->base);
+   FREE(state);
+   return NULL;
 }
 
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb)

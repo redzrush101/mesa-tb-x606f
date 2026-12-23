@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "pipe/p_screen.h"
+#include "util/list.h"
 #include "util/simple_mtx.h"
 
 #include "pco/pco.h"
@@ -16,11 +17,24 @@
 #include "powervr_pool.h"
 
 struct hash_table;
+struct powervr_batch;
 struct powervr_dataset;
 struct pvr_drm;
+struct pvr_drm_bo;
 struct pvr_drm_fl;
 struct pvr_drm_vma;
 struct renderonly;
+
+/* One accepted submission that wrote one or more canonical BOs. The record
+ * owns a completion fence reference and one BO reference per distinct written
+ * BO, so a publication cannot miss an accepted write that was exported later.
+ */
+struct powervr_writer_record {
+   struct list_head link;
+   struct pipe_fence_handle *fence;
+   unsigned count;
+   struct pvr_drm_bo *bo[];
+};
 
 /* Retired render target datasets kept for reuse. Datasets are pure GPU
  * metadata (mlist/region headers/vheap), independent of the attachments they
@@ -137,10 +151,43 @@ struct powervr_screen {
    uint64_t timeline_next;
    bool async_chain_enabled;
 
+   /* Accepted writers, protected by writer_lock. Lock order is writer ->
+    * timeline; no cleanup or reap runs inside either lock.
+    */
+   simple_mtx_t writer_lock;
+   struct list_head writers;
+
    uint32_t max_render_size;
 };
 
 bool powervr_global_fl_init(struct powervr_screen *screen);
+
+/* Create a writer record for an accepted submission. Must be called before the
+ * submit ioctl; returns NULL when the batch has no write entries (or on
+ * allocation failure, which the caller rejects). The record takes its own BO
+ * and fence references.
+ */
+struct powervr_writer_record *
+powervr_writer_record_create(struct powervr_screen *screen,
+                             struct powervr_batch *batch,
+                             struct pipe_fence_handle *fence);
+void powervr_writer_record_destroy(struct powervr_screen *screen,
+                                   struct powervr_writer_record *record);
+/* Insert under the caller-held writer_lock, after the submit is accepted. */
+void powervr_writer_record_insert(struct powervr_screen *screen,
+                                  struct powervr_writer_record *record);
+
+/* Publish every accepted writer of bo to its dma-buf implicit fence. On
+ * failure the records and owners stay pinned and false is returned.
+ */
+bool powervr_publish_bo_writers(struct powervr_screen *screen,
+                                struct pvr_drm_bo *bo);
+
+/* Drop records whose completion fence is already signalled. */
+void powervr_writer_records_prune(struct powervr_screen *screen);
+
+/* Checked teardown: wait for every record, keep unprovable ones pinned. */
+void powervr_writer_records_fini(struct powervr_screen *screen);
 
 static inline struct powervr_screen *
 powervr_screen(struct pipe_screen *pscreen)

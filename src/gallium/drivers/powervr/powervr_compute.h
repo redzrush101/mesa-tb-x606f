@@ -95,6 +95,11 @@ bool powervr_compute_ctx_init(struct powervr_screen *screen,
                               struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_fini(struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_drain(struct powervr_context *ctx);
+/* Does any retained (failed-wait) compute submission touch bo with a
+ * conflicting access? */
+bool powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,
+                                     struct pvr_drm_bo *bo,
+                                     bool write);
 
 void powervr_compute_init(struct pipe_context *pctx);
 void powervr_launch_grid(struct pipe_context *pctx,

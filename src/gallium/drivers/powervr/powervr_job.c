@@ -53,6 +53,7 @@
 #include "powervr_compute.h"
 #include "powervr_context.h"
 #include "powervr_draw.h"
+#include "powervr_fence.h"
 #include "powervr_resource.h"
 #include "powervr_sampler.h"
 #include "powervr_screen.h"
@@ -1382,61 +1383,54 @@ struct powervr_compute_pending {
    struct powervr_compute_pending *next;
    struct powervr_batch batch;
    struct powervr_variant *variant;
-   uint32_t syncobj;
+   struct pipe_fence_handle *fence;
 };
-
-static bool
-powervr_compute_retain(struct powervr_compute_ctx *compute,
-                       struct powervr_batch *batch,
-                       struct powervr_variant *variant,
-                       uint32_t syncobj)
-{
-   struct powervr_compute_pending *pending = malloc(sizeof(*pending));
-
-   if (!pending)
-      return false;
-
-   pending->batch = *batch;
-   pending->variant = variant;
-   pending->syncobj = syncobj;
-   pending->next = compute->pending;
-   compute->pending = pending;
-
-   /* Ownership moved: the caller's cleanup must not release it. */
-   memset(batch, 0, sizeof(*batch));
-
-   return true;
-}
 
 void
 powervr_compute_ctx_drain(struct powervr_context *ctx)
 {
    struct powervr_compute_ctx *compute = &ctx->compute;
-   const int fd = pvr_drm_fd(ctx->screen->drm);
 
    while (compute->pending) {
       struct powervr_compute_pending *pending = compute->pending;
-      int ret;
 
-      do {
-         ret = drmSyncobjWait(fd, &pending->syncobj, 1, INT64_MAX, 0, NULL);
-      } while (ret == -EINTR);
-
-      if (ret) {
+      if (!powervr_fence_wait(ctx->screen, pending->fence,
+                             OS_TIMEOUT_INFINITE)) {
          /* Still cannot prove completion: keep the entry so a later drain can
           * retry, and never free storage the GPU may still access.
           */
-         mesa_loge("powervr: retained compute sync object %u unready (%d)",
-                   pending->syncobj, ret);
+         mesa_loge("powervr: retained compute completion unready");
          return;
       }
 
       compute->pending = pending->next;
-      drmSyncobjDestroy(fd, pending->syncobj);
       powervr_compute_batch_fini(&pending->batch);
       powervr_variant_unref(ctx, pending->variant);
+      ctx->screen->base.fence_reference(&ctx->screen->base,
+                                        &pending->fence, NULL);
       free(pending);
    }
+
+   powervr_writer_records_prune(ctx->screen);
+}
+
+bool
+powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,
+                                struct pvr_drm_bo *bo,
+                                bool write)
+{
+   struct powervr_compute_ctx *compute = &ctx->compute;
+
+   for (struct powervr_compute_pending *pending = compute->pending;
+        pending; pending = pending->next) {
+      util_dynarray_foreach (&pending->batch.bos,
+                             struct powervr_batch_bo_ref, ref) {
+         if (ref->bo == bo && (write || ref->write))
+            return true;
+      }
+   }
+
+   return false;
 }
 
 bool
@@ -1489,6 +1483,11 @@ powervr_launch_grid(struct pipe_context *pctx,
 
    if (compute->failed) {
       mesa_loge("powervr: compute context lost; refusing new dispatch");
+      return;
+   }
+
+   if (ctx->sync_failed) {
+      mesa_loge("powervr: refusing a dispatch after a sync failure");
       return;
    }
 
@@ -1822,41 +1821,79 @@ powervr_launch_grid(struct pipe_context *pctx,
       syncs.signals = &signal;
       syncs.signal_count = 1;
 
-      ret = pvr_drm_submit(compute->ctx, &stream, &syncs, 1);
-      if (ret) {
-         mesa_loge("powervr: compute submit failed (%d)", ret);
+      /* Own the completion record and the pending owner before the kernel
+       * can accept the job: no post-acceptance allocation may fail.
+       */
+      struct pipe_fence_handle *completion =
+         powervr_fence_create(screen, signal);
+
+      if (!completion)
+         goto err_cs_pds;
+
+      /* The fence owns the binary sync object now. */
+      syncobj = 0;
+
+      struct powervr_compute_pending *owner = malloc(sizeof(*owner));
+
+      if (!owner) {
+         screen->base.fence_reference(&screen->base, &completion, NULL);
          goto err_cs_pds;
       }
 
-      /* The UAPI takes an absolute CLOCK_MONOTONIC deadline: -1 is already
-       * in the past and returns immediately, freeing the batch while the GPU
-       * still runs. INT64_MAX is a real future deadline ("infinite").
+      ret = pvr_drm_submit(compute->ctx, &stream, &syncs, 1);
+      if (ret) {
+         mesa_loge("powervr: compute submit failed (%d)", ret);
+         free(owner);
+         screen->base.fence_reference(&screen->base, &completion, NULL);
+         goto err_cs_pds;
+      }
+
+      /* Accepted: register the true CDM writers before waiting, so a failed
+       * wait cannot lose them.
        */
-      int wait_ret;
+      {
+         unsigned writes = 0;
 
-      do {
-         wait_ret = drmSyncobjWait(fd, &syncobj, 1, INT64_MAX, 0, NULL);
-      } while (wait_ret == -EINTR);
-
-      if (wait_ret) {
-         mesa_loge("powervr: compute completion wait failed (%d)", wait_ret);
-
-         /* The GPU may still run this dispatch: stop launching new work and
-          * retain every owner until a later wait proves completion.
-          */
-         compute->failed = true;
-
-         if (!powervr_compute_retain(compute, &batch, variant, syncobj)) {
-            /* Cannot track it: leak rather than free storage the GPU may
-             * still access.
-             */
-            ralloc_free(cs_prog);
-            return;
+         util_dynarray_foreach (&batch.bos,
+                                struct powervr_batch_bo_ref, ref) {
+            if (ref->write)
+               writes++;
          }
 
+         simple_mtx_lock(&screen->writer_lock);
+         struct powervr_writer_record *record =
+            powervr_writer_record_create(screen, &batch, completion);
+
+         if (record) {
+            powervr_writer_record_insert(screen, record);
+         } else if (writes) {
+            mesa_loge("powervr: could not record accepted CDM writers");
+            powervr_context_mark_sync_failed(ctx);
+         }
+         simple_mtx_unlock(&screen->writer_lock);
+      }
+
+      /* A checked wait on the completion fence. A failure retains every
+       * owner: the GPU may still run this dispatch.
+       */
+      if (!powervr_fence_wait(screen, completion, OS_TIMEOUT_INFINITE)) {
+         mesa_loge("powervr: compute completion wait failed");
+
+         compute->failed = true;
+
+         owner->batch = batch;
+         owner->variant = variant;
+         owner->fence = completion;
+         owner->next = compute->pending;
+         compute->pending = owner;
+
          /* Ownership moved to the retained list. */
+         memset(&batch, 0, sizeof(batch));
          variant = NULL;
-         syncobj = 0;
+      } else {
+         powervr_writer_records_prune(screen);
+         screen->base.fence_reference(&screen->base, &completion, NULL);
+         free(owner);
       }
    }
 

@@ -2581,6 +2581,14 @@ powervr_draw_vbo(struct pipe_context *pctx,
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
+   /* A latched sync failure means the GPU state is no longer trustworthy;
+    * refuse new work but keep cleanup and teardown possible.
+    */
+   if (ctx->sync_failed) {
+      mesa_loge("powervr: refusing a draw after a sync failure");
+      return;
+   }
+
    if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
       return;
 

@@ -19,6 +19,7 @@
 
 #include "winsys/pvr_drm.h"
 
+#include "powervr_context.h"
 #include "powervr_screen.h"
 #include "powervr_resource.h"
 
@@ -33,10 +34,10 @@ powervr_resource_layout(struct pipe_screen *pscreen,
    const bool sampled =
       templat->bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE);
    /* Single-level 2D images can be addressed linearly (STRIDE); mipmaps,
-   * cube/array/3D storage and block-compressed sampling must be twiddled.
-   * The PBE needs the linear layout, so a texture that is both rendered to
-   * and sampled keeps using the linear layout until it needs twiddling.
-   */
+    * cube/array/3D storage and block-compressed sampling must be twiddled.
+    * The PBE needs the linear layout, so a texture that is both rendered to
+    * and sampled keeps using the linear layout until it needs twiddling.
+    */
    const bool needs_twiddle =
       sampled && (templat->target != PIPE_TEXTURE_2D ||
                   templat->last_level > 0 || templat->depth0 > 1 ||
@@ -45,10 +46,30 @@ powervr_resource_layout(struct pipe_screen *pscreen,
    const bool twiddled = needs_twiddle;
 
    if (templat->target == PIPE_BUFFER) {
-      res->level[0].offset = 0;
-      res->level[0].pitch = templat->width0;
-      res->level[0].layer_stride = templat->width0;
-      *size = MAX2(templat->width0, 1);
+      /* A buffer has one level, one layer and one sample; its range limit is
+       * the logical width, independent of any rounding in the layout.
+       */
+      const unsigned width = templat->width0;
+      const uint32_t pitch = MAX2(width, 1);
+
+      memset(&res->layout, 0, sizeof(res->layout));
+      res->layout.format = templat->format;
+      res->layout.samples = 1;
+      res->layout.block_w = 1;
+      res->layout.block_h = 1;
+      res->layout.block_bytes = 1;
+      res->layout.levels = 1;
+      res->layout.array_size = 1;
+      res->layout.level[0] = (struct powervr_mip_level){
+         .width = width,
+         .height = 1,
+         .depth = 1,
+         .pitch = pitch,
+      };
+      res->layout.layer_stride = pitch;
+      res->layout.total_size = MAX2(width, 1);
+
+      *size = MAX2(width, 1);
       return true;
    }
 
@@ -82,16 +103,17 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                                      templat->nr_samples, templat->bind))
       return false;
 
-   powervr_layout_init(&res->layout,
-                       templat->format,
-                       templat->width0,
-                       templat->height0,
-                       templat->depth0,
-                       templat->array_size,
-                       templat->last_level,
-                       twiddled,
-                       page_size,
-                       templat->nr_samples);
+   if (!powervr_layout_init(&res->layout,
+                            templat->format,
+                            templat->width0,
+                            templat->height0,
+                            templat->depth0,
+                            templat->array_size,
+                            templat->last_level,
+                            twiddled,
+                            page_size,
+                            templat->nr_samples))
+      return false;
 
    /* ZLS works on 32x32 pixel tiles, so depth/stencil storage must cover a
     * 32-pixel aligned extent even when the surface is smaller.
@@ -102,29 +124,12 @@ powervr_resource_layout(struct pipe_screen *pscreen,
          align(util_format_get_stride(templat->format, templat->width0),
                MAX2(64u, 32u * block_bytes));
       const unsigned height = align(templat->height0, 32);
-      /* Multisample Z/S storage carries one plane per sample: the padded
-       * layer and the total byte size must include the sample multiplier,
-       * matching powervr_layout_init(). The ZLS metadata is sized from this
-       * same validated extent.
-       */
-      const unsigned samples = MAX2(templat->nr_samples, 1);
 
-      res->layout.level[0].pitch = pitch;
-      res->layout.level[0].height = height;
-      res->layout.layer_stride = (uint64_t)pitch * height * samples;
-      res->layout.total_size = res->layout.layer_stride;
+      if (!powervr_layout_set_linear_2d_pitch(&res->layout, pitch, height))
+         return false;
    }
 
    *size = MAX2(res->layout.total_size, 1);
-
-   for (unsigned level = 0; level <= templat->last_level; level++) {
-      const struct powervr_mip_level *mip = &res->layout.level[level];
-
-      res->level[level].offset = mip->offset;
-      res->level[level].pitch =
-         mip->pitch ? mip->pitch : mip->width * res->layout.block_bytes;
-      res->level[level].layer_stride = res->layout.layer_stride;
-   }
 
    return true;
 }
@@ -149,6 +154,81 @@ powervr_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres
    FREE(res);
 }
 
+/* Fill a resource from a linear external handle: one 2D level, one layer,
+ * one sample. The physical layout is the same for GPU, CPU and export; only
+ * the caller-owned BO/VMA differ per path.
+ */
+static bool
+powervr_resource_adopt_linear_handle(struct powervr_resource *res,
+                                     const struct winsys_handle *handle,
+                                     uint32_t page_size)
+{
+   const struct pipe_resource *templat = &res->base;
+   const uint64_t bo_size = pvr_drm_bo_size(res->bo);
+   const uint64_t stride = handle->stride;
+   const uint64_t in_page = handle->offset & (page_size - 1);
+   const uint64_t page_offset = handle->offset - in_page;
+   uint64_t modifier, rounded;
+
+   if (templat->target != PIPE_TEXTURE_2D || templat->last_level != 0 ||
+       templat->depth0 != 1 || templat->array_size != 1 ||
+       MAX2(templat->nr_samples, 1) > 1)
+      return false;
+
+   if (!templat->width0 || !templat->height0)
+      return false;
+
+   if (!stride || stride > UINT32_MAX ||
+       stride < util_format_get_stride(templat->format, templat->width0) ||
+       stride % 4)
+      return false;
+
+   /* Direct PBE stores need an even pixel pitch and a 4-byte aligned
+    * surface address.
+    */
+   if ((templat->bind & PIPE_BIND_RENDER_TARGET) &&
+       (stride % (2 * util_format_get_blocksize(templat->format)) ||
+        (handle->offset % 4)))
+      return false;
+
+   modifier = handle->modifier == DRM_FORMAT_MOD_INVALID
+                 ? DRM_FORMAT_MOD_LINEAR
+                 : handle->modifier;
+   if (modifier != DRM_FORMAT_MOD_LINEAR)
+      return false;
+
+   if (!powervr_layout_init(&res->layout, templat->format, templat->width0,
+                            templat->height0, 1, 1, 0, false, page_size, 1))
+      return false;
+
+   if (!powervr_layout_set_linear_2d_pitch(
+          &res->layout, stride,
+          util_format_get_nblocksy(templat->format, templat->height0)))
+      return false;
+
+   res->modifier = modifier;
+   res->cpu_offset = handle->offset;
+   res->size = res->layout.total_size;
+
+   /* The whole resource and the page-rounded map must fit the backing BO. */
+   if (page_offset > bo_size ||
+       res->size > bo_size - handle->offset ||
+       in_page > UINT64_MAX - res->size ||
+       in_page + res->size > UINT64_MAX - (page_size - 1))
+      return false;
+
+   rounded = ALIGN_POT(in_page + res->size, page_size);
+   if (rounded > bo_size - page_offset)
+      return false;
+
+   /* Until the winsys stops truncating the physical page offset, reject a
+    * resource whose VM map would not fit its 32-bit UAPI field. */
+   if (page_offset > UINT32_MAX)
+      return false;
+
+   return true;
+}
+
 static struct pipe_resource *
 powervr_resource_create(struct pipe_screen *pscreen,
                         const struct pipe_resource *templat)
@@ -156,7 +236,7 @@ powervr_resource_create(struct pipe_screen *pscreen,
    struct powervr_screen *screen = powervr_screen(pscreen);
    struct pvr_drm_heap *heap;
    struct powervr_resource *res;
-   uint64_t size;
+   uint64_t size, vma_size;
    uint32_t page_size;
    int ret;
 
@@ -178,6 +258,7 @@ powervr_resource_create(struct pipe_screen *pscreen,
    if (screen->ro && (templat->bind & PIPE_BIND_SCANOUT)) {
       struct pipe_resource scanout_templat = *templat;
       struct winsys_handle handle = { 0 };
+      int fd;
 
       scanout_templat.screen = pscreen;
       res->scanout = renderonly_scanout_for_resource(&scanout_templat,
@@ -185,22 +266,21 @@ powervr_resource_create(struct pipe_screen *pscreen,
       if (!res->scanout)
          goto err_free;
 
-      if (handle.type != WINSYS_HANDLE_TYPE_FD ||
-          handle.stride < util_format_get_stride(templat->format,
-                                                templat->width0)) {
-         if (handle.type == WINSYS_HANDLE_TYPE_FD)
-            close(handle.handle);
+      if (handle.type != WINSYS_HANDLE_TYPE_FD)
          goto err_scanout;
-      }
 
-      ret = pvr_drm_bo_import(screen->drm, handle.handle, &res->bo);
-      close(handle.handle);
+      fd = handle.handle;
+      ret = pvr_drm_bo_import(screen->drm, fd, &res->bo);
+      close(fd);
       if (ret)
          goto err_scanout;
 
-      res->level[0].pitch = handle.stride;
-      res->level[0].layer_stride = (uint64_t)handle.stride * templat->height0;
-      size = res->level[0].layer_stride;
+      if (!powervr_resource_adopt_linear_handle(res, &handle, page_size))
+         goto err_bo;
+
+      /* Imported for rendering only: the display owns the buffer. */
+      pvr_drm_bo_mark_shared(res->bo);
+      size = res->size;
    } else {
       ret = pvr_drm_bo_create(screen->drm, size, page_size,
                               DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
@@ -211,11 +291,18 @@ powervr_resource_create(struct pipe_screen *pscreen,
 
    res->size = size;
 
-   ret = pvr_drm_vma_alloc(heap, size, page_size, &res->vma);
+   /* Reserve only the span the VMA actually maps: intra-page physical offset
+    * plus the resource, not the full physical offset.
+    */
+   vma_size = ALIGN_POT((res->cpu_offset & (page_size - 1)) + res->size,
+                       page_size);
+
+   ret = pvr_drm_vma_alloc(heap, vma_size, page_size, &res->vma);
    if (ret)
       goto err_bo;
 
-   ret = pvr_drm_vma_map(res->vma, res->bo, 0, size, &res->dev_addr);
+   ret = pvr_drm_vma_map(res->vma, res->bo, res->cpu_offset, res->size,
+                         &res->dev_addr);
    if (ret)
       goto err_vma;
 
@@ -269,8 +356,8 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    struct powervr_screen *screen = powervr_screen(pscreen);
    struct pvr_drm_heap *heap;
    struct powervr_resource *res;
-   uint64_t modifier, size;
    uint32_t page_size;
+   uint64_t vma_size;
    int ret;
 
    if (handle->type != WINSYS_HANDLE_TYPE_FD)
@@ -286,26 +373,6 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
                                      templat->bind))
       return NULL;
 
-   modifier = handle->modifier == DRM_FORMAT_MOD_INVALID
-                 ? DRM_FORMAT_MOD_LINEAR
-                 : handle->modifier;
-   if (modifier != DRM_FORMAT_MOD_LINEAR)
-      return NULL;
-
-   if (handle->stride < util_format_get_stride(templat->format,
-                                              templat->width0) ||
-       handle->stride % 4)
-      return NULL;
-
-   /* Direct PBE stores need an even pixel pitch and a 4-byte aligned
-    * surface address.
-    */
-   if (templat->bind & PIPE_BIND_RENDER_TARGET) {
-      if (handle->stride % (2 * util_format_get_blocksize(templat->format)) ||
-          (handle->offset % 4))
-         return NULL;
-   }
-
    res = CALLOC_STRUCT(powervr_resource);
    if (!res)
       return NULL;
@@ -313,14 +380,6 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    res->base = *templat;
    res->base.screen = pscreen;
    pipe_reference_init(&res->base.reference, 1);
-   res->modifier = modifier;
-   res->is_imported = true;
-
-   res->level[0].offset = handle->offset;
-   res->level[0].pitch = handle->stride;
-   res->level[0].layer_stride = (uint64_t)handle->stride * templat->height0;
-   res->cpu_offset = handle->offset;
-   size = res->level[0].layer_stride;
 
    ret = pvr_drm_bo_import(screen->drm, handle->handle, &res->bo);
    if (ret)
@@ -329,13 +388,15 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
    page_size = pvr_drm_heap_page_size(heap);
 
-   powervr_layout_init(&res->layout, templat->format, templat->width0,
-                       templat->height0, 1, 1, 0, false, page_size, templat->nr_samples);
-   res->layout.level[0].pitch = handle->stride;
-   res->layout.layer_stride = res->level[0].layer_stride;
-   res->layout.total_size = res->level[0].layer_stride;
+   if (!powervr_resource_adopt_linear_handle(res, handle, page_size))
+      goto err_bo;
 
-   ret = pvr_drm_vma_alloc(heap, handle->offset + size, page_size, &res->vma);
+   pvr_drm_bo_mark_shared(res->bo);
+
+   vma_size = ALIGN_POT((res->cpu_offset & (page_size - 1)) + res->size,
+                       page_size);
+
+   ret = pvr_drm_vma_alloc(heap, vma_size, page_size, &res->vma);
    if (ret)
       goto err_bo;
 
@@ -343,12 +404,10 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
     * intra-page offset, so capture the returned address instead of adding
     * the full physical offset a second time.
     */
-   ret = pvr_drm_vma_map(res->vma, res->bo, handle->offset, size,
+   ret = pvr_drm_vma_map(res->vma, res->bo, res->cpu_offset, res->size,
                          &res->dev_addr);
    if (ret)
       goto err_vma;
-
-   res->size = size;
 
    if (screen->ro) {
       /* Give renderonly a handle in the display fd. Importing a
@@ -375,7 +434,7 @@ err_free:
 
 static bool
 powervr_resource_get_handle(struct pipe_screen *pscreen,
-                            UNUSED struct pipe_context *pctx,
+                            struct pipe_context *pctx,
                             struct pipe_resource *pres,
                             struct winsys_handle *handle,
                             UNUSED unsigned usage)
@@ -390,12 +449,30 @@ powervr_resource_get_handle(struct pipe_screen *pscreen,
    if (handle->type != WINSYS_HANDLE_TYPE_FD)
       return false;
 
+   /* A public handle may be observed outside this process. Publish the
+    * accepted writer completions first; without a context only work that was
+    * already submitted can be published (the caller must submit a recording
+    * batch before handing the handle out).
+    */
+   pvr_drm_bo_mark_shared(res->bo);
+
+   if (pctx) {
+      struct powervr_context *ctx = powervr_context(pctx);
+
+      if (ctx->recording &&
+          !powervr_context_flush(ctx, NULL, 0))
+         return false;
+   }
+
+   if (!powervr_publish_bo_writers(screen, res->bo))
+      return false;
+
    if (pvr_drm_bo_export(res->bo, &fd))
       return false;
 
    handle->handle = fd;
-   handle->stride = res->level[0].pitch;
-   handle->offset = res->level[0].offset;
+   handle->stride = powervr_layout_pitch(&res->layout, 0);
+   handle->offset = res->cpu_offset;
    handle->modifier = res->modifier;
 
    return true;
@@ -411,16 +488,19 @@ powervr_resource_get_param(UNUSED struct pipe_screen *pscreen,
 {
    struct powervr_resource *res = powervr_resource(pres);
 
-   if (plane != 0 || layer != 0 || level > pres->last_level)
+   if (plane != 0 || layer != 0 || level > pres->last_level ||
+       level >= res->layout.levels)
       return false;
 
    switch (param) {
    case PIPE_RESOURCE_PARAM_STRIDE:
-      *value = res->level[level].pitch;
+      *value = powervr_layout_pitch(&res->layout, level);
       return true;
 
    case PIPE_RESOURCE_PARAM_OFFSET:
-      *value = res->level[level].offset;
+      if (res->layout.level[level].offset > UINT64_MAX - res->cpu_offset)
+         return false;
+      *value = res->cpu_offset + res->layout.level[level].offset;
       return true;
 
    case PIPE_RESOURCE_PARAM_MODIFIER:

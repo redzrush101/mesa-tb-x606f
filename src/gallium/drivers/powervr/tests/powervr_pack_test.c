@@ -16,6 +16,8 @@
 #include "util/ralloc.h"
 #include "util/u_math.h"
 
+#include "drm-uapi/dma-buf.h"
+
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
 #define __pvr_address_type pvr_dev_addr_t
@@ -42,6 +44,7 @@
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
+#include "powervr_transfer.h"
 #include "powervr_vdm.h"
 #include "powervr_vs_pds.h"
 
@@ -610,8 +613,8 @@ test_layout(void)
    /* RGBA8 7x5 with a full mip chain: the twiddled base is 8x8 and each level
     * follows the previous one: 256 + 64 + 16 + 4 = 340 bytes.
     */
-   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 3,
-                       true, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             3, true, 4096, 1));
    CHECK_EQ(layout.levels, 4);
    CHECK_EQ(layout.level[0].offset, 0);
    CHECK_EQ(layout.level[1].offset, 256);
@@ -628,22 +631,22 @@ test_layout(void)
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 2), 16);
 
    /* A cube face holds a full chain and faces are page aligned. */
-   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6, 3,
-                       true, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6,
+                             3, true, 4096, 1));
    CHECK_EQ(layout.total_size, 6 * 4096);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 1, 0, 0, 0), 4096);
 
    /* Linear 2D keeps the logical extent with a 64-byte aligned pitch. */
-   powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1, 0,
-                       false, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, false, 4096, 1));
    CHECK_EQ(layout.levels, 1);
    CHECK_EQ(layout.level[0].pitch, 64);
    CHECK_EQ(layout.total_size, 64 * 5);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2), 2 * 64 + 12);
 
    /* ETC2 RGB8 is 8 bytes per 4x4 block. */
-   powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
-                       true, 4096, 1);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_ETC2_RGB8, 16, 8, 1, 1, 0,
+                             true, 4096, 1));
    CHECK_EQ(layout.block_w, 4);
    CHECK_EQ(layout.block_h, 4);
    CHECK_EQ(layout.block_bytes, 8);
@@ -1197,6 +1200,72 @@ test_dirty_groups(void)
    CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
 }
 
+/* External backing uses the real row pitch and storage rows; the layout is
+ * the single source of mip/layer geometry.
+ */
+static void
+test_layout_external_pitch(void)
+{
+   struct powervr_layout layout;
+
+   /* RGBA8 7x5 with an externally supplied pitch of 128 bytes. */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, false, 4096, 1));
+   CHECK_EQ(powervr_layout_pitch(&layout, 0), 64);
+   CHECK(powervr_layout_set_linear_2d_pitch(&layout, 128, 5));
+   CHECK_EQ(layout.total_size, 640);
+   /* First row at offset 0x1180, pixel (3,2) at 0x128c: 0x1180 + 2*128 + 12. */
+   CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2), 268);
+   CHECK_EQ(0x1180 + powervr_layout_element_offset(&layout, 0, 0, 0, 3, 2),
+            0x128c);
+
+   /* Too small for the logical row, no storage rows, and a twiddled layout
+    * cannot be externally strided.
+    */
+   CHECK(!powervr_layout_set_linear_2d_pitch(&layout, 24, 5));
+   CHECK(!powervr_layout_set_linear_2d_pitch(&layout, 128, 0));
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                             0, true, 4096, 1));
+   CHECK(!powervr_layout_set_linear_2d_pitch(&layout, 128, 5));
+
+   /* The twiddled reporting pitch is the packed row width, not a CPU stride. */
+   CHECK_EQ(powervr_layout_pitch(&layout, 0), 8 * 4);
+
+   /* ZLS padding: 32x32 tiles and the sample multiplier are part of the
+    * storage span.
+    */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_Z16_UNORM, 20, 5, 1, 1, 0,
+                             false, 4096, 4));
+   CHECK(powervr_layout_set_linear_2d_pitch(&layout, 64, 32));
+   CHECK_EQ(layout.total_size, 64 * 32 * 4);
+
+   /* Invalid mip count and unrepresentable extents are rejected, never
+    * clamped to the last level.
+    */
+   CHECK(!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 1,
+                              PIPE_MAX_TEXTURE_LEVELS, true, 4096, 1));
+   CHECK(!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, UINT32_MAX,
+                              5, 1, 1, 0, true, 4096, 1));
+   /* Arrays need a real layer alignment. */
+   CHECK(!powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 5, 1, 2,
+                              0, true, 0, 1));
+}
+
+/* READ and WRITE are independent DMA-BUF sync directions. */
+static void
+test_transfer_sync_flags(void)
+{
+   CHECK_EQ(powervr_transfer_sync_flags(0), 0);
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_READ), DMA_BUF_SYNC_READ);
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_WRITE), DMA_BUF_SYNC_WRITE);
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_READ | PIPE_MAP_WRITE),
+            DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE);
+   /* UNSYNCHRONIZED changes ordering, not the requested cache directions. */
+   CHECK_EQ(powervr_transfer_sync_flags(PIPE_MAP_READ |
+                                       PIPE_MAP_UNSYNCHRONIZED),
+            DMA_BUF_SYNC_READ);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -1214,6 +1283,8 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_layout_external_pitch();
+   test_transfer_sync_flags();
    test_point_sampler();
    test_x8_formats();
    test_pds_size_units();

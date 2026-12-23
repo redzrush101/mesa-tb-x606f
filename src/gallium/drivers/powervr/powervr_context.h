@@ -193,6 +193,11 @@ struct powervr_context {
    /* State changed since the last complete draw, see powervr_dirty_group. */
    uint32_t dirty;
 
+   /* A synchronization or publication step failed irrecoverably. Latched
+    * until context destruction so later work is not reported as successful.
+    */
+   bool sync_failed;
+
    /* Batch-pinned variant of the last successful eligible draw, borrowed:
     * the recording batch owns the reference. Cleared whenever the state it
     * was selected from changes or the batch goes away.
@@ -259,6 +264,23 @@ bool powervr_context_flush(struct powervr_context *ctx,
  */
 bool powervr_context_wait_on_bo(struct powervr_context *ctx,
                                 struct pvr_drm_bo *bo);
+
+/* Order CPU access to bo against pending GPU work: flush a conflicting
+ * recording batch, drain queued cross-context waits when blocking, and check
+ * the last conflicting submitted batch (or retained compute access). With
+ * dontblock, never blocks: a pending conflict returns false.
+ */
+bool powervr_context_sync_bo(struct powervr_context *ctx,
+                             struct pvr_drm_bo *bo,
+                             bool cpu_write,
+                             bool dontblock);
+
+/* Latch an unrecoverable sync/publication failure on this context. */
+void powervr_context_mark_sync_failed(struct powervr_context *ctx);
+
+/* PIPE_NO_RESET, or PIPE_UNKNOWN_CONTEXT_RESET once a sync step failed. */
+enum pipe_reset_status
+powervr_context_reset_status(struct powervr_context *ctx);
 
 /* Wait for all submitted work. Returns false if the completion wait failed;
  * in that case the batches stay pinned.

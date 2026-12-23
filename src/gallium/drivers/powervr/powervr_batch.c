@@ -1657,6 +1657,22 @@ powervr_batch_submit(struct powervr_batch *batch,
       frag_stream = frag_map;
    }
 
+   /* Writer records: one per accepted submission with write entries. Count
+    * first so an allocation failure is not mistaken for "nothing to record".
+    */
+   unsigned writer_bos = 0;
+
+   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+      if (ref->write)
+         writer_bos++;
+   }
+
+   /* Submission preparation is finished: serialize point reservation,
+    * completion ownership and the ioctl/record insertion order under the
+    * writer lock (lock order writer -> timeline).
+    */
+   simple_mtx_lock(&screen->writer_lock);
+
    if (chained) {
       /* One timeline point per submit. The GPU waits for the previous point
        * of this context, so back-to-back frames stay ordered without any CPU
@@ -1677,8 +1693,10 @@ powervr_batch_submit(struct powervr_batch *batch,
       };
    } else {
       ret = drmSyncobjCreate(pvr_drm_fd(screen->drm), 0, &syncobj);
-      if (ret)
+      if (ret) {
+         simple_mtx_unlock(&screen->writer_lock);
          return false;
+      }
 
       signal = (struct pvr_drm_point){
          .handle = syncobj,
@@ -1696,6 +1714,16 @@ powervr_batch_submit(struct powervr_batch *batch,
    if (!completion) {
       if (!chained)
          drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
+      simple_mtx_unlock(&screen->writer_lock);
+      return false;
+   }
+
+   struct powervr_writer_record *writer =
+      powervr_writer_record_create(screen, batch, completion);
+
+   if (writer_bos && !writer) {
+      screen->base.fence_reference(&screen->base, &completion, NULL);
+      simple_mtx_unlock(&screen->writer_lock);
       return false;
    }
 
@@ -1765,6 +1793,8 @@ powervr_batch_submit(struct powervr_batch *batch,
 
    if (ret) {
       mesa_loge("powervr: render submit failed (%d)", ret);
+      simple_mtx_unlock(&screen->writer_lock);
+      powervr_writer_record_destroy(screen, writer);
       /* The fence owns the binary signal object: dropping it destroys it.
        * A queued cross-context wait was not consumed by a rejected job, so
        * keep its references for the next submission (or a checked drain).
@@ -1772,6 +1802,11 @@ powervr_batch_submit(struct powervr_batch *batch,
       screen->base.fence_reference(&screen->base, &completion, NULL);
       return false;
    }
+
+   if (writer)
+      powervr_writer_record_insert(screen, writer);
+
+   simple_mtx_unlock(&screen->writer_lock);
 
    /* Accepted: the kernel holds the queued waits now. */
    for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
@@ -1790,6 +1825,25 @@ powervr_batch_submit(struct powervr_batch *batch,
 
    batch->fence = completion;
    completion = NULL;
+
+   /* A BO that is already observable outside this process gets its implicit
+    * fence published now. A failure is latched, never turned into a rejected
+    * submit: the kernel already accepted the work.
+    */
+   {
+      bool published = true;
+
+      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+         if (ref->write && pvr_drm_bo_is_shared(ref->bo))
+            published = powervr_publish_bo_writers(screen, ref->bo) && published;
+      }
+
+      if (!published) {
+         mesa_loge("powervr: writer publication failed after an accepted "
+                   "submit");
+         powervr_context_mark_sync_failed(ctx);
+      }
+   }
 
    powervr_query_batch_submitted(ctx, batch);
    batch->vis_slot = UINT32_MAX;

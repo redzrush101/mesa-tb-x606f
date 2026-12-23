@@ -54,7 +54,11 @@ struct powervr_layout {
    struct powervr_mip_level level[PIPE_MAX_TEXTURE_LEVELS];
 };
 
-void powervr_layout_init(struct powervr_layout *layout,
+/* Validate and build the layout. Returns false for an unsupported mip count,
+ * format or extent, an invalid layer alignment or an overflowing span; never
+ * clamps an invalid level to the last one.
+ */
+bool powervr_layout_init(struct powervr_layout *layout,
                          enum pipe_format format,
                          unsigned width,
                          unsigned height,
@@ -64,6 +68,20 @@ void powervr_layout_init(struct powervr_layout *layout,
                          bool twiddled,
                          unsigned layer_alignment,
                          unsigned samples);
+
+/* Row pitch in bytes of a level for reporting. Twiddled layouts have no CPU
+ * stride; the returned value is the packed row width, not an address step.
+ */
+uint64_t powervr_layout_pitch(const struct powervr_layout *layout,
+                             unsigned level);
+
+/* Replace the geometry of a single-level, single-layer, non-twiddled 2D
+ * layout with an externally supplied pitch and storage row count. Used for
+ * external backing and ZLS padding.
+ */
+bool powervr_layout_set_linear_2d_pitch(struct powervr_layout *layout,
+                                       uint32_t pitch,
+                                       uint32_t storage_rows);
 
 /* Byte offset of one element (texel or compressed block) inside a level and
  * layer. */

@@ -124,6 +124,11 @@ struct pvr_drm_bo {
    uint32_t handle;
    uint32_t ref_count;
 
+   /* Imported, scanout/display or exported: may be observed outside this
+    * process. Accessed with p_atomic_*.
+    */
+   uint32_t shared;
+
    bool is_imported;
 };
 

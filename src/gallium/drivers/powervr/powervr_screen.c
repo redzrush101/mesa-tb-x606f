@@ -6,19 +6,23 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
 
+#include "drm-uapi/dma-buf.h"
 #include "drm-uapi/drm_fourcc.h"
 
 #include "renderonly/renderonly.h"
 #include "util/hash_table.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
 #include "util/u_debug.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
@@ -501,13 +505,234 @@ powervr_init_caps(struct powervr_screen *screen)
    screen->max_render_size = 4096;
 }
 
+/* ---------------------------------------------------------------------- */
+/* Accepted writer records                                                */
+/* ---------------------------------------------------------------------- */
+
+static bool
+powervr_writer_record_has_bo(const struct powervr_writer_record *record,
+                             const struct pvr_drm_bo *bo)
+{
+   for (unsigned i = 0; i < record->count; i++) {
+      if (record->bo[i] == bo)
+         return true;
+   }
+
+   return false;
+}
+
+struct powervr_writer_record *
+powervr_writer_record_create(struct powervr_screen *screen,
+                             struct powervr_batch *batch,
+                             struct pipe_fence_handle *fence)
+{
+   struct powervr_writer_record *record;
+   unsigned count = 0, i = 0;
+
+   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+      if (ref->write)
+         count++;
+   }
+
+   if (!count)
+      return NULL;
+
+   record = CALLOC_VARIANT_LENGTH_STRUCT(
+      powervr_writer_record, count * sizeof(record->bo[0]));
+   if (!record)
+      return NULL;
+
+   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+      if (!ref->write)
+         continue;
+
+      pvr_drm_bo_ref(ref->bo);
+      record->bo[i++] = ref->bo;
+   }
+   record->count = i;
+   screen->base.fence_reference(&screen->base, &record->fence, fence);
+
+   return record;
+}
+
+void
+powervr_writer_record_destroy(struct powervr_screen *screen,
+                              struct powervr_writer_record *record)
+{
+   if (!record)
+      return;
+
+   for (unsigned i = 0; i < record->count; i++)
+      pvr_drm_bo_unref(record->bo[i]);
+
+   screen->base.fence_reference(&screen->base, &record->fence, NULL);
+   FREE(record);
+}
+
+void
+powervr_writer_record_insert(struct powervr_screen *screen,
+                             struct powervr_writer_record *record)
+{
+   list_addtail(&record->link, &screen->writers);
+}
+
+/* Wait for a fence if the dma-buf publication could not be done. A completed
+ * writer is a valid publication; a failed wait keeps the record pinned.
+ */
+static bool
+powervr_publish_wait(struct powervr_screen *screen,
+                     struct pipe_fence_handle *fence)
+{
+   if (powervr_fence_wait(screen, fence, OS_TIMEOUT_INFINITE))
+      return true;
+
+   mesa_loge("powervr: writer completion wait failed; keeping ownership");
+   return false;
+}
+
+void
+powervr_writer_records_prune(struct powervr_screen *screen)
+{
+   struct list_head done;
+
+   list_inithead(&done);
+
+   simple_mtx_lock(&screen->writer_lock);
+   list_for_each_entry_safe (struct powervr_writer_record, record,
+                             &screen->writers, link) {
+      if (record->fence && !powervr_fence_wait(screen, record->fence, 0))
+         continue;
+
+      list_del(&record->link);
+      list_addtail(&record->link, &done);
+   }
+   simple_mtx_unlock(&screen->writer_lock);
+
+   list_for_each_entry_safe (struct powervr_writer_record, record, &done, link) {
+      list_del(&record->link);
+      powervr_writer_record_destroy(screen, record);
+   }
+}
+
+bool
+powervr_publish_bo_writers(struct powervr_screen *screen,
+                           struct pvr_drm_bo *bo)
+{
+   struct util_dynarray fences;
+   struct list_head done;
+   bool ok = true;
+   int bo_fd = -1;
+
+   util_dynarray_init(&fences, NULL);
+   list_inithead(&done);
+
+   /* Snapshot under the lock: a first-time export must not miss a write that
+    * was accepted just before it.
+    */
+   simple_mtx_lock(&screen->writer_lock);
+   list_for_each_entry_safe (struct powervr_writer_record, record,
+                             &screen->writers, link) {
+      if (!powervr_writer_record_has_bo(record, bo))
+         continue;
+
+      if (record->fence && powervr_fence_wait(screen, record->fence, 0)) {
+         list_del(&record->link);
+         list_addtail(&record->link, &done);
+         continue;
+      }
+
+      struct pipe_fence_handle *fence = NULL;
+
+      screen->base.fence_reference(&screen->base, &fence, record->fence);
+      if (fence)
+         util_dynarray_append(&fences, fence);
+   }
+   simple_mtx_unlock(&screen->writer_lock);
+
+   list_for_each_entry_safe (struct powervr_writer_record, record, &done, link) {
+      list_del(&record->link);
+      powervr_writer_record_destroy(screen, record);
+   }
+
+   if (!fences.size)
+      goto out;
+
+   /* A failed BO export is not an error by itself: the checked wait below is
+    * the publication fallback.
+    */
+   if (pvr_drm_bo_export(bo, &bo_fd))
+      bo_fd = -1;
+
+   util_dynarray_foreach (&fences, struct pipe_fence_handle *, fence) {
+      bool published = false;
+      int fence_fd = screen->base.fence_get_fd(&screen->base, *fence);
+
+      if (bo_fd >= 0 && fence_fd >= 0) {
+         struct dma_buf_import_sync_file import = {
+            .flags = DMA_BUF_SYNC_WRITE,
+            .fd = fence_fd,
+         };
+
+         if (ioctl(bo_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import) == 0)
+            published = true;
+      }
+
+      if (fence_fd >= 0)
+         close(fence_fd);
+
+      if (!published)
+         ok = powervr_publish_wait(screen, *fence) && ok;
+   }
+
+out:
+   if (bo_fd >= 0)
+      close(bo_fd);
+
+   util_dynarray_foreach (&fences, struct pipe_fence_handle *, fence)
+      screen->base.fence_reference(&screen->base, fence, NULL);
+   util_dynarray_fini(&fences);
+
+   return ok;
+}
+
+void
+powervr_writer_records_fini(struct powervr_screen *screen)
+{
+   struct list_head done;
+
+   list_inithead(&done);
+
+   simple_mtx_lock(&screen->writer_lock);
+   list_for_each_entry_safe (struct powervr_writer_record, record,
+                             &screen->writers, link) {
+      if (record->fence &&
+          !powervr_fence_wait(screen, record->fence, OS_TIMEOUT_INFINITE)) {
+         /* Cannot prove completion: retain the owners rather than free
+          * memory the GPU may still write.
+          */
+         mesa_loge("powervr: writer completion unproven at teardown; "
+                   "retaining %u BO(s)", record->count);
+         continue;
+      }
+
+      list_del(&record->link);
+      list_addtail(&record->link, &done);
+   }
+   simple_mtx_unlock(&screen->writer_lock);
+
+   list_for_each_entry_safe (struct powervr_writer_record, record, &done, link) {
+      list_del(&record->link);
+      powervr_writer_record_destroy(screen, record);
+   }
+
+   simple_mtx_destroy(&screen->writer_lock);
+}
+
 static bool
 powervr_variant_key_equal(const void *a, const void *b)
 {
    return memcmp(a, b, sizeof(struct powervr_variant_key)) == 0;
-}
-
-static uint32_t
+}static uint32_t
 powervr_variant_key_hash(const void *key)
 {
    return _mesa_hash_data(key, sizeof(struct powervr_variant_key));
@@ -541,6 +766,9 @@ powervr_screen_pools_fini(struct powervr_screen *screen)
 {
    powervr_screen_programs_fini(screen);
    powervr_usc_cache_fini(screen);
+
+   /* Writer records own BO references: release them before the DRM device. */
+   powervr_writer_records_fini(screen);
 
    if (screen->timeline_handle)
       drmSyncobjDestroy(screen->drm_fd, screen->timeline_handle);
@@ -644,6 +872,9 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
       screen->timeline_handle = 0;
       screen->async_chain_enabled = false;
    }
+
+   simple_mtx_init(&screen->writer_lock, mtx_plain);
+   list_inithead(&screen->writers);
 
    simple_mtx_init(&screen->program_lock, mtx_plain);
    screen->programs = _mesa_hash_table_create(NULL,

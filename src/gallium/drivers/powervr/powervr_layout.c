@@ -15,6 +15,29 @@
 
 #define POWERVR_LAYOUT_ROW_ALIGN 64
 
+/* Checked unsigned 64-bit arithmetic: a layout span is a GPU address range,
+ * so an overflow must reject the layout instead of wrapping.
+ */
+static bool
+powervr_mul64(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (a && b > UINT64_MAX / a)
+      return false;
+
+   *out = a * b;
+   return true;
+}
+
+static bool
+powervr_add64(uint64_t a, uint64_t b, uint64_t *out)
+{
+   if (b > UINT64_MAX - a)
+      return false;
+
+   *out = a + b;
+   return true;
+}
+
 /* Morton order of a 2D grid: Y is the low bit of each pair. The high parts of
  * the coordinates are simply concatenated above the common interleaved bits,
  * which works because the smaller axis is exhausted at that point.
@@ -51,33 +74,35 @@ powervr_twiddle3d(uint32_t x,
    uint32_t height = util_next_power_of_two(MAX2(size_y, 4)) / 4;
    uint32_t depth = util_next_power_of_two(MAX2(size_z, 4)) / 4;
    uint32_t cx = x / 4, cy = y / 4, cz = z / 4;
-   uint32_t shift = 0, tile = 0, i = 0;
+   uint32_t shift = 0;
+   uint64_t tile = 0;
+   uint32_t i = 0;
 
    while (width > 1 || height > 1 || depth > 1) {
       if (height > 1) {
-         tile |= ((cy >> i) & 1u) << shift++;
+         tile |= ((uint64_t)((cy >> i) & 1u)) << shift++;
          height >>= 1;
       }
 
       if (width > 1) {
-         tile |= ((cx >> i) & 1u) << shift++;
+         tile |= ((uint64_t)((cx >> i) & 1u)) << shift++;
          width >>= 1;
       }
 
       if (depth > 1) {
-         tile |= ((cz >> i) & 1u) << shift++;
+         tile |= ((uint64_t)((cz >> i) & 1u)) << shift++;
          depth >>= 1;
       }
 
       i++;
    }
 
-   return 64 * (uint64_t)tile + 16 * (z % 4) +
+   return 64 * tile + 16 * (z % 4) +
           ((y & 1) | ((x & 1) << 1) | (((y & 2) >> 1) << 2) |
            (((x & 2) >> 1) << 3));
 }
 
-void
+bool
 powervr_layout_init(struct powervr_layout *layout,
                     enum pipe_format format,
                     unsigned width,
@@ -92,7 +117,34 @@ powervr_layout_init(struct powervr_layout *layout,
    const struct util_format_description *desc = util_format_description(format);
    const unsigned block_w = MAX2(desc->block.width, 1);
    const unsigned block_h = MAX2(desc->block.height, 1);
-   const unsigned block_bytes = desc->block.bits / 8;
+   const unsigned block_bits = desc->block.bits;
+   const unsigned block_bytes = block_bits / 8;
+
+   if (!width || !height || !depth)
+      return false;
+
+   /* Only byte-addressable blocks can be laid out and copied. */
+   if (!block_bytes || block_bits % 8)
+      return false;
+
+   if (last_level >= PIPE_MAX_TEXTURE_LEVELS ||
+       last_level >= ARRAY_SIZE(layout->level))
+      return false;
+
+   /* align() requires a power of two; arrays need a nonzero alignment. */
+   if (layer_alignment &&
+       !util_is_power_of_two_nonzero(layer_alignment))
+      return false;
+   if (array_size > 1 && !layer_alignment)
+      return false;
+
+   const unsigned base_w = util_format_get_nblocksx(format, width);
+   const unsigned base_h = util_format_get_nblocksy(format, height);
+   const unsigned base_d = depth;
+
+   /* util_next_power_of_two() cannot represent the first bit above bit 31. */
+   if (base_w > (1u << 31) || base_h > (1u << 31) || base_d > (1u << 31))
+      return false;
 
    memset(layout, 0, sizeof(*layout));
    layout->format = format;
@@ -102,10 +154,6 @@ powervr_layout_init(struct powervr_layout *layout,
    layout->block_h = block_h;
    layout->block_bytes = block_bytes;
    layout->array_size = MAX2(array_size, 1);
-
-   const unsigned base_w = util_format_get_nblocksx(format, MAX2(width, 1));
-   const unsigned base_h = util_format_get_nblocksy(format, MAX2(height, 1));
-   const unsigned base_d = MAX2(depth, 1);
 
    uint64_t offset = 0;
 
@@ -127,16 +175,24 @@ powervr_layout_init(struct powervr_layout *layout,
          const uint64_t row_bytes = (uint64_t)block_bytes * align(ew, a);
          const uint64_t pitch = align(eh, a);
          const uint64_t slice = align(ed, a);
+         uint64_t level_bytes;
 
-         assert(level < ARRAY_SIZE(layout->level));
+         if (level >= ARRAY_SIZE(layout->level))
+            return false;
+
+         if (!powervr_mul64(row_bytes, pitch, &level_bytes) ||
+             !powervr_mul64(level_bytes, slice, &level_bytes) ||
+             !powervr_mul64(level_bytes, layout->samples, &level_bytes) ||
+             !powervr_add64(offset, level_bytes, &offset))
+            return false;
+
          layout->level[level] = (struct powervr_mip_level){
-            .offset = offset,
+            .offset = offset - level_bytes,
             .width = MAX2(pot_w >> level, 1),
             .height = MAX2(pot_h >> level, 1),
             .depth = MAX2(pot_d >> level, 1),
          };
 
-         offset += row_bytes * pitch * slice * layout->samples;
          ew = MAX2(ew >> 1, 1);
          eh = MAX2(eh >> 1, 1);
          ed = MAX2(ed >> 1, 1);
@@ -156,33 +212,91 @@ powervr_layout_init(struct powervr_layout *layout,
          const unsigned level_w = MAX2(width >> level, 1);
          const unsigned level_h = MAX2(height >> level, 1);
          const unsigned level_d = MAX2(depth >> level, 1);
-         const unsigned pitch =
-            align(util_format_get_stride(format, level_w),
-                  POWERVR_LAYOUT_ROW_ALIGN);
+         const uint64_t row_bytes =
+            (uint64_t)util_format_get_nblocksx(format, level_w) * block_bytes;
+         uint64_t pitch, level_bytes;
 
-         assert(level < ARRAY_SIZE(layout->level));
+         if (row_bytes > UINT32_MAX - (POWERVR_LAYOUT_ROW_ALIGN - 1))
+            return false;
+
+         pitch = align(row_bytes, POWERVR_LAYOUT_ROW_ALIGN);
+
+         if (!powervr_mul64(pitch,
+                            util_format_get_nblocksy(format, level_h),
+                            &level_bytes) ||
+             !powervr_mul64(level_bytes, level_d, &level_bytes) ||
+             !powervr_mul64(level_bytes, layout->samples, &level_bytes) ||
+             !powervr_add64(offset, level_bytes, &offset))
+            return false;
+
          layout->level[level] = (struct powervr_mip_level){
-            .offset = offset,
+            .offset = offset - level_bytes,
             .width = util_format_get_nblocksx(format, level_w),
             .height = util_format_get_nblocksy(format, level_h),
             .depth = level_d,
             .pitch = pitch,
          };
-
-         offset += (uint64_t)pitch * util_format_get_nblocksy(format, level_h) *
-                   level_d * layout->samples;
       }
 
       layout->levels = last_level + 1;
    }
 
    if (layout->array_size > 1) {
-      layout->layer_stride = align(offset, MAX2(layer_alignment, 1));
-      layout->total_size = layout->layer_stride * layout->array_size;
+      layout->layer_stride = align(offset, layer_alignment);
+      if (!powervr_mul64(layout->layer_stride, layout->array_size,
+                        &layout->total_size))
+         return false;
    } else {
       layout->layer_stride = offset;
       layout->total_size = offset;
    }
+
+   return true;
+}
+
+uint64_t
+powervr_layout_pitch(const struct powervr_layout *layout, unsigned level)
+{
+   const struct powervr_mip_level *mip;
+
+   if (level >= layout->levels)
+      level = layout->levels - 1;
+
+   mip = &layout->level[level];
+
+   if (mip->pitch)
+      return mip->pitch;
+
+   return (uint64_t)mip->width * layout->block_bytes;
+}
+
+bool
+powervr_layout_set_linear_2d_pitch(struct powervr_layout *layout,
+                                  uint32_t pitch,
+                                  uint32_t storage_rows)
+{
+   uint64_t span;
+
+   if (layout->twiddled || layout->levels != 1 || layout->array_size != 1 ||
+       layout->level[0].depth != 1 || !pitch || !storage_rows)
+      return false;
+
+   /* The caller supplies the real row pitch of external storage; it may be
+    * larger than the tightly packed width but never smaller.
+    */
+   if (pitch < (uint64_t)layout->level[0].width * layout->block_bytes)
+      return false;
+
+   if (!powervr_mul64(pitch, storage_rows, &span) ||
+       !powervr_mul64(span, layout->samples, &span))
+      return false;
+
+   layout->level[0].pitch = pitch;
+   layout->level[0].height = storage_rows;
+   layout->layer_stride = span;
+   layout->total_size = span;
+
+   return true;
 }
 
 uint64_t
@@ -235,10 +349,17 @@ powervr_layout_copy_in(const struct powervr_layout *layout,
    const uint8_t *src_bytes = src;
 
    for (unsigned dz = 0; dz < depth; dz++) {
+      /* For arrays the box depth walks layers; for volumes it walks slices.
+       * A singleton array passes layer zero and uses the volume axis.
+       */
+      const unsigned elem_layer =
+         layout->array_size > 1 ? layer + dz : layer;
+      const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
+
       for (unsigned dy = 0; dy < height; dy++) {
          for (unsigned dx = 0; dx < width; dx++) {
             const uint64_t offset =
-               powervr_layout_element_offset(layout, level, layer, z + dz,
+               powervr_layout_element_offset(layout, level, elem_layer, elem_z,
                                              x + dx, y + dy);
             const uint8_t *src_elem =
                src_bytes + (uint64_t)dz * src_layer_stride +
@@ -268,10 +389,14 @@ powervr_layout_copy_out(const struct powervr_layout *layout,
    uint8_t *dst_bytes = dst;
 
    for (unsigned dz = 0; dz < depth; dz++) {
+      const unsigned elem_layer =
+         layout->array_size > 1 ? layer + dz : layer;
+      const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
+
       for (unsigned dy = 0; dy < height; dy++) {
          for (unsigned dx = 0; dx < width; dx++) {
             const uint64_t offset =
-               powervr_layout_element_offset(layout, level, layer, z + dz,
+               powervr_layout_element_offset(layout, level, elem_layer, elem_z,
                                              x + dx, y + dy);
             uint8_t *dst_elem =
                dst_bytes + (uint64_t)dz * dst_layer_stride +
