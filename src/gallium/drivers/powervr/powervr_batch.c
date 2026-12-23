@@ -811,7 +811,8 @@ powervr_batch_setup_background(struct powervr_batch *batch,
    struct powervr_usc_info bg;
    struct powervr_pds_upload kick, tex;
    enum pipe_format format = PIPE_FORMAT_NONE;
-   uint32_t constants_addr, min_shareds, dwords;
+   uint64_t constants_addr;
+   uint32_t min_shareds, dwords;
    bool msaa = false;
    uint64_t key;
    pdsc_program *p;
