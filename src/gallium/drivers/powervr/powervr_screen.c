@@ -404,6 +404,7 @@ powervr_init_caps(struct powervr_screen *screen)
 
    /* SIPF limit of this GPU. */
    caps->max_texture_2d_size = 4096;
+   caps->max_varyings = 16;
    caps->max_texture_cube_levels = 13;
    caps->max_texture_3d_levels = 12;
    caps->max_texture_array_layers = 64;
