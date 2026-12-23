@@ -94,6 +94,9 @@ pco_shader *pco_shader_create(pco_ctx *ctx, nir_shader *nir, void *mem_ctx)
 {
    pco_shader *shader = rzalloc_size(mem_ctx, sizeof(*shader));
 
+   if (!shader)
+      return NULL;
+
    shader->ctx = ctx;
    shader->nir = nir;
    shader->stage = nir->info.stage;

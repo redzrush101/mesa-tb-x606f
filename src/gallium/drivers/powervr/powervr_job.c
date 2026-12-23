@@ -287,6 +287,7 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
    struct powervr_pds_upload sr_code;
    struct powervr_pool_alloc sr_store_usc, sr_load_usc;
    uint32_t sr_code_offset, sr_store_off, sr_load_off;
+   unsigned completed_programs = 0;
    uint8_t static_state_stream[192];
    const pco_precomp_data *precomp;
    pvr_dev_addr_t addr;
@@ -348,15 +349,17 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
 
    /* Shared storing PDS code, referenced by the static context state. */
    shared_storing = pdsc_precomp_shared_storing_variant(NULL, 0);
-   if (!powervr_pool_upload_pds(&screen->pds_pool,
-                           shared_storing,
-                           64,
-                           NULL,
-                           0,
-                           &sr_code)) {
-      ralloc_free(shared_storing);
+   const bool sr_code_ok = powervr_pool_upload_pds(&screen->pds_pool,
+                                                   shared_storing,
+                                                   64,
+                                                   NULL,
+                                                   0,
+                                                   &sr_code);
+
+   /* The upload copied the program; the context state references the copy. */
+   ralloc_free(shared_storing);
+   if (!sr_code_ok)
       goto err_border;
-   }
 
    sr_code_offset = sr_code.code_offset;
 
@@ -399,6 +402,7 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
          goto err_sr_load_usc;
       }
       ralloc_free(sr_program);
+      completed_programs++;
 
       params.programs[i].store_pds = (struct pvr_rogue_pds_program_info){
          .data_size = programs->sr_store_pds.data_size,
@@ -476,9 +480,11 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
    return true;
 
 err_programs:
-   for (unsigned i = 0; i < ARRAY_SIZE(job->programs); i++) {
-      if (!job->programs[i].sr_state_bo)
-         break;
+   /* Only groups that powervr_job_programs_init() completed are fully
+    * initialized: a failed group already unwound its own allocations and
+    * must not be visited again.
+    */
+   for (unsigned i = 0; i < completed_programs; i++) {
       powervr_pool_alloc_unref(&job->programs[i].pt_load_pds.alloc);
       powervr_pool_alloc_unref(&job->programs[i].pt_store_pds.alloc);
       powervr_pool_alloc_unref(&job->programs[i].sr_load_pds.alloc);

@@ -4608,6 +4608,9 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 {
    pco_shader *shader = pco_shader_create(ctx, nir, mem_ctx);
 
+   if (!shader)
+      return NULL;
+
    if (data)
       memcpy(&shader->data, data, sizeof(*data));
 

@@ -939,6 +939,15 @@ powervr_program_compile(struct powervr_context *ctx,
    variant->fs_data = fs_data;
    variant->cs_data = cs_data;
 
+   /* xfb_info is allocated outside any ralloc tree. Hand it to the variant
+    * so it is released exactly once, on every later error path and on
+    * destroy, instead of leaking from the local data copies.
+    */
+   if (vs_data.vs.xfb_info) {
+      ralloc_steal(variant, vs_data.vs.xfb_info);
+      vs_data.vs.xfb_info = NULL;
+   }
+
    if (fs_nir) {
       uint64_t outputs_written = fs_nir->info.outputs_written;
 
@@ -998,10 +1007,12 @@ powervr_program_compile(struct powervr_context *ctx,
    return variant;
 
 err_fs_usc:
-   powervr_pool_alloc_unref(&variant->fs_usc);
+   if (variant->fs_usc.block)
+      powervr_pool_alloc_unref(&variant->fs_usc);
 
 err_vs_usc:
-   powervr_pool_alloc_unref(&variant->vs_usc);
+   if (variant->vs_usc.block)
+      powervr_pool_alloc_unref(&variant->vs_usc);
 
 err_variant:
    ralloc_free(variant);
@@ -1019,6 +1030,7 @@ err_nir:
    powervr_release_desc_sets(&vs_data);
    powervr_release_desc_sets(&fs_data);
    powervr_release_desc_sets(&cs_data);
+   ralloc_free(vs_data.vs.xfb_info);
    ralloc_free(cs_nir);
    ralloc_free(fs_nir);
    ralloc_free(vs_nir);

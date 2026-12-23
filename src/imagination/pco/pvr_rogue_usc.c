@@ -44,6 +44,11 @@ pvr_rogue_build_shader_from_lowered_nir(pco_ctx *ctx,
    pco_postprocess_nir(ctx, nir, data);
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
+   if (!shader) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
    ralloc_steal(shader, nir);
    pco_process_ir(ctx, shader);
    pco_encode_ir(ctx, shader);
