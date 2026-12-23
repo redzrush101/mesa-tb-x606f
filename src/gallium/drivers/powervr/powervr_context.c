@@ -63,6 +63,8 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_framebuffer_idle_fini(ctx);
    powervr_framebuffer_state_unref(ctx->fb);
 
+   powervr_vs_pds_cache_fini(&ctx->vs_pds_cache);
+
    if (ctx->last_submit) {
       pctx->screen->fence_reference(pctx->screen, &ctx->last_submit, NULL);
    }

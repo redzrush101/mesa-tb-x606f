@@ -458,6 +458,7 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                     heap_base.addr
                               : 0,
       .code_dwords = layout.code_dwords,
+      .total_bytes = layout.total_bytes,
    };
 
    return true;

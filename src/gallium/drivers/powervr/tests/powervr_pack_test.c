@@ -42,11 +42,13 @@
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
 #include "powervr_vdm.h"
+#include "powervr_vs_pds.h"
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
 #include "pdsc/pdsc_isa.h"
 #include "pdsc/pdsc_precomp_programs.h"
+#include "pds/pvr_pds.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
 
 static unsigned failures;
@@ -944,6 +946,213 @@ test_scissor_row_dedup(void)
    util_dynarray_fini(&batch.scissor_rows);
 }
 
+
+static struct powervr_vs_pds_key
+vs_pds_key(void)
+{
+   struct powervr_vs_pds_key key = { 0 };
+
+   key.vs_serial = 7;
+   key.dev_info = 0x1234;
+   key.usc_task_control = 0xabcd;
+   key.flags = 3;
+   key.temps = 5;
+   key.shareds = 6;
+   key.vtxins = 2;
+   key.vtxouts = 4;
+   key.dma_count = 2;
+   key.vertex_id_register = 1;
+   key.instance_id_register = 2;
+   key.base_instance_register = 3;
+   key.base_vertex_register = 4;
+   key.dma[0] = (struct powervr_vs_pds_dma){
+      .offset = 8,
+      .stride = 16,
+      .size_in_dwords = 1,
+      .attrib_size_in_bytes = 4,
+      .destination = 10,
+      .binding_index = 0,
+      .divisor = 1,
+   };
+   key.dma[1] = (struct powervr_vs_pds_dma){
+      .offset = 12,
+      .stride = 24,
+      .flags = 1,
+      .size_in_dwords = 2,
+      .attrib_size_in_bytes = 8,
+      .destination = 11,
+      .binding_index = 1,
+      .divisor = 3,
+   };
+
+   return key;
+}
+
+/* One changed generator input must change the key: a false hit would reuse
+ * code built for another layout.
+ */
+static void
+test_vs_pds_key(void)
+{
+   const struct powervr_vs_pds_key base = vs_pds_key();
+   struct powervr_vs_pds_key a = base, b = base;
+
+   CHECK(powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[0].divisor = 2;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[1].offset = 13;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[1].stride = 32;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma[1].binding_index = 0;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.usc_task_control++;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.dma_count = 1;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+}
+
+static void
+test_vs_pds_cache(void)
+{
+   struct powervr_vs_pds_cache cache = { 0 };
+   uint32_t code[2] = { 0x11111111, 0x22222222 };
+   uint32_t data[3] = { 0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc };
+   struct powervr_vs_pds_recipe_entry entry = {
+      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
+      .const_offset = 1,
+      .u.literal = 0x12345678,
+   };
+   struct powervr_vs_pds_key key = vs_pds_key();
+
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) == NULL);
+
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
+                                      &entry, 1) != NULL);
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) != NULL);
+
+   /* Too many entries or an empty section is not cached. */
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
+                                      &entry,
+                                      POWERVR_VS_PDS_MAX_RECIPE_ENTRIES + 1) ==
+         NULL);
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 0, 2, 5, code, data,
+                                      &entry, 1) == NULL);
+
+   /* Fill every slot, then one more: the least recently used key is evicted
+    * and the rest still hit.
+    */
+   for (unsigned i = 0; i < POWERVR_VS_PDS_CACHE_ENTRIES; i++) {
+      key.dma[0].divisor = 100 + i;
+      CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
+                                         &entry, 1) != NULL);
+   }
+
+   /* The original entry was the least recently used one. */
+   key.dma[0].divisor = 0;
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) == NULL);
+   key.dma[0].divisor = 100;
+   CHECK(powervr_vs_pds_cache_find(&cache, &key) != NULL);
+
+   powervr_vs_pds_cache_fini(&cache);
+}
+
+/* Every offset is validated in release builds: a bad recipe must not write
+ * past the uploaded data section.
+ */
+static void
+test_vs_pds_patch(void)
+{
+   uint32_t data[8] = { 0 };
+   pvr_dev_addr_t vb[2] = { PVR_DEV_ADDR(0x1000), PVR_DEV_ADDR(0x2000) };
+   struct powervr_vs_pds_recipe_entry entries[8];
+   unsigned n = 0;
+   uint64_t doutu = 0;
+
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
+      .const_offset = 0,
+      .u.literal = 0xdeadbeef,
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_BASE_INSTANCE,
+      .const_offset = 1,
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS,
+      .const_offset = 2,
+      .u.attrib = { .offset = 4, .binding_index = 1 },
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_STRIDE,
+      .const_offset = 4,
+      .u.stride = 32,
+   };
+   entries[n++] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS,
+      .const_offset = 6,
+      .u.doutu_control = 1,
+   };
+
+   CHECK(powervr_vs_pds_patch(data, 8, entries, n, vb, 2, 9, 0, 0x4000));
+   CHECK_EQ(data[0], 0xdeadbeef);
+   CHECK_EQ(data[1], 9);
+   CHECK_EQ(data[2], 0x2004);
+   CHECK_EQ(data[3], 0);
+   pvr_set_usc_execution_address64(&doutu, 0x4000);
+   CHECK_EQ(data[6], (uint32_t)(doutu | 1));
+   CHECK_EQ(data[7], (uint32_t)((doutu | 1) >> 32));
+
+   /* 32-bit write past the end. */
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
+      .const_offset = 8,
+      .u.literal = 1,
+   };
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   /* 64-bit write that would cross the end. */
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS,
+      .const_offset = 7,
+   };
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   entries[0].const_offset = 6;
+   CHECK(powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   /* 32-bit base vertex at the same offset only touches one dword. */
+   data[7] = 0x55;
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_BASE_VERTEX,
+      .const_offset = 7,
+      .u.literal = 0,
+   };
+   CHECK(powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 1, 0));
+   CHECK_EQ(data[7], 1);
+
+   /* Binding index outside the bound vertex buffer set. */
+   entries[0] = (struct powervr_vs_pds_recipe_entry){
+      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS,
+      .const_offset = 0,
+      .u.attrib = { .offset = 0, .binding_index = 2 },
+   };
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+
+   /* Unknown entry kind. */
+   entries[0].kind = 0;
+   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -973,6 +1182,9 @@ int main(void)
    test_usc_cache_policy();
    test_pds_template_patch_isolation();
    test_scissor_row_dedup();
+   test_vs_pds_key();
+   test_vs_pds_cache();
+   test_vs_pds_patch();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

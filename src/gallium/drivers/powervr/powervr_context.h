@@ -19,6 +19,7 @@
 #include "powervr_fb.h"
 #include "powervr_job.h"
 #include "powervr_query.h"
+#include "powervr_vs_pds.h"
 #include "powervr_xfb.h"
 
 /* Cross-context sync points a submission can wait on. Overflow falls back
@@ -121,6 +122,9 @@ struct powervr_context {
 
    /* Whether the draw variant compiled without half-z normalization. */
    bool variant_clip_halfz;
+
+   /* Generated vertex-primary PDS recipes reused across draws. */
+   struct powervr_vs_pds_cache vs_pds_cache;
 };
 
 static inline struct powervr_context *

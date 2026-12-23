@@ -189,6 +189,8 @@ struct powervr_pds_raw {
    uint32_t data_dwords;
    uint32_t code_offset;
    uint32_t code_dwords;
+   /* Total bytes of the underlying pool allocation. */
+   uint32_t total_bytes;
 };
 
 /* Section layout of a raw PDS upload. The inputs are byte sizes; the
