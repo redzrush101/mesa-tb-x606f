@@ -2147,7 +2147,7 @@ static bool
 powervr_can_replay_wide_mrt(struct powervr_context *ctx,
                             const struct pipe_draw_info *info)
 {
-   if (ctx->fb->has_zs)
+   if (ctx->fb->has_zs && powervr_zs_draw_usage(ctx->dsa ? &ctx->dsa->base : NULL).read)
       return false;
 
    if (ctx->query.active)
@@ -2272,6 +2272,36 @@ powervr_admit(struct powervr_context *ctx, const struct pipe_draw_info *info,
    return powervr_record_draw(ctx->recording, cls, info, params);
 }
 
+static struct pipe_framebuffer_state
+powervr_replay_fb(const struct powervr_framebuffer_state *orig)
+{
+   return (struct pipe_framebuffer_state){
+      .width = orig->base.width,
+      .height = orig->base.height,
+      .samples = orig->base.samples,
+      .layers = orig->base.layers,
+      .viewmask = orig->base.viewmask,
+   };
+}
+
+/* The replay rebound framebuffers behind the setters' back. */
+static void
+powervr_replay_restore(struct powervr_context *ctx,
+                        struct powervr_framebuffer_state *orig)
+{
+   if (ctx->recording && ctx->fb != orig)
+      powervr_context_flush(ctx, NULL, 0);
+
+   if (ctx->fb != orig) {
+      if (ctx->fb)
+         powervr_framebuffer_idle_insert(ctx, ctx->fb);
+      ctx->fb = orig;
+   } else {
+      powervr_framebuffer_state_unref(orig);
+   }
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+}
+
 /* Emit the draw once per present color target. Each pass binds a framebuffer
  * with the same slot index but a single present attachment, so the variant
  * allocates its output at PIXOUT0 and stores to the other slots are dropped
@@ -2289,16 +2319,10 @@ powervr_replay_wide_mrt(struct powervr_context *ctx,
    powervr_framebuffer_state_ref(orig);
 
    for (unsigned slot = 0; slot < orig->nr_atts; slot++) {
-      struct pipe_framebuffer_state narrow = { 0 };
-
       if (!orig->att[slot].present)
          continue;
 
-      narrow.width = orig->base.width;
-      narrow.height = orig->base.height;
-      narrow.samples = orig->base.samples;
-      narrow.layers = orig->base.layers;
-      narrow.viewmask = orig->base.viewmask;
+      struct pipe_framebuffer_state narrow = powervr_replay_fb(orig);
       narrow.nr_cbufs = slot + 1;
       /* Borrow the surface for the duration of the call: the framebuffer
        * state setter takes its own reference when it copies the state.
@@ -2307,7 +2331,7 @@ powervr_replay_wide_mrt(struct powervr_context *ctx,
 
       powervr_framebuffer_state_set(&ctx->base, &narrow);
 
-      if (!ctx->fb || ctx->fb == orig || ctx->fb->nr_present != 1)
+      if (!ctx->fb || !util_framebuffer_state_equal(&ctx->fb->base, &narrow))
          break;
 
       if (!powervr_batch_ensure(ctx))
@@ -2319,26 +2343,7 @@ powervr_replay_wide_mrt(struct powervr_context *ctx,
          break;
    }
 
-   /* A pass may have been cut short (variant or upload failure). Complete it
-    * so the recording batch always matches ctx->fb.
-    */
-   if (ctx->recording)
-      powervr_context_flush(ctx, NULL, 0);
-
-   if (ctx->fb != orig) {
-      /* Hand the replay framebuffer to the idle list and make the pinned
-       * original the context's framebuffer again; our reference becomes the
-       * context's.
-       */
-      if (ctx->fb)
-         powervr_framebuffer_idle_insert(ctx, ctx->fb);
-      ctx->fb = orig;
-   } else {
-      powervr_framebuffer_state_unref(orig);
-   }
-
-   /* The replay rebound framebuffers behind the setters' back. */
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+   powervr_replay_restore(ctx, orig);
 }
 
 static void
@@ -2920,6 +2925,37 @@ powervr_clear(struct pipe_context *pctx,
 
    if (!has_color && !has_zs)
       return;
+
+   if (powervr_wide_mrt_replay_needed(ctx)) {
+      struct powervr_framebuffer_state *orig = ctx->fb;
+      struct pipe_framebuffer_state narrow = powervr_replay_fb(orig);
+      powervr_framebuffer_state_ref(orig);
+
+      for (unsigned slot = 0; slot < orig->nr_atts; slot++) {
+         if (!(rt_mask & BITFIELD_BIT(slot)) || !orig->att[slot].present)
+            continue;
+         narrow.nr_cbufs = 1;
+         narrow.cbufs[0] = orig->base.cbufs[slot];
+         powervr_framebuffer_state_set(pctx, &narrow);
+         if (ctx->sync_failed || !ctx->fb ||
+             !util_framebuffer_state_equal(&ctx->fb->base, &narrow))
+            break;
+         powervr_clear(pctx, PIPE_CLEAR_COLOR0, (color_clear_mask >> (4 * slot)) & 0xf,
+                       0, scissor, color, 0.0, 0);
+      }
+      if (has_zs && !ctx->sync_failed) {
+         narrow.nr_cbufs = 0;
+         narrow.cbufs[0] = (struct pipe_surface){0};
+         narrow.zsbuf = orig->base.zsbuf;
+         powervr_framebuffer_state_set(pctx, &narrow);
+         if (!ctx->sync_failed && ctx->fb &&
+             util_framebuffer_state_equal(&ctx->fb->base, &narrow))
+            powervr_clear(pctx, buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL),
+                          0, stencil_clear_mask, scissor, NULL, depth, stencil);
+      }
+      powervr_replay_restore(ctx, orig);
+      return;
+   }
 
    /* Internal clears write PPP/FS state outside the cached draw path. */
    powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
