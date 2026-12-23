@@ -838,7 +838,7 @@ powervr_vs_pds_build_entries(const struct pvr_pds_info *info,
             (const struct pvr_const_map_entry_doutu_address *)entry_ptr;
 
          entry->kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS;
-         entry->u.doutu_control = (uint32_t)doutu->doutu_control;
+         entry->u.doutu_control = doutu->doutu_control;
          entry_ptr += sizeof(*doutu);
          break;
       }
@@ -1026,10 +1026,6 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    }
 
    entry_capacity = powervr_vs_pds_entry_capacity(dma_count);
-   entries =
-      ralloc_array(NULL, struct powervr_vs_pds_recipe_entry, entry_capacity);
-   if (!entries)
-      return false;
 
    recipe = powervr_vs_pds_cache_find(&ctx->vs_pds_cache, &key);
    if (recipe) {
@@ -1039,7 +1035,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
                                         NULL,
                                         PVR_DW_TO_BYTES(recipe->code_dwords),
                                         &raw))
-         goto fail;
+         return false;
 
       /* The upload layout is derived from the cached sizes: recheck it rather
        * than trusting that the pool rounded the same way.
@@ -1051,7 +1047,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
           raw.code_offset - raw.data_offset +
                 PVR_DW_TO_BYTES(raw.code_dwords) >
              raw.total_bytes)
-         goto fail;
+         return false;
 
       data_map = raw.map;
       code_map =
@@ -1067,15 +1063,19 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
                                 recipe->entry_count, vb_addrs,
                                 PIPE_MAX_ATTRIBS, base_instance,
                                 base_vertex, usc_addr))
-         goto fail;
+         return false;
 
       out->data_offset = raw.data_offset;
       out->code_offset = raw.code_offset;
       out->data_dwords = raw.data_dwords;
       out->temps = recipe->temps;
-      ralloc_free(entries);
       return true;
    }
+
+   entries =
+      ralloc_array(NULL, struct powervr_vs_pds_recipe_entry, entry_capacity);
+   if (!entries)
+      return false;
 
    /* Size pass. The generator writes const-map entries even when only
     * counting, so it needs a valid upper-bound buffer up front.
@@ -1150,9 +1150,6 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    ralloc_free(entries);
    return true;
 
-fail:
-   ralloc_free(entries);
-   return false;
 }
 
 /* Descriptor DMA program for the vertex stage (UBO0).

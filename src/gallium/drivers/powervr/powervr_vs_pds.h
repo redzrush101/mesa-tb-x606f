@@ -89,7 +89,7 @@ struct powervr_vs_pds_recipe_entry {
    uint8_t const_offset;
    union {
       uint32_t literal;
-      uint32_t doutu_control;
+      uint64_t doutu_control;
       struct {
          uint16_t offset;
          uint8_t binding_index;
