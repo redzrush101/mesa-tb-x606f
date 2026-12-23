@@ -911,13 +911,13 @@ powervr_batch_setup_background(struct powervr_batch *batch,
 
       constants_addr = const_alloc.dev_addr.addr;
       min_shareds = 28;
-      format = att->format;
+      format = powervr_fs_output_format(att->format);
       dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1);
       msaa = MAX2(fb->base.samples, 1) > 1;
       /* Bit 63 is clear for load programs; bit 31 marks the multisample
        * variant, the format and output width fill the rest.
        */
-      key = ((uint64_t)powervr_fs_output_format(att->format) << 32) |
+      key = ((uint64_t)format << 32) |
             (msaa ? BITFIELD_BIT(31) : 0) | dwords;
    } else {
       struct powervr_pool_alloc color_alloc;
