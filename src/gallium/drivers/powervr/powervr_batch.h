@@ -305,41 +305,6 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               uint32_t data_size,
                               struct powervr_pds_upload *upload_out);
 
-struct powervr_pds_raw {
-   struct powervr_pool_alloc alloc;
-   void *map;
-
-   uint32_t data_offset;
-   /* Hardware-visible section sizes are dwords. */
-   uint32_t data_dwords;
-   uint32_t code_offset;
-   uint32_t code_dwords;
-   /* Total bytes of the underlying pool allocation. */
-   uint32_t total_bytes;
-};
-
-/* Section layout of a raw PDS upload. The inputs are byte sizes; the
- * hardware fields are derived in dwords.
- */
-struct powervr_pds_raw_layout {
-   /* Byte offset where the code section starts and total allocation size. */
-   uint32_t code_start;
-   uint32_t total_bytes;
-   /* Dword counts carried in the VDM/PPP records. */
-   uint32_t data_dwords;
-   uint32_t code_dwords;
-};
-
-bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
-                            struct powervr_pds_raw_layout *layout);
-
-/* Shared section placement for pooled long-lived and leased transient PDS
- * uploads: 16-byte sections, optional code placement hint.
- */
-bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
-                               uint32_t code_hint,
-                               struct powervr_pds_raw_layout *layout);
-
 /* Pack one 4-dword address-mode constant-buffer record:
  * {va_lo, va_hi, range_B, dynamic_offset_B}. The range is checked against the
  * logical resource size and the VA against the native 40-bit window; a zero
@@ -362,12 +327,11 @@ unsigned powervr_bg_load_plan(const struct powervr_attachment *atts,
                               struct pvr_rogue_bg_load_rt *rts,
                               unsigned max_rts);
 
-bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
-                                  const uint32_t *data,
-                                  uint32_t data_size,
-                                  const uint32_t *code,
-                                  uint32_t code_size,
-                                  struct powervr_pds_raw *raw_out);
+/* A NULL section source reserves writable bytes without initializing them. */
+bool powervr_batch_pds_sections(struct powervr_batch *batch,
+                                const void *data, uint32_t data_bytes,
+                                const void *code, uint32_t code_bytes,
+                                uint32_t code_hint, struct powervr_pds_upload *out);
 
 void powervr_usc_cache_init(struct powervr_screen *screen);
 void powervr_usc_cache_fini(struct powervr_screen *screen);

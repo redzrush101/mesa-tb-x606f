@@ -97,9 +97,18 @@ bool powervr_pool_upload_usc(struct powervr_pool *pool,
                              uint64_t size,
                              struct powervr_pool_alloc *alloc_out);
 
-/* Upload a PDS program's data segment and (when code_offset is nonzero) its
- * linked code segment, returning heap-relative offsets.
+/* PDS image sections are 16-byte aligned; offsets and allocation sizes are
+ * bytes, while the hardware data/code counts are dwords.
  */
+struct powervr_pds_layout {
+   uint32_t code_start, total_bytes;
+   uint32_t data_dwords, code_dwords;
+};
+
+bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
+                               uint32_t code_hint, struct powervr_pds_layout *layout);
+
+/* Both lifetime allocators publish the same image and heap-relative offsets. */
 struct powervr_pds_upload {
    struct powervr_pool_alloc alloc;
    void *map;
@@ -109,6 +118,13 @@ struct powervr_pds_upload {
    uint32_t code_offset;
    uint32_t code_size;
 };
+
+void powervr_pds_upload_finish(const struct powervr_pool_alloc *alloc,
+                                pvr_dev_addr_t heap_base,
+                                const struct powervr_pds_layout *layout,
+                                const void *data, uint32_t data_bytes,
+                                const void *code, uint32_t code_bytes,
+                                struct powervr_pds_upload *out);
 
 bool powervr_pool_upload_pds(struct powervr_pool *pool,
                              pdsc_program *program,

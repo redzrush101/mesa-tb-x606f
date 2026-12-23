@@ -552,6 +552,16 @@ test_ppp_terminate_edges(void)
    CHECK(!memcmp(clipped, full, sizeof(clipped)));
 }
 
+static uint32_t
+pixel_event_data_dwords(void)
+{
+   pdsc_program *event = pdsc_precomp_pixel_event_variant(NULL, 0);
+   CHECK(event);
+   const uint32_t dwords = pdsc_program_data_size(event) / sizeof(uint32_t);
+   ralloc_free(event);
+   return dwords;
+}
+
 /* The two background triplets in the fragment stream are independent:
  * the second one is the partial-render restore program, not a copy of the
  * initial tag.
@@ -560,7 +570,9 @@ static void
 test_pr_background_words(const struct pvr_device_info *info)
 {
    uint8_t stream[1024] = { 0 };
-   struct powervr_frag_params params = { 0 };
+   struct powervr_frag_params params = {
+      .pixel_event_data_dwords = pixel_event_data_dwords(),
+   };
    const uint64_t bgnd[3] = { 0x1111111122222222ull, 0x3333333344444444ull,
                               0x5555555566666666ull };
    const uint64_t pr[3] = { 0x7777777788888888ull, 0x99999999aaaaaaaaull,
@@ -944,7 +956,9 @@ test_frag_stream(const struct pvr_device_info *info)
                                    &isp_ctl,
                                    &pixel_ctl);
 
+   const uint32_t event_dwords = pixel_event_data_dwords();
    params = (struct powervr_frag_params){
+      .pixel_event_data_dwords = event_dwords,
       .scissor_addr = PVR_DEV_ADDR(0x3000),
       .depth_bias_addr = PVR_DEV_ADDR(0x5000),
       .depth_bias_is_int = true,
@@ -1012,6 +1026,13 @@ test_frag_stream(const struct pvr_device_info *info)
    }
 
    {
+      struct ROGUE_CR_EVENT_PIXEL_PDS_INFO event_info;
+      ROGUE_CR_EVENT_PIXEL_PDS_INFO_unpack(&stream[356], &event_info);
+      CHECK_EQ(event_info.const_size, DIV_ROUND_UP(event_dwords,
+               ROGUE_CR_EVENT_PIXEL_PDS_INFO_CONST_SIZE_UNIT_SIZE));
+   }
+
+   {
       uint32_t word;
       struct ROGUE_CR_EVENT_PIXEL_PDS_DATA data;
 
@@ -1069,8 +1090,10 @@ test_zls_plan(const struct pvr_device_info *info)
       { z | s, 0,     0,     false },
    };
 
+   const uint32_t event_dwords = pixel_event_data_dwords();
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
       struct powervr_frag_params params = {
+         .pixel_event_data_dwords = event_dwords,
          .zls = {
             .present = true,
             .has_depth = cases[i].present & z,
@@ -1494,22 +1517,22 @@ test_x8_formats(void)
 static void
 test_pds_size_units(void)
 {
-   struct powervr_pds_raw_layout layout;
+   struct powervr_pds_layout layout;
 
-   CHECK(powervr_pds_raw_layout(20, 12, &layout));
+   CHECK(powervr_pds_upload_layout(20, 12, 0, &layout));
    /* 20 bytes align to 32 bytes, 8 dwords; 20 dwords would be 80 bytes. */
    CHECK_EQ(layout.code_start, 32);
    CHECK_EQ(layout.data_dwords, 8);
    CHECK_EQ(layout.code_dwords, 3);
    CHECK_EQ(layout.total_bytes, 32 + 16);
 
-   CHECK(powervr_pds_raw_layout(16, 8, &layout));
+   CHECK(powervr_pds_upload_layout(16, 8, 0, &layout));
    CHECK_EQ(layout.code_start, 16);
    CHECK_EQ(layout.data_dwords, 4);
    CHECK_EQ(layout.code_dwords, 2);
    CHECK_EQ(layout.total_bytes, 16 + 16);
 
-   CHECK(!powervr_pds_raw_layout(0, 0, &layout));
+   CHECK(!powervr_pds_upload_layout(0, 0, 0, &layout));
 }
 
 /* The background clear uploads one dword per four accumulator bytes and
@@ -2474,7 +2497,7 @@ test_arena_bump(void)
                                    &size, &va_alignment, &oversize));
 
    /* Shared PDS section placement: 16-byte sections and an optional hint. */
-   struct powervr_pds_raw_layout layout;
+   struct powervr_pds_layout layout;
 
    CHECK(powervr_pds_upload_layout(20, 12, 64, &layout));
    CHECK_EQ(layout.code_start, 64);

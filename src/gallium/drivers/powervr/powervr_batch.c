@@ -402,114 +402,32 @@ bool powervr_pack_cb_address_record(uint32_t record[4],
    return true;
 }
 
-bool powervr_batch_pds_upload(struct powervr_batch *batch,
-                              pdsc_program *program,
-                              uint32_t code_offset,
-                              const void *data,
-                              uint32_t data_size,
-                              struct powervr_pds_upload *upload_out)
+bool powervr_batch_pds_sections(struct powervr_batch *batch,
+                                const void *data, uint32_t data_bytes,
+                                const void *code, uint32_t code_bytes,
+                                uint32_t code_hint, struct powervr_pds_upload *out)
 {
-   const uint32_t code_size = program ? pdsc_program_code_size(program) : 0;
-   struct powervr_pds_raw_layout layout;
-   pvr_dev_addr_t heap_base;
+   struct powervr_pool *pool = &batch->ctx->screen->pds_pool;
+   struct powervr_pds_layout layout;
    struct powervr_pool_alloc alloc;
-   uint8_t *map;
-
-   if (!powervr_pds_upload_layout(data_size, code_size, code_offset, &layout))
+   if (!powervr_pds_upload_layout(data_bytes, code_bytes, code_hint, &layout) ||
+       !powervr_batch_upload(batch, pool, layout.total_bytes, 64, &alloc))
       return false;
 
-   map = powervr_batch_upload(batch,
-                              &batch->ctx->screen->pds_pool,
-                              layout.total_bytes,
-                              64,
-                              &alloc);
-   if (!map)
-      return false;
-
-   /* Zero the data-section rounding and any placement gap before patching. */
-   memset(map, 0, layout.total_bytes);
-   if (data_size)
-      memcpy(map, data, data_size);
-   if (code_size)
-      memcpy(map + layout.code_start, pdsc_program_code(program), code_size);
-
-   heap_base = pvr_drm_heap_base_addr(
+   const pvr_dev_addr_t heap_base = pvr_drm_heap_base_addr(
       pvr_drm_heap(batch->ctx->screen->drm, DRM_PVR_HEAP_PDS_CODE_DATA));
-
-   *upload_out = (struct powervr_pds_upload){
-      .alloc = alloc,
-      .map = map,
-      .data_offset = alloc.dev_addr.addr - heap_base.addr,
-      .data_size = layout.data_dwords,
-      .code_offset = code_size ? (alloc.dev_addr.addr + layout.code_start) -
-                                    heap_base.addr
-                               : 0,
-      .code_size = layout.code_dwords,
-   };
-
+   powervr_pds_upload_finish(&alloc, heap_base, &layout, data, data_bytes,
+                             code, code_bytes, out);
    return true;
 }
 
-bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
-                            struct powervr_pds_raw_layout *layout)
+bool powervr_batch_pds_upload(struct powervr_batch *batch, pdsc_program *program,
+                              uint32_t code_hint, const void *data, uint32_t data_bytes,
+                              struct powervr_pds_upload *out)
 {
-   return powervr_pds_upload_layout(data_size, code_size, 0, layout);
-}
-
-bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
-                                  const uint32_t *data,
-                                  uint32_t data_size,
-                                  const uint32_t *code,
-                                  uint32_t code_size,
-                                  struct powervr_pds_raw *raw_out)
-{
-   struct powervr_pds_raw_layout layout;
-   pvr_dev_addr_t heap_base;
-   struct powervr_pool_alloc alloc;
-   uint8_t *map;
-
-   if (!powervr_pds_raw_layout(data_size, code_size, &layout))
-      return false;
-
-   map = powervr_batch_upload(batch,
-                              &batch->ctx->screen->pds_pool,
-                              layout.total_bytes,
-                              64,
-                              &alloc);
-   if (!map)
-      return false;
-
-   /* The size pass passes NULL for both sources: it only reserves space and
-    * reports the offsets, and the caller writes the code in a later pass.
-    * Zero only the section padding; caller-owned regions stay writable.
-    */
-   if (data_size < layout.code_start)
-      memset(map + data_size, 0, layout.code_start - data_size);
-   if (code_size && layout.code_start + code_size < layout.total_bytes)
-      memset(map + layout.code_start + code_size, 0,
-             layout.total_bytes - layout.code_start - code_size);
-
-   if (data && data_size)
-      memcpy(map, data, data_size);
-   if (code && code_size)
-      memcpy(map + layout.code_start, code, code_size);
-
-   heap_base = pvr_drm_heap_base_addr(
-      pvr_drm_heap(batch->ctx->screen->drm, DRM_PVR_HEAP_PDS_CODE_DATA));
-
-   *raw_out = (struct powervr_pds_raw){
-      .alloc = alloc,
-      .map = map,
-      .data_offset = alloc.dev_addr.addr - heap_base.addr,
-      .data_dwords = layout.data_dwords,
-      .code_offset = code_size ? (alloc.dev_addr.addr + layout.code_start) -
-                                    heap_base.addr
-                              : 0,
-      .code_dwords = layout.code_dwords,
-      .total_bytes = layout.total_bytes,
-   };
-
-   return true;
+   return powervr_batch_pds_sections(batch, data, data_bytes,
+      program ? pdsc_program_code(program) : NULL,
+      program ? pdsc_program_code_size(program) : 0, code_hint, out);
 }
 
 static pdsc_program *
@@ -518,12 +436,18 @@ powervr_pds_template_build(enum powervr_pds_template_kind kind, unsigned shape)
    switch (kind) {
    case POWERVR_PDS_TEMPLATE_KICK:
       return pdsc_precomp_kick_usc_variant(NULL, 0);
-   case POWERVR_PDS_TEMPLATE_PIXEL_EVENT:
+   case POWERVR_PDS_TEMPLATE_PIXEL_EVENT_EOR:
       return pdsc_precomp_pixel_event_eor_variant(NULL, 0);
    case POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM:
       return pdsc_precomp_texture_uniform_variant(NULL, 0);
    case POWERVR_PDS_TEMPLATE_DESCRIPTOR:
       return pdsc_precomp_descriptor_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_DISPATCH:
+      return pdsc_precomp_compute_shader_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_TASK_FENCE:
+      return pdsc_precomp_fence_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_CLEAR_VS:
+      return pdsc_precomp_vertex_shader_variant(NULL, 0);
    case POWERVR_PDS_TEMPLATE_COEFF:
       return pdsc_coeff_loading(NULL, 0, shape);
    case POWERVR_PDS_TEMPLATE_KINDS:
@@ -541,11 +465,12 @@ powervr_pds_template_get(struct powervr_screen *screen,
    pdsc_program *program, *candidate;
 
    if (kind >= POWERVR_PDS_TEMPLATE_KINDS ||
-       shape >= POWERVR_PDS_TEMPLATE_SHAPES)
+       shape >= (kind == POWERVR_PDS_TEMPLATE_COEFF ? POWERVR_PDS_TEMPLATE_SHAPES : 1))
       return NULL;
+   pdsc_program **slot = &screen->pds_templates[kind + shape];
 
    simple_mtx_lock(&screen->program_lock);
-   program = screen->pds_templates[kind][shape];
+   program = *slot;
    simple_mtx_unlock(&screen->program_lock);
 
    if (program)
@@ -557,11 +482,11 @@ powervr_pds_template_get(struct powervr_screen *screen,
       return NULL;
 
    simple_mtx_lock(&screen->program_lock);
-   if (!screen->pds_templates[kind][shape])
-      screen->pds_templates[kind][shape] = candidate;
+   if (!*slot)
+      *slot = candidate;
    else
       ralloc_free(candidate);
-   program = screen->pds_templates[kind][shape];
+   program = *slot;
    simple_mtx_unlock(&screen->program_lock);
 
    return program;
@@ -1523,7 +1448,7 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
          return false;
    }
 
-   if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_PIXEL_EVENT, 0,
+   if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_PIXEL_EVENT_EOR, 0,
                                    0, &upl, &p))
       return false;
 
@@ -1736,8 +1661,10 @@ powervr_batch_submit(struct powervr_batch *batch)
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct powervr_framebuffer_state *fb = batch->fb;
    struct pvr_drm_render_submit submit = { 0 };
-   struct powervr_frag_params frag = { 0 };
-   unsigned pbe_pixel_width;
+   struct powervr_frag_params frag = {
+      .pixel_event_data_dwords = screen->pixel_event_data_dwords,
+   };
+   unsigned pbe_pixel_width = 2;
    _Alignas(uint32_t) uint8_t final_stream[POWERVR_FRAG_STREAM_SIZE];
    struct powervr_pool_alloc vdm_alloc, terminate_alloc, scissor_alloc;
    uint32_t geom_stream[48];

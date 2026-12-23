@@ -90,10 +90,13 @@ struct powervr_usc_cache {
  */
 enum powervr_pds_template_kind {
    POWERVR_PDS_TEMPLATE_KICK,
-   POWERVR_PDS_TEMPLATE_PIXEL_EVENT,
+   POWERVR_PDS_TEMPLATE_PIXEL_EVENT_EOR,
    POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM,
    POWERVR_PDS_TEMPLATE_DESCRIPTOR,
-   POWERVR_PDS_TEMPLATE_COEFF,
+   POWERVR_PDS_TEMPLATE_DISPATCH,
+   POWERVR_PDS_TEMPLATE_TASK_FENCE,
+   POWERVR_PDS_TEMPLATE_CLEAR_VS,
+   POWERVR_PDS_TEMPLATE_COEFF, /* Last: one slot per coefficient count. */
    POWERVR_PDS_TEMPLATE_KINDS,
 };
 
@@ -159,8 +162,8 @@ struct powervr_screen {
    /* Immutable PDS program templates, shared read-only across batches and
     * published under program_lock.
     */
-   pdsc_program *
-      pds_templates[POWERVR_PDS_TEMPLATE_KINDS][POWERVR_PDS_TEMPLATE_SHAPES];
+   pdsc_program *pds_templates[POWERVR_PDS_TEMPLATE_COEFF + POWERVR_PDS_TEMPLATE_SHAPES];
+   uint32_t pixel_event_data_dwords;
 
    struct powervr_sync_file *sync_file;
    bool async_chain_enabled;

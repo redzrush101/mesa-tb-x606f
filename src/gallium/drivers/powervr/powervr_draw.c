@@ -589,32 +589,22 @@ static bool
 powervr_vs_pds_upload(struct powervr_batch *batch,
                       const struct pvr_vs_template *t,
                       const uint32_t *code,
-                      struct powervr_pds_raw *raw)
+                      struct powervr_pds_upload *raw)
 {
-   if (!powervr_batch_pds_raw_upload(batch,
-                                     NULL,
-                                     PVR_DW_TO_BYTES(t->data_dwords),
-                                     NULL,
-                                     PVR_DW_TO_BYTES(t->code_dwords),
-                                     raw))
+   const uint32_t data_bytes = PVR_DW_TO_BYTES(t->data_dwords);
+   const uint32_t code_bytes = PVR_DW_TO_BYTES(t->code_dwords);
+   if (!powervr_batch_pds_sections(batch, NULL, data_bytes, code, code_bytes, 0, raw))
       return false;
 
    /* The data section is padded to its 16-byte granule. Programs without
     * vertex attributes are smaller than that.
     */
-   if (raw->data_dwords < t->data_dwords ||
-       raw->code_dwords != t->code_dwords ||
-       raw->code_offset % sizeof(uint32_t) != 0 ||
-       raw->code_offset < raw->data_offset ||
-       raw->code_offset - raw->data_offset +
-             PVR_DW_TO_BYTES(raw->code_dwords) >
-          raw->total_bytes)
-      return false;
-
-   memcpy((uint8_t *)raw->map + PVR_DW_TO_BYTES(raw->data_dwords), code,
-          PVR_DW_TO_BYTES(t->code_dwords));
-
-   return true;
+   return raw->data_size >= t->data_dwords &&
+          raw->code_size == t->code_dwords &&
+          raw->code_offset % sizeof(uint32_t) == 0 &&
+          raw->code_offset >= raw->data_offset &&
+          raw->code_offset - raw->data_offset == PVR_DW_TO_BYTES(raw->data_size) &&
+          (uint64_t)PVR_DW_TO_BYTES(raw->data_size) + code_bytes <= raw->alloc.size;
 }
 
 static bool
@@ -636,7 +626,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    struct pvr_vs_template_sizes sizes;
    struct pvr_vs_template *t;
    uint32_t *code;
-   struct powervr_pds_raw raw;
+   struct powervr_pds_upload raw;
    pco_vs_data *vs_data = &variant->vs_data.vs;
    pco_common_data *common = &variant->vs_data.common;
    const uint64_t usc_addr =
@@ -842,12 +832,12 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    if (!powervr_vs_pds_upload(batch, t, code, &raw))
       return false;
 
-   if (!pvr_vs_template_patch(t, &args, raw.map, raw.data_dwords))
+   if (!pvr_vs_template_patch(t, &args, raw.map, raw.data_size))
       return false;
 
    out->data_offset = raw.data_offset;
    out->code_offset = raw.code_offset;
-   out->data_dwords = raw.data_dwords;
+   out->data_dwords = raw.data_size;
    out->temps = t->temps;
    return true;
 }
@@ -2561,7 +2551,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    struct powervr_framebuffer_state *fb = ctx->fb;
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct powervr_pool_alloc valloc, usc_alloc, ppp_alloc;
-   struct powervr_pds_raw raw;
+   struct powervr_pds_upload raw;
    struct powervr_clear_fs_pds fs_pds = { 0 };
    struct powervr_vdm_vs vdm_vs;
    struct powervr_vdm_index index;
@@ -2627,23 +2617,12 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    }
 
    /* Vertex PDS program: four vertices of three floats. */
-   vertex_shader = pdsc_precomp_vertex_shader_variant(NULL, 0);
-   if (!vertex_shader)
+   vertex_shader = powervr_pds_template_get(screen, POWERVR_PDS_TEMPLATE_CLEAR_VS, 0);
+   if (!vertex_shader ||
+       !powervr_batch_pds_sections(batch, NULL, pdsc_program_data_size(vertex_shader),
+                                    pdsc_program_code(vertex_shader),
+                                    pdsc_program_code_size(vertex_shader), 0, &raw))
       return false;
-
-   if (!powervr_batch_pds_raw_upload(batch,
-                                    NULL,
-                                    pdsc_program_data_size(vertex_shader),
-                                    NULL,
-                                    pdsc_program_code_size(vertex_shader),
-                                    &raw)) {
-      ralloc_free(vertex_shader);
-      return false;
-   }
-
-   memcpy((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_dwords),
-          pdsc_program_code(vertex_shader),
-          pdsc_program_code_size(vertex_shader));
 
    pdsc_patch_vertex_shader(vertex_shader,
                             3,
@@ -2659,12 +2638,11 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       .vtxins = 3,
       .vtxouts = 4,
       .pds_temps = pdsc_program_temps_used(vertex_shader),
-      .pds_data_dwords = raw.data_dwords,
+      .pds_data_dwords = raw.data_size,
       .vs_data_addr = raw.data_offset,
       .vs_code_addr = raw.code_offset,
       .flatshade_control = ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0,
    };
-   ralloc_free(vertex_shader);
 
    pvr_rogue_calc_vertex_cam_size(dev_info,
                                   vdm_vs.vtxouts,

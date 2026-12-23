@@ -33,6 +33,8 @@
 #include "common/pvr_rogue_format.h"
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
+#include "pdsc/pdsc.h"
+#include "pdsc/pdsc_precomp_programs.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_batch.h"
@@ -814,6 +816,15 @@ powervr_screen_programs_init(struct powervr_screen *screen)
    if (!screen->pco)
       return false;
 
+   /* The firmware const-size field uses the ordinary pixel-event program,
+    * not the EOR program whose code/data are uploaded by render batches.
+    */
+   pdsc_program *event = pdsc_precomp_pixel_event_variant(NULL, 0);
+   if (!event)
+      return false;
+   screen->pixel_event_data_dwords = pdsc_program_data_size(event) / sizeof(uint32_t);
+   ralloc_free(event);
+
    pco_freeze_perf_options(screen->pco);
    pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
@@ -838,10 +849,8 @@ void
 powervr_screen_programs_fini(struct powervr_screen *screen)
 {
    powervr_disk_fini(screen);
-   for (unsigned kind = 0; kind < POWERVR_PDS_TEMPLATE_KINDS; kind++) {
-      for (unsigned shape = 0; shape < POWERVR_PDS_TEMPLATE_SHAPES; shape++)
-         ralloc_free(screen->pds_templates[kind][shape]);
-   }
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->pds_templates); i++)
+      ralloc_free(screen->pds_templates[i]);
 
    if (screen->programs) {
       hash_table_foreach (screen->programs, entry) {

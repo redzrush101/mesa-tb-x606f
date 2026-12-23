@@ -18,7 +18,11 @@
 #include "common/pvr_device_info.h"
 #include "nir_xfb_info.h"
 #include "pdsc/pdsc_isa_pack.h"
+#include "pdsc/pdsc_precomp_programs.h"
+#include "pdsc/programs/pdsc_compute.h"
 #include "pdsc/programs/pdsc_descriptor.h"
+#include "pdsc/programs/pdsc_fence.h"
+#include "pdsc/programs/pdsc_vertex.h"
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_draw.h"
@@ -697,6 +701,105 @@ test_stage_banks(struct powervr_screen *screen)
    }
 }
 
+static void
+patch_test_pds(enum powervr_pds_template_kind kind, pdsc_program *program,
+               uint32_t *dst, unsigned instance)
+{
+   switch (kind) {
+   case POWERVR_PDS_TEMPLATE_DESCRIPTOR: {
+      struct pdsc_descriptor_arguments args = {
+         .buffer[0] = { .start = 8, .count = 4, .addr = 0x1000 + instance * 64 },
+      };
+      pdsc_patch_descriptor(program, &args, dst);
+      break;
+   }
+   case POWERVR_PDS_TEMPLATE_DISPATCH: {
+      struct pdsc_compute_arguments args = {
+         .global_base_group = { 1, 2, instance },
+         .num_wgs_addr = 0x1000, .num_wgs_count = 3,
+         .shader_addr = 0x2000, .shader_temps = 4,
+      };
+      pdsc_patch_compute_shader(program, &args, dst);
+      break;
+   }
+   case POWERVR_PDS_TEMPLATE_TASK_FENCE:
+      pdsc_patch_fence(program, dst);
+      break;
+   case POWERVR_PDS_TEMPLATE_CLEAR_VS:
+      pdsc_patch_vertex_shader(program, 3, 0x1000 + instance * 64, 12,
+                                false, 0, 0, 0x2000, dst);
+      break;
+   default:
+      abort();
+   }
+}
+
+static void
+test_pds_template_images(struct powervr_screen *screen)
+{
+   struct powervr_context ctx = { .screen = screen };
+   struct powervr_batch batch = { .ctx = &ctx };
+   struct {
+      enum powervr_pds_template_kind kind;
+      pdsc_program *reference;
+   } cases[] = {
+      { POWERVR_PDS_TEMPLATE_DESCRIPTOR, pdsc_precomp_descriptor_variant(NULL, 0) },
+      { POWERVR_PDS_TEMPLATE_DISPATCH, pdsc_precomp_compute_shader_variant(NULL, 0) },
+      { POWERVR_PDS_TEMPLATE_TASK_FENCE, pdsc_precomp_fence_variant(NULL, 0) },
+      { POWERVR_PDS_TEMPLATE_CLEAR_VS, pdsc_precomp_vertex_shader_variant(NULL, 0) },
+   };
+   cursor = 4096;
+   memset(arena + cursor, 0xa5, sizeof(arena) - cursor);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      pdsc_program *ref = cases[i].reference;
+      const enum powervr_pds_template_kind kind = cases[i].kind;
+      const bool raw = kind == POWERVR_PDS_TEMPLATE_CLEAR_VS;
+      pdsc_program *cached = powervr_pds_template_get(screen, kind, 0);
+      CHECK(ref && cached && powervr_pds_template_get(screen, kind, 0) == cached);
+      CHECK(!powervr_pds_template_get(screen, kind, 1));
+      const unsigned data = pdsc_program_data_size(ref), code = pdsc_program_code_size(ref);
+      const unsigned code_start = align(data, 16), size = code_start + align(code, 16);
+      uint32_t *expected[2];
+      struct powervr_pds_upload slots[2];
+      for (unsigned s = 0; s < 2; s++) {
+         expected[s] = CALLOC(1, size);
+         CHECK(expected[s]);
+         if (raw)
+            memset(expected[s], 0xa5, data);
+         else
+            memcpy(expected[s], pdsc_program_data(ref), data);
+         memcpy((uint8_t *)expected[s] + code_start, pdsc_program_code(ref), code);
+         patch_test_pds(kind, ref, expected[s], s);
+
+         pdsc_program *used = cached;
+         if (raw) {
+            CHECK(powervr_batch_pds_sections(&batch, NULL, data,
+                     pdsc_program_code(cached), code, 0, &slots[s]));
+         } else {
+            CHECK(powervr_batch_pds_template(&batch, kind, 0, 0, &slots[s], &used));
+            CHECK(used == cached);
+         }
+         CHECK(slots[s].code_offset - slots[s].data_offset == code_start);
+         CHECK(slots[s].data_size * 4 == code_start && slots[s].code_size * 4 == code);
+         patch_test_pds(kind, used, slots[s].map, s);
+      }
+      for (unsigned s = 0; s < 2; s++) {
+         CHECK(!memcmp(slots[s].map, expected[s], size));
+         FREE(expected[s]);
+      }
+      CHECK(!memcmp(pdsc_program_data(cached), pdsc_program_data(ref), data));
+      ralloc_free(ref);
+   }
+
+   const uint8_t data[20] = { [19] = 0x4c }, code[12] = { [11] = 0x8e };
+   struct powervr_pds_upload hinted;
+   CHECK(powervr_batch_pds_sections(&batch, data, sizeof(data), code, sizeof(code),
+                                    64, &hinted));
+   uint8_t expected[80] = { [19] = 0x4c, [75] = 0x8e };
+   CHECK(hinted.data_size == 8 && hinted.code_offset - hinted.data_offset == 64);
+   CHECK(!memcmp(hinted.map, expected, sizeof(expected)));
+}
+
 static struct powervr_batch *
 accept_mock_batch(struct powervr_context *ctx)
 {
@@ -931,8 +1034,9 @@ int main(void)
    CHECK(!pvr_device_info_init(&dev, PVR_BVNC_PACK(22, 87, 104, 18)));
    test_sparse_full_clear(&screen);
    test_stage_banks(&screen);
-   uploads = 0;
    simple_mtx_init(&screen.program_lock, mtx_plain);
+   test_pds_template_images(&screen);
+   uploads = 0;
    simple_mtx_init(&screen.writer_lock, mtx_plain);
    list_inithead(&screen.writers);
    mock_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -1063,9 +1167,8 @@ int main(void)
    util_dynarray_fini(&batch.vdm);
    util_dynarray_fini(&batch.scissor_rows);
    powervr_vs_pds_cache_fini(&ctx.vs_pds_cache);
-   for (unsigned k = 0; k < POWERVR_PDS_TEMPLATE_KINDS; k++)
-      for (unsigned i = 0; i < POWERVR_PDS_TEMPLATE_SHAPES; i++)
-         ralloc_free(screen.pds_templates[k][i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(screen.pds_templates); i++)
+      ralloc_free(screen.pds_templates[i]);
    simple_mtx_destroy(&screen.program_lock);
    simple_mtx_destroy(&screen.writer_lock);
    powervr_sync_fini(&screen);

@@ -131,6 +131,7 @@ struct powervr_frag_params {
    bool depth_bias_is_int;
 
    uint32_t eot_pds_data_offset;
+   uint32_t pixel_event_data_dwords;
 
    struct powervr_zls zls;
 

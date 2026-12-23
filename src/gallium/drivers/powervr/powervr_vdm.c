@@ -26,9 +26,6 @@
 #include "csbgen/rogue/kmd_stream.h"
 #include "csbgen/rogue/vdm.h"
 
-#include "pdsc/pdsc.h"
-#include "pdsc/pdsc_precomp_programs.h"
-
 static inline struct powervr_packet_cursor
 powervr_vdm_cursor(struct util_dynarray *vdm, unsigned count)
 {
@@ -311,19 +308,11 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    }
    *isp_ctl |= params->isp_ctl_bits;
 
-   {
-      pdsc_program *pixel_event = pdsc_precomp_pixel_event_variant(NULL, 0);
-
-      POWERVR_EMIT (&stream, CR_EVENT_PIXEL_PDS_INFO, value) {
-         value.const_size =
-            DIV_ROUND_UP(pdsc_program_data_size(pixel_event) /
-                            sizeof(uint32_t),
-                         ROGUE_CR_EVENT_PIXEL_PDS_INFO_CONST_SIZE_UNIT_SIZE);
-         value.temp_stride = 0;
-         value.usc_sr_size = DIV_ROUND_UP(2,
-                                        ROGUE_CR_EVENT_PIXEL_PDS_INFO_USC_SR_SIZE_UNIT_SIZE);
-      }
-      ralloc_free(pixel_event);
+   POWERVR_EMIT (&stream, CR_EVENT_PIXEL_PDS_INFO, value) {
+      value.const_size = DIV_ROUND_UP(params->pixel_event_data_dwords,
+                                    ROGUE_CR_EVENT_PIXEL_PDS_INFO_CONST_SIZE_UNIT_SIZE);
+      value.usc_sr_size = DIV_ROUND_UP(2,
+                                     ROGUE_CR_EVENT_PIXEL_PDS_INFO_USC_SR_SIZE_UNIT_SIZE);
    }
 
    POWERVR_EMIT (&stream, KMD_STREAM_VIEW_IDX, value) {}

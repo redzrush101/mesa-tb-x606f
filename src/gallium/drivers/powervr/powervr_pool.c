@@ -260,7 +260,7 @@ bool powervr_pool_upload_usc(struct powervr_pool *pool,
 bool powervr_pds_upload_layout(uint32_t data_bytes,
                                uint32_t code_bytes,
                                uint32_t code_hint,
-                               struct powervr_pds_raw_layout *layout)
+                               struct powervr_pds_layout *layout)
 {
    const uint32_t alignment = 16;
    const uint64_t data_aligned = ALIGN_POT((uint64_t)data_bytes, alignment);
@@ -288,7 +288,7 @@ bool powervr_pds_upload_layout(uint32_t data_bytes,
    if (!total || total > UINT32_MAX)
       return false;
 
-   *layout = (struct powervr_pds_raw_layout){
+   *layout = (struct powervr_pds_layout){
       .code_start = (uint32_t)code_start,
       .total_bytes = (uint32_t)total,
       .data_dwords = (uint32_t)(data_aligned / sizeof(uint32_t)),
@@ -296,6 +296,37 @@ bool powervr_pds_upload_layout(uint32_t data_bytes,
    };
 
    return true;
+}
+
+void powervr_pds_upload_finish(const struct powervr_pool_alloc *alloc,
+                                pvr_dev_addr_t heap_base,
+                                const struct powervr_pds_layout *layout,
+                                const void *data, uint32_t data_bytes,
+                                const void *code, uint32_t code_bytes,
+                                struct powervr_pds_upload *out)
+{
+   uint8_t *map = alloc->map;
+   const uint32_t code_end = layout->code_start + code_bytes;
+   const uint64_t offset = alloc->dev_addr.addr - heap_base.addr;
+
+   /* A NULL source leaves the section reserved for the caller to fill.
+    * Gaps and tails are initialized even on those raw reserve paths.
+    */
+   if (data_bytes < layout->code_start)
+      memset(map + data_bytes, 0, layout->code_start - data_bytes);
+   if (code_end < layout->total_bytes)
+      memset(map + code_end, 0, layout->total_bytes - code_end);
+   if (data && data_bytes)
+      memcpy(map, data, data_bytes);
+   if (code && code_bytes)
+      memcpy(map + layout->code_start, code, code_bytes);
+
+   *out = (struct powervr_pds_upload){
+      .alloc = *alloc, .map = map,
+      .data_offset = offset, .data_size = layout->data_dwords,
+      .code_offset = code_bytes ? offset + layout->code_start : 0,
+      .code_size = layout->code_dwords,
+   };
 }
 
 bool powervr_pool_upload_pds(struct powervr_pool *pool,
@@ -306,41 +337,17 @@ bool powervr_pool_upload_pds(struct powervr_pool *pool,
                              struct powervr_pds_upload *upload_out)
 {
    const uint32_t code_size = program ? pdsc_program_code_size(program) : 0;
-   struct powervr_pds_raw_layout layout;
-   pvr_dev_addr_t heap_base;
+   struct powervr_pds_layout layout;
    struct powervr_pool_alloc alloc;
-   uint8_t *map;
-
-   if (!powervr_pds_upload_layout(data_size, code_size, code_offset, &layout))
+   if (!powervr_pds_upload_layout(data_size, code_size, code_offset, &layout) ||
+       !powervr_pool_alloc(pool, layout.total_bytes, 64, &alloc))
       return false;
 
-   if (!powervr_pool_alloc(pool, layout.total_bytes, 64, &alloc))
-      return false;
-
-   map = alloc.map;
-   /* Zero every padding byte the GPU may read before patching: the data
-    * section is rounded to 16 bytes and the code section has a rounded tail.
-    */
-   memset(map, 0, layout.total_bytes);
-   if (data_size)
-      memcpy(map, data, data_size);
-   if (code_size)
-      memcpy(map + layout.code_start, pdsc_program_code(program), code_size);
-
-   heap_base = pvr_drm_heap_base_addr(
+   const pvr_dev_addr_t heap_base = pvr_drm_heap_base_addr(
       pvr_drm_heap(pool->screen->drm, pool->heap_id));
-
-   *upload_out = (struct powervr_pds_upload){
-      .alloc = alloc,
-      .map = map,
-      .data_offset = alloc.dev_addr.addr - heap_base.addr,
-      .data_size = layout.data_dwords,
-      .code_offset = code_size ? (alloc.dev_addr.addr + layout.code_start) -
-                                    heap_base.addr
-                               : 0,
-      .code_size = layout.code_dwords,
-   };
-
+   powervr_pds_upload_finish(&alloc, heap_base, &layout, data, data_size,
+                             code_size ? pdsc_program_code(program) : NULL,
+                             code_size, upload_out);
    return true;
 }
 
