@@ -1047,14 +1047,8 @@ powervr_compute_desc_kernel(struct powervr_context *ctx,
       return false;
    }
 
-   if (!powervr_emit_desc_set0(batch, variant, MESA_SHADER_COMPUTE,
-                                variant->key.cs_ubo_inline, &args, &buffer) ||
-       !powervr_emit_desc_set1(batch, variant, MESA_SHADER_COMPUTE, &args,
-                                &buffer) ||
-       !powervr_emit_texture_state(batch, cs_data, MESA_SHADER_COMPUTE, &args,
-                                    &buffer) ||
-       !powervr_emit_desc_set3(batch, variant, MESA_SHADER_COMPUTE, &args,
-                                &buffer)) {
+   if (!powervr_emit_stage_banks(batch, cs_data, MESA_SHADER_COMPUTE,
+                                 variant->key.cs_ubo_inline, &args, &buffer)) {
       ralloc_free(p);
       return false;
    }

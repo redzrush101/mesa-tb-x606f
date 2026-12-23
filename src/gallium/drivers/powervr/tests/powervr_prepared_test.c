@@ -18,12 +18,14 @@
 #include "common/pvr_device_info.h"
 #include "nir_xfb_info.h"
 #include "pdsc/pdsc_isa_pack.h"
+#include "pdsc/programs/pdsc_descriptor.h"
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_draw.h"
 #include "powervr_fence.h"
 #include "powervr_ppp.h"
 #include "powervr_resource.h"
+#include "powervr_sampler.h"
 #include "powervr_shader.h"
 #include "powervr_state.h"
 #include "powervr_xfb.h"
@@ -588,6 +590,113 @@ test_sparse_full_clear(struct powervr_screen *screen)
          batch.rt_store_mask == BITFIELD_BIT(1) && !batch.rt_load_mask);
 }
 
+/* Exercise the exact DMA order, addresses and contents of all four banks,
+ * including holes, dummy bindings, an inline CB0 tail and an aliased BO.
+ */
+static void
+test_stage_banks(struct powervr_screen *screen)
+{
+   static struct pvr_drm_bo bo;
+   struct powervr_resource buf = {
+      .base = { .reference.count = 1, .target = PIPE_BUFFER, .width0 = 256 },
+      .bo = &bo, .dev_addr = PVR_DEV_ADDR(0x1000001000),
+   };
+   struct powervr_resource tex = {
+      .base = { .reference.count = 1, .target = PIPE_TEXTURE_2D,
+                .format = PIPE_FORMAT_R32_UINT, .width0 = 16, .height0 = 16,
+                .depth0 = 1, .array_size = 1 },
+      .bo = &bo, .dev_addr = PVR_DEV_ADDR(0x1000002000),
+   };
+   CHECK(powervr_layout_init(&tex.layout, PIPE_FORMAT_R32_UINT, 16, 16, 1, 1,
+                             0, true, 16, 1));
+   struct powervr_sampler_view view = { .base.texture = &tex.base, .words = { 7, 42 } };
+   struct powervr_sampler_state sampler = { .words = { 33, 99 } };
+   struct powervr_context ctx = {
+      .screen = screen, .dummy_view = &view.base, .dummy_sampler_state = &sampler,
+   };
+   pco_binding_data ubo[] = { { .range.count = 4 },
+                              { .range.count = POWERVR_EXPLICIT_UBO_COUNT * 4 } };
+   pco_binding_data ssbo = { .range.start = 68 };
+   pco_binding_data texture[2 * POWERVR_MAX_TEXTURE_UNITS] = {
+      [1] = { .used = true, .range = { .start = 92, .count = 12 } },
+      [POWERVR_MAX_TEXTURE_UNITS + 2] = {
+         .used = true, .range = { .start = 104, .count = 16 },
+      },
+   };
+   pco_binding_data image = { .range.start = 128 };
+   const pco_data data = { .common = {
+      .desc_sets = {
+         { .used = true, .range = { .start = 8, .count = 4 + POWERVR_EXPLICIT_UBO_COUNT * 4 }, .bindings = ubo },
+         { .used = true, .range = { .start = 64, .count = 12 }, .bindings = &ssbo },
+         { .used = true, .range = { .start = 80, .count = 40 }, .bindings = texture },
+         { .used = true, .range = { .start = 128, .count = 24 }, .bindings = &image },
+      },
+      .uses.point_sampler = true, .point_sampler = { .start = 120, .count = 4 },
+      .native_image_mask = BITFIELD_BIT(1),
+   } };
+   const uint32_t cb0[] = { 1, 2, 3, 4 };
+   const uint32_t bank_ssbo[12] = { [8] = 0x1040, 0x10, 48, 0 };
+   uint32_t bank_texture[40] = { 0 }, point[4], bank_image[24] = { 0 };
+   powervr_fill_image_record(bank_texture + 12, &view);
+   powervr_fill_sampler_record(bank_texture + 24, &sampler);
+   powervr_pack_point_sampler(point);
+   const mesa_shader_stage stages[] = { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT,
+                                       MESA_SHADER_COMPUTE };
+   for (unsigned s = 0; s < ARRAY_SIZE(stages); s++) {
+      const mesa_shader_stage stage = stages[s];
+      const bool inline_cb0 = stage == MESA_SHADER_FRAGMENT;
+      struct powervr_stage_state *st = &ctx.stage[stage];
+      st->const_bufs[0] = (struct pipe_constant_buffer){
+         .buffer = inline_cb0 ? NULL : &buf.base,
+         .user_buffer = inline_cb0 ? cb0 : NULL,
+         .buffer_size = inline_cb0 ? 8 : 32, .buffer_offset = inline_cb0 ? 4 : 16,
+      };
+      st->const_bufs[3] = (struct pipe_constant_buffer){
+         .buffer = &buf.base, .buffer_size = 64, .buffer_offset = 32,
+      };
+      st->shader_buffers[1] = (struct pipe_shader_buffer){
+         .buffer = &buf.base, .buffer_size = 48, .buffer_offset = 64,
+      };
+      st->shader_buffer_writable_mask = BITFIELD_BIT(1);
+      st->images[0] = st->images[1] = (struct pipe_image_view){
+         .resource = &tex.base, .format = tex.base.format, .access = PIPE_IMAGE_ACCESS_WRITE,
+      };
+      CHECK(powervr_pack_image_record(bank_image + 12, &st->images[1], &dev));
+      uint32_t bank_ubo[4 + POWERVR_EXPLICIT_UBO_COUNT * 4] = { [12] = 0x1020, 0x10, 64, 0 };
+      if (inline_cb0) {
+         bank_ubo[0] = 2;
+         bank_ubo[1] = 3;
+      } else {
+         bank_ubo[0] = 0x1010;
+         bank_ubo[1] = 0x10;
+         bank_ubo[2] = 32;
+      }
+      const uint32_t *words[] = { bank_ubo, bank_ssbo, bank_texture, point, bank_image };
+      const unsigned order[2][5] = { { 0, 2, 3, 1, 4 }, { 0, 1, 2, 3, 4 } };
+      const unsigned start[] = { 8, 64, 80, 120, 128 };
+      const unsigned count[] = { ARRAY_SIZE(bank_ubo), 12, 40, 4, 24 };
+      struct pdsc_descriptor_arguments args = { 0 };
+      unsigned n = 0, expected_addr = 4096;
+      cursor = expected_addr;
+      memset(arena + cursor, 0xa5, 1024);
+      struct powervr_batch batch = { .ctx = &ctx };
+      powervr_batch_refs_init(&batch);
+      CHECK(powervr_emit_stage_banks(&batch, &data, stage, inline_cb0, &args, &n));
+      CHECK(n == 5 && bo_refs == 1 && batch.non_pbe_write);
+      for (unsigned i = 0; i < n; i++) {
+         const unsigned bank = order[stage == MESA_SHADER_COMPUTE][i];
+         expected_addr = align(expected_addr, 16);
+         CHECK(args.buffer[i].start == start[bank] && args.buffer[i].count == count[bank]);
+         CHECK(args.buffer[i].addr == expected_addr);
+         CHECK(!memcmp(arena + expected_addr, words[bank], count[bank] * 4));
+         expected_addr += count[bank] * 4;
+      }
+      CHECK(cursor == expected_addr);
+      powervr_batch_refs_fini(&batch);
+      CHECK(!bo_refs && buf.base.reference.count == 1 && tex.base.reference.count == 1);
+   }
+}
+
 static struct powervr_batch *
 accept_mock_batch(struct powervr_context *ctx)
 {
@@ -821,6 +930,8 @@ int main(void)
 
    CHECK(!pvr_device_info_init(&dev, PVR_BVNC_PACK(22, 87, 104, 18)));
    test_sparse_full_clear(&screen);
+   test_stage_banks(&screen);
+   uploads = 0;
    simple_mtx_init(&screen.program_lock, mtx_plain);
    simple_mtx_init(&screen.writer_lock, mtx_plain);
    list_inithead(&screen.writers);

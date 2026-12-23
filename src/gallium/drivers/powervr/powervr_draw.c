@@ -84,8 +84,7 @@ powervr_upload_user_data(struct powervr_context *ctx,
                          const void *data,
                          unsigned size,
                          unsigned alignment,
-                         pvr_dev_addr_t *addr_out,
-                         struct pipe_resource **buf_out)
+                         pvr_dev_addr_t *addr_out)
 {
    struct pipe_resource *buf = NULL, *releasebuf = NULL;
    unsigned offset;
@@ -110,38 +109,65 @@ powervr_upload_user_data(struct powervr_context *ctx,
       return false;
    }
    memcpy(ptr, data, size);
-   pipe_resource_reference(buf_out, buf);
    *addr_out = PVR_DEV_ADDR_OFFSET(powervr_resource(buf)->dev_addr, offset);
    pipe_resource_reference(&releasebuf, NULL);
 
    return true;
 }
 
-/* Upload the image/sampler records of descriptor set 2 and the internal point
- * sampler, appending their DMA entries to the descriptor program arguments.
- */
-bool
-powervr_emit_texture_state(struct powervr_batch *batch,
-                           pco_data *data,
-                           mesa_shader_stage stage,
-                           struct pdsc_descriptor_arguments *args,
-                           unsigned *buffer)
+/* Append a checked DMA span to the private descriptor arguments. */
+static bool
+powervr_emit_desc_buffer(struct pdsc_descriptor_arguments *args,
+                         unsigned *buffer,
+                         uint32_t start,
+                         uint32_t count,
+                         uint64_t addr)
+{
+   if (!count)
+      return true;
+   if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
+      return false;
+
+   args->buffer[*buffer].start = start;
+   args->buffer[*buffer].count = count;
+   args->buffer[*buffer].addr = addr;
+   (*buffer)++;
+   return true;
+}
+
+static uint32_t *
+powervr_upload_desc_bank(struct powervr_batch *batch, pco_range range,
+                          struct pdsc_descriptor_arguments *args,
+                          unsigned *buffer)
+{
+   struct powervr_pool_alloc alloc;
+   const unsigned bytes = range.count * sizeof(uint32_t);
+   uint32_t *map = powervr_batch_upload(batch, &batch->ctx->screen->general_pool,
+                                        bytes, 16, &alloc);
+   if (!map || !powervr_emit_desc_buffer(args, buffer, range.start, range.count,
+                                         alloc.dev_addr.addr))
+      return NULL;
+
+   /* Sparse or unbound records must not expose stale upload memory. */
+   memset(map, 0, bytes);
+   return map;
+}
+
+/* The internal point sampler follows set 2 in both graphics and compute. */
+static bool
+powervr_emit_texture_bank(struct powervr_batch *batch,
+                          const pco_common_data *common,
+                          mesa_shader_stage stage,
+                          struct pdsc_descriptor_arguments *args,
+                          unsigned *buffer)
 {
    struct powervr_context *ctx = batch->ctx;
-   pco_descriptor_set_data *set = &data->common.desc_sets[2];
+   const pco_descriptor_set_data *set = &common->desc_sets[2];
 
    if (set->used && set->range.count) {
-      struct powervr_pool_alloc alloc;
-      const unsigned dwords = set->range.count;
-      uint32_t *map = powervr_batch_upload(batch,
-                                           &ctx->screen->general_pool,
-                                           dwords * sizeof(uint32_t),
-                                           16,
-                                           &alloc);
+      uint32_t *map = powervr_upload_desc_bank(batch, set->range, args, buffer);
       if (!map)
          return false;
-
-      memset(map, 0, dwords * sizeof(uint32_t));
 
       for (unsigned i = 0; i < POWERVR_MAX_TEXTURE_UNITS; i++) {
          struct powervr_sampler_view *view;
@@ -180,38 +206,18 @@ powervr_emit_texture_state(struct powervr_batch *batch,
                   set->range.start;
          powervr_fill_sampler_record(map + offset, sampler);
       }
-
-      if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
-         return false;
-      args->buffer[*buffer].start = set->range.start;
-      args->buffer[*buffer].count = set->range.count;
-      args->buffer[*buffer].addr = alloc.dev_addr.addr;
-      (*buffer)++;
    }
 
-   if (data->common.uses.point_sampler) {
-      uint32_t point_words[ROGUE_NUM_TEXSTATE_DWORDS];
+   if (common->uses.point_sampler) {
       struct powervr_pool_alloc alloc;
-      void *map;
-
-      powervr_pack_point_sampler(point_words);
-
-      map = powervr_batch_upload(batch,
-                                 &ctx->screen->general_pool,
-                                 sizeof(point_words),
-                                 16,
-                                 &alloc);
-      if (!map)
+      uint32_t *map = powervr_batch_upload(batch, &ctx->screen->general_pool,
+                                          ROGUE_NUM_TEXSTATE_DWORDS * 4, 16,
+                                          &alloc);
+      if (!map || !powervr_emit_desc_buffer(args, buffer, common->point_sampler.start,
+                                            common->point_sampler.count,
+                                            alloc.dev_addr.addr))
          return false;
-
-      memcpy(map, point_words, sizeof(point_words));
-
-      if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
-         return false;
-      args->buffer[*buffer].start = data->common.point_sampler.start;
-      args->buffer[*buffer].count = data->common.point_sampler.count;
-      args->buffer[*buffer].addr = alloc.dev_addr.addr;
-      (*buffer)++;
+      powervr_pack_point_sampler(map);
    }
 
    return true;
@@ -249,19 +255,15 @@ powervr_constant_buffer_addr(struct powervr_context *ctx,
       return false;
 
    if (cb->user_buffer) {
-      struct pipe_resource *upload = NULL;
       const uint8_t *data;
-      pvr_dev_addr_t addr;
 
       if (!powervr_user_cb_ptr(cb, &data))
          return false;
 
       if (!powervr_upload_user_data(ctx, batch, data, cb->buffer_size, 16,
-                                    &addr, &upload))
+                                    addr_out))
          return false;
 
-      pipe_resource_reference(&upload, NULL);
-      *addr_out = addr;
       *resource_size_out = cb->buffer_size;
       return true;
    }
@@ -281,46 +283,18 @@ powervr_constant_buffer_addr(struct powervr_context *ctx,
    return true;
 }
 
-/* Append one descriptor DMA span. The descriptor program has a fixed number
- * of DOUTD entries; every append is bounds-checked so a larger bank can never
- * run into the following argument fields.
- */
 static bool
-powervr_emit_desc_buffer(struct pdsc_descriptor_arguments *args,
-                         unsigned *buffer,
-                         uint32_t start,
-                         uint32_t count,
-                         uint64_t addr)
+powervr_put_cb_record(struct powervr_batch *batch,
+                      const struct pipe_constant_buffer *cb, uint32_t *record)
 {
-   if (!count)
-      return true;
+   pvr_dev_addr_t addr;
+   uint64_t size;
 
-   if (*buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS) {
-      assert(!"descriptor DMA span overflow");
-      return false;
-   }
-
-   args->buffer[*buffer].start = start;
-   args->buffer[*buffer].count = count;
-   args->buffer[*buffer].addr = addr;
-   (*buffer)++;
-
-   return true;
-}
-
-static pco_data *
-powervr_stage_data(struct powervr_variant *variant, mesa_shader_stage stage)
-{
-   switch (stage) {
-   case MESA_SHADER_VERTEX:
-      return &variant->vs_data;
-   case MESA_SHADER_FRAGMENT:
-      return &variant->fs_data;
-   case MESA_SHADER_COMPUTE:
-      return &variant->cs_data;
-   default:
-      UNREACHABLE("unsupported shader stage");
-   }
+   return (!cb->buffer && !cb->user_buffer) ||
+          (powervr_constant_buffer_addr(batch->ctx, batch, cb, &addr, &size) &&
+           powervr_pack_cb_address_record(record, addr, size,
+                                          cb->buffer ? cb->buffer_offset : 0,
+                                          cb->buffer_size));
 }
 
 /* Upload the set-0 register bank: the ordinary UBO0 (inline data or one
@@ -328,60 +302,30 @@ powervr_stage_data(struct powervr_variant *variant, mesa_shader_stage stage)
  * stride. A single DMA span copies the whole set range in shared-register
  * order. Explicit records are {addr_lo, addr_hi, size_B, dyn_offset_B}.
  */
-bool
-powervr_emit_desc_set0(struct powervr_batch *batch,
-                       struct powervr_variant *variant,
-                       mesa_shader_stage stage,
-                       bool inline_ubo,
-                       struct pdsc_descriptor_arguments *args,
-                       unsigned *buffer)
+static bool
+powervr_emit_ubo_bank(struct powervr_batch *batch,
+                       const pco_descriptor_set_data *set,
+                       const struct pipe_constant_buffer *cbs, bool inline_ubo,
+                       struct pdsc_descriptor_arguments *args, unsigned *buffer)
 {
-   struct powervr_context *ctx = batch->ctx;
-   struct powervr_screen *screen = ctx->screen;
-   pco_descriptor_set_data *set =
-      &powervr_stage_data(variant, stage)->common.desc_sets[0];
-   struct pipe_constant_buffer *cbs = ctx->stage[stage].const_bufs;
-   struct powervr_pool_alloc alloc;
-   uint32_t *map;
-   unsigned pos = 0;
-
    if (!set->used || !set->range.count)
       return true;
 
-   map = powervr_batch_upload(batch, &screen->general_pool,
-                              set->range.count * 4, 16, &alloc);
+   uint32_t *map = powervr_upload_desc_bank(batch, set->range, args, buffer);
    if (!map)
       return false;
 
-   /* Unbound records must never hand the shader an uninitialized address. */
-   memset(map, 0, set->range.count * 4);
+   unsigned pos = 0;
 
    if (set->bindings[0].range.count) {
       const struct pipe_constant_buffer *cb = &cbs[0];
       const unsigned count = set->bindings[0].range.count;
 
       if (!inline_ubo) {
-         if (cb->buffer || cb->user_buffer) {
-            pvr_dev_addr_t va;
-            uint64_t resource_size;
-            uint64_t record_offset = 0;
-
-            /* Native CB0 is 4096 bytes on every stage. */
-            if (cb->buffer_size > 4096)
-               return false;
-
-            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va,
-                                              &resource_size))
-               return false;
-
-            if (cb->buffer)
-               record_offset = cb->buffer_offset;
-
-            if (!powervr_pack_cb_address_record(&map[0], va, resource_size,
-                                                record_offset,
-                                                cb->buffer_size))
-               return false;
-         }
+         /* Native CB0 is 4096 bytes on every stage. */
+         if (((cb->buffer || cb->user_buffer) && cb->buffer_size > 4096) ||
+             !powervr_put_cb_record(batch, cb, map))
+            return false;
       } else if (cb->user_buffer || cb->buffer) {
          /* Inline mode is user data only: a resource-backed CB0 always takes
           * the address record. Reject an ambiguous dual-source binding.
@@ -406,34 +350,14 @@ powervr_emit_desc_set0(struct powervr_batch *batch,
       assert(set->bindings[1].range.count == POWERVR_EXPLICIT_UBO_COUNT * 4);
 
       for (unsigned i = 0; i < POWERVR_EXPLICIT_UBO_COUNT; i++) {
-         const struct pipe_constant_buffer *cb = &cbs[1 + i];
-
-         if (cb->buffer || cb->user_buffer) {
-            pvr_dev_addr_t va;
-            uint64_t resource_size;
-            uint64_t record_offset = 0;
-
-            if (!powervr_constant_buffer_addr(ctx, batch, cb, &va,
-                                              &resource_size))
-               return false;
-
-            if (cb->buffer)
-               record_offset = cb->buffer_offset;
-
-            if (!powervr_pack_cb_address_record(&map[pos], va, resource_size,
-                                                record_offset,
-                                                cb->buffer_size))
-               return false;
-         }
-
+         if (!powervr_put_cb_record(batch, &cbs[1 + i], &map[pos]))
+            return false;
          pos += 4;
       }
    }
 
    assert(pos == set->range.count);
-
-   return powervr_emit_desc_buffer(args, buffer, set->range.start,
-                                   set->range.count, alloc.dev_addr.addr);
+   return true;
 }
 
 /* Upload the set-1 register bank of SSBO and atomic-counter records. Each
@@ -441,34 +365,19 @@ powervr_emit_desc_set0(struct powervr_batch *batch,
  * folded into the address exactly once and the shader-side byte offset stays
  * in the intrinsic.
  */
-bool
-powervr_emit_desc_set1(struct powervr_batch *batch,
-                       struct powervr_variant *variant,
-                       mesa_shader_stage stage,
-                       struct pdsc_descriptor_arguments *args,
-                       unsigned *buffer)
+static bool
+powervr_emit_ssbo_bank(struct powervr_batch *batch,
+                        const pco_descriptor_set_data *set,
+                        const struct powervr_stage_state *st,
+                        struct pdsc_descriptor_arguments *args, unsigned *buffer)
 {
-   struct powervr_context *ctx = batch->ctx;
-   struct powervr_screen *screen = ctx->screen;
-   pco_descriptor_set_data *set =
-      &powervr_stage_data(variant, stage)->common.desc_sets[1];
-   struct powervr_stage_state *st = &ctx->stage[stage];
-   struct powervr_pool_alloc alloc;
-   uint32_t *map;
    unsigned base;
-
    if (!set->used || !set->range.count)
       return true;
 
-   map = powervr_batch_upload(batch,
-                              &screen->general_pool,
-                              set->range.count * 4,
-                              16,
-                              &alloc);
+   uint32_t *map = powervr_upload_desc_bank(batch, set->range, args, buffer);
    if (!map)
       return false;
-
-   memset(map, 0, set->range.count * 4);
 
    /* Only the bank the program actually allocated may be written: visiting
     * every bound slot would run past the compact range into other live pool
@@ -500,46 +409,29 @@ powervr_emit_desc_set1(struct powervr_batch *batch,
       map[base + 4 * i + 3] = 0;
 
       const bool write = st->shader_buffer_writable_mask & BITFIELD_BIT(i);
-      if (!powervr_batch_add_resource(batch, sb->buffer) ||
-          !powervr_batch_add_bo(batch, res->bo, write))
+      if (!powervr_batch_add_resource_access(batch, sb->buffer, write))
          return false;
       batch->non_pbe_write |= write;
    }
 
-   return powervr_emit_desc_buffer(args, buffer, set->range.start,
-                                   set->range.count, alloc.dev_addr.addr);
+   return true;
 }
 
 /* Upload the set-3 register bank of storage-image records. */
-bool
-powervr_emit_desc_set3(struct powervr_batch *batch,
-                       struct powervr_variant *variant,
-                       mesa_shader_stage stage,
-                       struct pdsc_descriptor_arguments *args,
-                       unsigned *buffer)
+static bool
+powervr_emit_image_bank(struct powervr_batch *batch,
+                         const pco_common_data *common,
+                         const struct powervr_stage_state *st,
+                         struct pdsc_descriptor_arguments *args, unsigned *buffer)
 {
-   struct powervr_context *ctx = batch->ctx;
-   struct powervr_screen *screen = ctx->screen;
-   const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
-   const pco_common_data *common = &powervr_stage_data(variant, stage)->common;
    const pco_descriptor_set_data *set = &common->desc_sets[3];
-   struct powervr_stage_state *st = &ctx->stage[stage];
-   struct powervr_pool_alloc alloc;
-   uint32_t *map;
    unsigned base;
-
    if (!set->used || !set->range.count)
       return true;
 
-   map = powervr_batch_upload(batch,
-                              &screen->general_pool,
-                              set->range.count * 4,
-                              16,
-                              &alloc);
+   uint32_t *map = powervr_upload_desc_bank(batch, set->range, args, buffer);
    if (!map)
       return false;
-
-   memset(map, 0, set->range.count * 4);
 
    /* Bound the walk to the allocated image bank; one record is 12 dwords. */
    if (set->bindings[0].range.start < set->range.start)
@@ -550,10 +442,10 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
       return false;
 
    const unsigned bank_slots = (set->range.count - base) / 12;
+   const struct pvr_device_info *dev_info = pvr_drm_info(batch->ctx->screen->drm);
 
    for (unsigned i = 0; i < MIN2(POWERVR_MAX_SHADER_IMAGES, bank_slots); i++) {
       const struct pipe_image_view *iv = &st->images[i];
-      struct powervr_resource *res;
 
       /* A sparse bank can include stale bindings below the highest unit. */
       if (!(common->native_image_mask & BITFIELD_BIT(i)) || !iv->resource)
@@ -562,16 +454,33 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
       if (!powervr_pack_image_record(map + base + 12 * i, iv, dev_info))
          return false;
 
-      res = powervr_resource(iv->resource);
       const bool write = iv->access & PIPE_IMAGE_ACCESS_WRITE;
-      if (!powervr_batch_add_resource(batch, iv->resource) ||
-          !powervr_batch_add_bo(batch, res->bo, write))
+      if (!powervr_batch_add_resource_access(batch, iv->resource, write))
          return false;
       batch->non_pbe_write |= write;
    }
 
-   return powervr_emit_desc_buffer(args, buffer, set->range.start,
-                                   set->range.count, alloc.dev_addr.addr);
+   return true;
+}
+
+bool
+powervr_emit_stage_banks(struct powervr_batch *batch, const pco_data *data,
+                         mesa_shader_stage stage, bool inline_ubo,
+                         struct pdsc_descriptor_arguments *args, unsigned *buffer)
+{
+   const pco_common_data *common = &data->common;
+   const struct powervr_stage_state *st = &batch->ctx->stage[stage];
+   const bool compute = stage == MESA_SHADER_COMPUTE;
+
+   /* Keep the established DMA issue order: graphics 0/2/1/3, CDM 0/1/2/3. */
+   return powervr_emit_ubo_bank(batch, &common->desc_sets[0], st->const_bufs,
+                                inline_ubo, args, buffer) &&
+          (!compute || powervr_emit_ssbo_bank(batch, &common->desc_sets[1], st,
+                                              args, buffer)) &&
+          powervr_emit_texture_bank(batch, common, stage, args, buffer) &&
+          (compute || powervr_emit_ssbo_bank(batch, &common->desc_sets[1], st,
+                                             args, buffer)) &&
+          powervr_emit_image_bank(batch, common, st, args, buffer);
 }
 
 bool
@@ -887,13 +796,9 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
 
       const struct pipe_vertex_buffer *vb = &ctx->vbufs[i];
       const uint8_t *data = vb->buffer.user;
-      struct pipe_resource *upload = NULL;
       if (!powervr_upload_user_data(ctx, batch, data + vb->buffer_offset,
-                                    upload_sizes[i], 4, &bindings[i].addr,
-                                    &upload))
+                                    upload_sizes[i], 4, &bindings[i].addr))
          return false;
-      /* The batch retains the upload, never the client pointer. */
-      pipe_resource_reference(&upload, NULL);
       bindings[i].bound = true;
    }
 
@@ -985,18 +890,8 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
                                    0, &descriptor, &p))
       return false;
 
-   if (!powervr_emit_desc_set0(batch, variant, MESA_SHADER_VERTEX,
-                                variant->key.vs_ubo_inline, &args, &buffer))
-      return false;
-
-   if (!powervr_emit_texture_state(batch, vs_data, MESA_SHADER_VERTEX,
-                                    &args, &buffer))
-      return false;
-
-   if (!powervr_emit_desc_set1(batch, variant, MESA_SHADER_VERTEX,
-                                &args, &buffer) ||
-       !powervr_emit_desc_set3(batch, variant, MESA_SHADER_VERTEX,
-                                &args, &buffer))
+   if (!powervr_emit_stage_banks(batch, vs_data, MESA_SHADER_VERTEX,
+                                 variant->key.vs_ubo_inline, &args, &buffer))
       return false;
 
    args.sec_shader_addr = 0;
@@ -1242,23 +1137,9 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          }
       }
 
-      if (!powervr_emit_desc_set0(batch, variant, MESA_SHADER_FRAGMENT,
-                                   variant->key.fs_ubo_inline,
-                                   &args, &buffer)) {
+      if (!powervr_emit_stage_banks(batch, fs_data, MESA_SHADER_FRAGMENT,
+                                    variant->key.fs_ubo_inline, &args, &buffer))
          return false;
-      }
-
-      if (!powervr_emit_texture_state(batch, fs_data, MESA_SHADER_FRAGMENT,
-                                       &args, &buffer)) {
-         return false;
-      }
-
-      if (!powervr_emit_desc_set1(batch, variant, MESA_SHADER_FRAGMENT,
-                                   &args, &buffer) ||
-          !powervr_emit_desc_set3(batch, variant, MESA_SHADER_FRAGMENT,
-                                   &args, &buffer)) {
-         return false;
-      }
 
       /* Blend constants: pack only the components the lowered shader reads,
        * in the canonical ascending order used by PCO's offset computation.
@@ -1842,15 +1723,13 @@ powervr_prepare_index(struct powervr_batch *batch,
    const uint64_t size = (uint64_t)params->index.index_count * info->index_size;
    const uint64_t offset = (uint64_t)params->index.first_index * info->index_size;
    if (info->has_user_indices) {
-      struct pipe_resource *upload = NULL;
       if (!info->index.user || size > INT32_MAX || offset > SIZE_MAX - size ||
           (uintptr_t)info->index.user > UINTPTR_MAX - (offset + size) ||
           !powervr_upload_user_data(batch->ctx, batch,
                                     (const uint8_t *)info->index.user + offset,
                                     size, info->index_size,
-                                    &params->index.index_addr, &upload))
+                                    &params->index.index_addr))
          return false;
-      pipe_resource_reference(&upload, NULL);
    } else {
       struct pipe_resource *ib = info->index.resource;
       if (!ib || offset + size > ib->width0 ||

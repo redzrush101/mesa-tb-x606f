@@ -278,15 +278,15 @@ powervr_batch_ref_set_add(struct powervr_batch_ref_set *set,
    return true;
 }
 
-bool powervr_batch_add_resource(struct powervr_batch *batch,
-                                struct pipe_resource *res)
+bool powervr_batch_add_resource_access(struct powervr_batch *batch,
+                                       struct pipe_resource *res, bool write)
 {
    struct pipe_resource *ref = NULL;
    uintptr_t index;
 
    /* Reserve both pins before publishing a resource dedup hit. */
    if (!res || !powervr_reserve(&batch->resources, sizeof(ref)) ||
-       !powervr_batch_add_bo(batch, powervr_resource(res)->bo, false))
+       !powervr_batch_add_bo(batch, powervr_resource(res)->bo, write))
       return false;
 
    if (!powervr_batch_ref_set_add(&batch->resource_set, res, &index))
