@@ -906,6 +906,31 @@ test_layout(void)
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 2, 0), 32);
    CHECK_EQ(powervr_layout_element_offset(&layout, 0, 0, 0, 0, 2), 16);
 
+   /* 3x7 -> 1x3 -> 1x1: keep the original padded footprints but use
+    * consecutive texels on the live axis. Verify both copy directions.
+    */
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 1,
+                             2, true, 4096, 1));
+   CHECK_EQ(layout.level[1].offset, 128);
+   CHECK_EQ(layout.level[2].offset, 160);
+   CHECK_EQ(layout.total_size, 168);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 0, 2), 136);
+   const uint8_t rows[3][4] = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 } };
+   uint8_t texels[168] = { 0 }, readback[3][4];
+   powervr_layout_copy_in(&layout, texels, 1, 0, 0, 0, 0, 1, 3, 1,
+                          rows, sizeof(rows[0]), sizeof(rows));
+   CHECK(!memcmp(texels + 128, rows, sizeof(rows)));
+   CHECK_EQ(texels[144], 0);
+   powervr_layout_copy_out(&layout, texels, 1, 0, 0, 0, 0, 1, 3, 1,
+                           readback, sizeof(readback[0]), sizeof(readback));
+   CHECK(!memcmp(readback, rows, sizeof(rows)));
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 3, 1, 1,
+                             2, true, 4096, 1));
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 2, 0), 136);
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 2,
+                             2, true, 4096, 1));
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 0, 2), 144);
+
    /* A cube face holds a full chain and faces are page aligned. */
    CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6,
                              3, true, 4096, 1));
