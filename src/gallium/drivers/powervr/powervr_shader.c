@@ -13,10 +13,14 @@
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
+
+#include "common/pvr_device_info.h"
 
 #include "powervr_context.h"
 #include "powervr_disk_cache.h"
 #include "powervr_format.h"
+#include "powervr_sampler.h"
 #include "powervr_screen.h"
 #include "powervr_state.h"
 
@@ -25,6 +29,63 @@
  * plain read-modify-write. Serials are never reused.
  */
 static uint_least64_t powervr_shader_serial;
+
+DEBUG_GET_ONCE_BOOL_OPTION(fs_tex_proof, "POWERVR_FS_TEX_PROOF", false)
+
+static uint32_t
+powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
+{
+   if (nir->info.internal || !debug_get_option_fs_tex_proof())
+      return 0;
+
+   const struct pvr_device_info *dev = pvr_drm_info(ctx->screen->drm);
+   if (pvr_get_packed_bvnc(dev) != PVR_BVNC_PACK(22, 87, 104, 18))
+      return 0;
+
+   uint32_t mask = 0;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op == nir_texop_tex && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                !tex->is_array && !tex->is_shadow &&
+                !tex->texture_non_uniform && !tex->sampler_non_uniform &&
+                tex->num_srcs == 1 && tex->src[0].src_type == nir_tex_src_coord &&
+                tex->texture_index < POWERVR_MAX_TEXTURE_UNITS &&
+                tex->texture_index == tex->sampler_index &&
+                (pco_tex_possible_fixups(tex, dev) & PCO_TEX_FIXUP_FILTERED))
+               mask |= BITFIELD_BIT(tex->texture_index);
+         }
+      }
+   }
+   return mask;
+}
+
+static bool
+powervr_can_skip_filtered(const struct powervr_context *ctx, uint32_t units)
+{
+   if (!units || ctx->internal_draw)
+      return false;
+
+   u_foreach_bit (i, units) {
+      const struct pipe_sampler_view *pv = ctx->sampler_views[MESA_SHADER_FRAGMENT][i];
+      const struct powervr_sampler_state *s = ctx->sampler_states[MESA_SHADER_FRAGMENT][i];
+      if (!pv || pv == ctx->dummy_view || !pv->texture ||
+          pv->target != PIPE_TEXTURE_2D || pv->texture->target != PIPE_TEXTURE_2D ||
+          pv->format != pv->texture->format || pv->texture->nr_samples > 1 ||
+          pv->texture->nr_storage_samples > 1 || !s ||
+          s == ctx->dummy_sampler_state || s->base.compare_mode != PIPE_TEX_COMPARE_NONE)
+         return false;
+
+      const struct powervr_sampler_view *v = (const struct powervr_sampler_view *)pv;
+      if (v->meta[PCO_IMAGE_META_PCK_INFO] & s->meta[PCO_SAMPLER_META_COMPARE_OP] &
+          PCO_GE8320_TEX_FIXUP)
+         return false;
+   }
+   return true;
+}
 
 static void *
 powervr_create_shader_state(struct pipe_context *pctx,
@@ -51,6 +112,8 @@ powervr_create_shader_state(struct pipe_context *pctx,
       return NULL;
    }
 
+   if (stage == MESA_SHADER_FRAGMENT)
+      shader->filtered_units = powervr_filtered_units(powervr_context(pctx), shader->nir);
    powervr_shader_digest(powervr_context(pctx)->screen, shader);
    return shader;
 }
@@ -172,6 +235,7 @@ powervr_variant_key_init(struct powervr_context *ctx,
    key->fs_serial = fs ? p_atomic_read(&fs->serial) : 0;
    key->clip_halfz = clip_halfz;
    key->perf_options = pco_ctx_perf_options(ctx->screen->pco);
+   key->fs_skip_filtered = fs && powervr_can_skip_filtered(ctx, fs->filtered_units);
 
    /* Match the Gallium color buffer span, holes included: the variant's
     * outputs and blend state are indexed by Gallium slot.
@@ -358,7 +422,12 @@ powervr_variant_get(struct powervr_context *ctx,
 
    powervr_variant_key_init(ctx, vs, fs, clip_halfz, &key);
 
-   return powervr_variant_lookup(ctx, vs, fs, NULL, &key);
+   struct powervr_variant *variant = powervr_variant_lookup(ctx, vs, fs, NULL, &key);
+   if (!variant && key.fs_skip_filtered) {
+      key.fs_skip_filtered = false;
+      variant = powervr_variant_lookup(ctx, vs, fs, NULL, &key);
+   }
+   return variant;
 }
 
 struct powervr_variant *

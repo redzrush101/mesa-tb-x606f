@@ -20,7 +20,7 @@
 #endif
 #include "winsys/pvr_drm.h"
 
-#define KEY_SCHEMA 1u
+#define KEY_SCHEMA 2u
 #define WIRE_VERSION 1u
 #define LINK_ABI 1u
 #define MAX_BLOB (4u << 20)
@@ -309,6 +309,7 @@ key_stream(struct wire *w, struct powervr_screen *screen, const struct powervr_l
    }
    CONST(k->clip_halfz);
    CONST(k->fs_meta);
+   CONST(k->fs_skip_filtered);
    CONST(k->logicop_enable);
    CONST(k->logicop_func);
    CONST(k->vs_has_ubo); CONST(k->vs_ubo_inline); CONST(k->vs_ubo_size);

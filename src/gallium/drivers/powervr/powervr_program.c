@@ -720,6 +720,23 @@ powervr_blend_options(pco_fs_data *fs, const struct powervr_variant_key *key)
    fs->blend_opts.logicop_func = key->logicop_func;
 }
 
+static bool
+powervr_skip_filtered(void *opaque, struct pco_tex_ref image,
+                      struct pco_tex_ref sampler, unsigned fixup)
+{
+   const struct powervr_shader_state *fs = opaque;
+
+   /* The proof is of this exact descriptor pair, regardless of which
+    * filtered opcode uses it. No other fixup is covered by this bit.
+    */
+   return fixup == PCO_TEX_FIXUP_FILTERED &&
+          image.set == 2 && sampler.set == 2 &&
+          image.binding < POWERVR_MAX_TEXTURE_UNITS &&
+          sampler.binding == POWERVR_MAX_TEXTURE_UNITS + image.binding &&
+          image.element == 0 && sampler.element == 0 &&
+          (fs->filtered_units & BITFIELD_BIT(image.binding));
+}
+
 struct powervr_artifact *
 powervr_compile_artifact(struct powervr_screen *screen,
                          const struct powervr_link *link)
@@ -778,6 +795,8 @@ powervr_compile_artifact(struct powervr_screen *screen,
          .is_vulkan = false,
          .lower_resources = powervr_lower_nir_resources,
          .resource_data = &lower[i],
+         .skip_fixup = i == 1 && key->fs_skip_filtered ? powervr_skip_filtered : NULL,
+         .fixup_data = link->stages[i],
       };
       if (nir[i] && !pco_lower_nir_with_abi(screen->pco, nir[i], &a->data[i], &opts))
          goto fail;

@@ -29,6 +29,7 @@
 #include "powervr_job.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
+#include "powervr_shader.h"
 #include "powervr_state.h"
 
 #define __pvr_address_type pvr_dev_addr_t
@@ -845,6 +846,14 @@ powervr_create_sampler_state(struct pipe_context *pctx,
 }
 
 static void
+powervr_sampler_binding_dirty(struct powervr_context *ctx, mesa_shader_stage stage)
+{
+   powervr_dirty_descriptor(ctx, stage);
+   if (stage == MESA_SHADER_FRAGMENT && ctx->fs && ctx->fs->filtered_units)
+      powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
+}
+
+static void
 powervr_bind_sampler_states(struct pipe_context *pctx,
                             mesa_shader_stage shader,
                             unsigned start_slot,
@@ -854,9 +863,9 @@ powervr_bind_sampler_states(struct pipe_context *pctx,
    struct powervr_context *ctx = powervr_context(pctx);
 
    for (unsigned i = 0; i < num_samplers; i++)
-      ctx->sampler_states[shader][start_slot + i] = samplers[i];
+      ctx->sampler_states[shader][start_slot + i] = samplers ? samplers[i] : NULL;
 
-   powervr_dirty_descriptor(ctx, shader);
+   powervr_sampler_binding_dirty(ctx, shader);
 }
 
 static void
@@ -921,7 +930,7 @@ powervr_set_sampler_views(struct pipe_context *pctx,
                                   NULL);
    }
 
-   powervr_dirty_descriptor(ctx, shader);
+   powervr_sampler_binding_dirty(ctx, shader);
 }
 
 void powervr_sampler_init(struct pipe_context *pctx)

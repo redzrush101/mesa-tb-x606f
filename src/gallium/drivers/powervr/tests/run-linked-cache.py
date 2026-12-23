@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('PCO_', 'MESA_SHADER_CACHE_', 'MESA_DISK_CACHE_',
                                 'MESA_GLSL_CACHE_', 'MESA_FOZ_', 'NIR_'))
-           and k != 'MESA_GLSL_DISABLE_IO_OPT'}
+           and k not in ('MESA_GLSL_DISABLE_IO_OPT', 'POWERVR_FS_TEX_PROOF')}
     env.update(MESA_SHADER_CACHE_DIR=tmp, MESA_SHADER_CACHE_DISABLE='false',
                MESA_DISK_CACHE_SINGLE_FILE='false', MESA_DISK_CACHE_DATABASE='false',
                MESA_DISK_CACHE_MULTI_FILE='true',
@@ -44,3 +44,16 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
         run('warm')
     run('cold', PCO_COISSUE='true')
     run('warm', PCO_COISSUE='true')
+
+    tex = Path(tmp) / 'tex'
+    tex.mkdir()
+    env.update(MESA_SHADER_CACHE_DIR=str(tex), POWERVR_FS_TEX_PROOF='true')
+    proved = run('tex-cold-00')['USC']
+    for bits in ('00', '01', '10'):
+        if run(f'tex-warm-{bits}')['USC'] != proved:
+            sys.exit('Expected the same proven artifact for 00, 01 and 10')
+    generic = run('tex-cold-11')['USC']
+    if generic == proved or run('tex-warm-11')['USC'] != generic:
+        sys.exit('Expected a separate stable generic artifact for 11')
+    if run('tex-warm-off', POWERVR_FS_TEX_PROOF='false')['USC'] != generic:
+        sys.exit('Disabling proof must reuse only the generic artifact')

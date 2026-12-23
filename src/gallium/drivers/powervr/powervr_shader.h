@@ -50,6 +50,7 @@ struct powervr_shader_state {
    mesa_shader_stage stage;
    nir_shader *nir;
    uint64_t serial;
+   uint32_t filtered_units;
    bool digest_valid;
    blake3_hash digest;
 };
@@ -83,6 +84,7 @@ struct powervr_variant_key {
    uint8_t fs_ubo_inline;
    uint8_t cs_ubo_inline;
    uint8_t fs_meta;
+   uint8_t fs_skip_filtered;
    uint8_t logicop_enable;
    uint8_t logicop_func;
 
