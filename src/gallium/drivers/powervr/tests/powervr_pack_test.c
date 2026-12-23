@@ -1575,6 +1575,43 @@ test_layout_external_pitch(void)
 
 /* READ and WRITE are independent DMA-BUF sync directions. */
 static void
+test_copy_zs_row(void)
+{
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
+   };
+   const unsigned masks[] = { PIPE_MASK_Z, PIPE_MASK_S, PIPE_MASK_ZS };
+   uint8_t src[2 * 4 * 8], dst[2 * 8];
+
+   for (unsigned i = 0; i < sizeof(src); i++)
+      src[i] = i;
+
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
+      const unsigned bs = f ? 8 : 4;
+      const unsigned stencil = f ? 4 : 3;
+      for (unsigned samples = 1; samples <= 4; samples *= 2) {
+         for (unsigned m = 0; m < ARRAY_SIZE(masks); m++) {
+            memset(dst, 0xee, sizeof(dst));
+            CHECK(powervr_copy_zs_row(formats[f], masks[m], samples, 2,
+                                      dst, src));
+            for (unsigned i = 0; i < sizeof(dst); i++) {
+               const unsigned byte = i % bs;
+               const bool copy = i < 2 * bs &&
+                  (masks[m] == PIPE_MASK_ZS ||
+                   (masks[m] == PIPE_MASK_Z && byte < stencil) ||
+                   (masks[m] == PIPE_MASK_S && byte == stencil));
+               CHECK_EQ(dst[i], copy ? src[i / bs * samples * bs + byte] : 0xee);
+            }
+         }
+      }
+   }
+
+   CHECK(!powervr_copy_zs_row(PIPE_FORMAT_Z16_UNORM, PIPE_MASK_S, 1, 2,
+                               dst, src));
+   CHECK(!powervr_copy_zs_row(formats[0], PIPE_MASK_RGBA, 1, 2, dst, src));
+}
+
+static void
 test_transfer_sync_flags(void)
 {
    CHECK_EQ(powervr_transfer_sync_flags(0), 0);
@@ -2264,6 +2301,7 @@ int main(void)
    test_layout();
    test_image_records(&info);
    test_layout_external_pitch();
+   test_copy_zs_row();
    test_transfer_sync_flags();
    test_xfb_counts();
    test_bg_load_plan();

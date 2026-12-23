@@ -1208,9 +1208,43 @@ powervr_generate_mipmap(struct pipe_context *pctx,
 /* CPU multisample resolve                                                */
 /* ---------------------------------------------------------------------- */
 
+/* Copy sample zero without converting depth through float. On Rogue the
+ * stencil byte follows the depth bytes in both packed Z/S formats.
+ */
+bool
+powervr_copy_zs_row(enum pipe_format format, unsigned mask,
+                    unsigned samples, unsigned width,
+                    uint8_t *dst, const uint8_t *src)
+{
+   const unsigned aspects = util_format_get_mask(format);
+   const unsigned bs = util_format_get_blocksize(format);
+   unsigned offset = 0, bytes = bs;
+
+   if (!(mask & PIPE_MASK_ZS) || (mask & ~aspects))
+      return false;
+
+   if (mask != aspects) {
+      unsigned depth_bytes;
+      if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+         depth_bytes = 3;
+      else if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         depth_bytes = 4;
+      else
+         return false;
+
+      offset = mask == PIPE_MASK_S ? depth_bytes : 0;
+      bytes = mask == PIPE_MASK_S ? 1 : depth_bytes;
+   }
+
+   for (unsigned x = 0; x < width; x++)
+      memcpy(dst + (uint64_t)x * bs + offset,
+             src + (uint64_t)x * samples * bs + offset, bytes);
+
+   return true;
+}
+
 /* Linear CPU resolve. Average non-integer color unless sample zero was
- * requested. Integer color and full-aspect Z/S use one sample verbatim,
- * with the same sample chosen for both packed aspects.
+ * requested. Integer color and Z/S use one sample verbatim.
  */
 static bool
 powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
@@ -1252,7 +1286,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (dst->nr_samples > 1)
       return false;
 
-   if (samples > 1 &&
+   if ((samples > 1 || zs) &&
        (info->src.box.width <= 0 || info->filter != PIPE_TEX_FILTER_NEAREST ||
         info->alpha_blend || info->swizzle_enable ||
         info->src.format != src->format || info->dst.format != dst->format ||
@@ -1260,10 +1294,10 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
           util_format_is_pure_integer(dst->format)) && src->format != dst->format)))
       return false;
 
-   /* A single-sample flip is still a copy; anything else is left to the
-    * GPU blit.
+   /* Leave unflipped single-sample color to the GPU. Its blitter cannot
+    * write depth or stencil, even for a one-to-one copy.
     */
-   if (samples <= 1 && !flip)
+   if (samples <= 1 && !flip && !zs)
       return false;
 
    if (!sw || info->src.box.height == 0 || info->src.box.depth != 1 ||
@@ -1276,7 +1310,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (info->src.box.z || info->dst.box.z)
       return false;
 
-   if (info->scissor_enable || info->mask != util_format_get_mask(src->format))
+   if (info->scissor_enable || (!zs && info->mask != PIPE_MASK_RGBA))
       return false;
 
    if (src_res->layout.twiddled || dst_res->layout.twiddled)
@@ -1287,9 +1321,11 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
       return false;
 
    if (zs) {
-      if ((samples != 2 && samples != 4) || src->format != dst->format ||
-          src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
-          src_level || dst_level)
+      if ((samples != 1 && samples != 2 && samples != 4) ||
+          src->format != dst->format || src->target != PIPE_TEXTURE_2D ||
+          dst->target != PIPE_TEXTURE_2D || src_level || dst_level ||
+          info->dst_sample || info->num_window_rectangles ||
+          ctx->query.render_cond_query)
          return false;
    } else if (util_format_is_depth_or_stencil(dst->format)) {
       return false;
@@ -1336,8 +1372,12 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
    ordered = true;
 
+   unsigned dst_usage = PIPE_MAP_WRITE;
+   if (zs && info->mask != util_format_get_mask(src->format))
+      dst_usage |= PIPE_MAP_READ;
+
    if (!powervr_cpu_begin(&src_cpu, src_res->bo, PIPE_MAP_READ, ordered) ||
-       !powervr_cpu_begin(&dst_cpu, dst_res->bo, PIPE_MAP_WRITE, ordered))
+       !powervr_cpu_begin(&dst_cpu, dst_res->bo, dst_usage, ordered))
       goto out;
 
    const uint64_t src_row_stride = (uint64_t)src_mip->pitch * samples;
@@ -1355,9 +1395,16 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
                          (uint64_t)(info->dst.box.y + y) * dst_mip->pitch +
                          (uint64_t)info->dst.box.x * bs;
 
+      if (zs) {
+         if (!powervr_copy_zs_row(src->format, info->mask, samples, sw,
+                                  dst_row, src_row))
+            goto out;
+         continue;
+      }
+
       for (unsigned x = 0; x < sw; x++) {
          if (samples > 1 &&
-             (zs || info->sample0_only || util_format_is_pure_integer(src->format))) {
+             (info->sample0_only || util_format_is_pure_integer(src->format))) {
             memcpy(dst_row + (uint64_t)x * bs,
                    src_row + (uint64_t)x * samples * bs, bs);
             continue;
