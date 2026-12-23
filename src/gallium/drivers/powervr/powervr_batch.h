@@ -160,6 +160,7 @@ struct powervr_batch {
     * loaded, indexed by Gallium color buffer slot. */
    uint32_t rt_store_mask;
    uint32_t rt_load_mask;
+   uint32_t clear_dwords;
    uint32_t clear_color[4];
 
    /* ISP scissor table rows (two dwords each), indexed by the scindex of
@@ -214,12 +215,12 @@ void powervr_batch_note_color(struct powervr_batch *batch,
                               uint32_t stores,
                               uint32_t overwrite);
 
-/* Record a full-target color clear. Returns false if the batch already has
- * geometry and the caller must flush first.
+/* Record a full color clear of the only present color attachment. Returns
+ * false if the batch already has geometry and the caller must flush first.
  */
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
-                         enum pipe_format format);
+                         unsigned slot);
 
 /* Seal a nonempty render batch and submit it. On acceptance it moves to
  * submitted; on unproven acceptance it is quarantined instead.

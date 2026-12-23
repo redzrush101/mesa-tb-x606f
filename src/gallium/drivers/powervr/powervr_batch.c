@@ -820,15 +820,18 @@ powervr_batch_note_color(struct powervr_batch *batch,
 
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
-                         enum pipe_format format)
+                         unsigned slot)
 {
    if (batch->has_draws)
       return false;
 
+   assert(batch->fb->nr_present == 1 && batch->fb->att[slot].present);
+   const enum pipe_format format = batch->fb->att[slot].format;
    batch->has_clear = true;
    batch->has_color_writes = true;
-   /* A full-target clear defines RT0 without loading anything. */
-   powervr_batch_note_color(batch, BITFIELD_BIT(0), BITFIELD_BIT(0));
+   batch->clear_dwords = powervr_clear_color_dwords(format);
+   /* The sole attachment uses PIXOUT0 regardless of its Gallium slot. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(slot), BITFIELD_BIT(slot));
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
@@ -1151,9 +1154,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       color = map;
       memcpy(color, batch->clear_color, sizeof(batch->clear_color));
       constants_addr = color_alloc.dev_addr.addr;
-      dwords = powervr_clear_color_dwords(fb->att[0].present
-                                            ? fb->att[0].format
-                                            : PIPE_FORMAT_R8G8B8A8_UNORM);
+      dwords = batch->clear_dwords;
       min_shareds = dwords;
       /* Bit 63 separates clear programs from load programs. */
       key = BITFIELD64_BIT(63) | dwords;

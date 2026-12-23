@@ -364,6 +364,29 @@ test_late_clear(struct powervr_context *ctx, struct powervr_batch *batch)
    ctx->fb->has_zs = false;
 }
 
+static void
+test_sparse_full_clear(struct powervr_screen *screen)
+{
+   struct powervr_framebuffer_state fb = {
+      .base = { .width = 64, .height = 64 },
+      .nr_atts = 2,
+      .nr_present = 1,
+      .att[1] = { .present = true, .format = PIPE_FORMAT_R32G32_FLOAT },
+   };
+   struct powervr_batch batch = { .fb = &fb };
+   struct powervr_context ctx = { .screen = screen, .fb = &fb, .recording = &batch };
+   batch.ctx = &ctx;
+   powervr_draw_init(&ctx.base);
+
+   const union pipe_color_union color = { .f = { 0.25, 0.5 } };
+   ctx.base.clear(&ctx.base, PIPE_CLEAR_COLOR1, 0xf0, 0, NULL, &color, 0, 0);
+   CHECK(batch.has_clear && !batch.has_draws && !batch.vdm.size);
+   CHECK(batch.clear_dwords == 2 && batch.clear_color[0] == fui(0.25f) &&
+         batch.clear_color[1] == fui(0.5f));
+   CHECK(batch.rt_defined_mask == BITFIELD_BIT(1) &&
+         batch.rt_store_mask == BITFIELD_BIT(1) && !batch.rt_load_mask);
+}
+
 static struct powervr_batch *
 accept_mock_batch(struct powervr_context *ctx)
 {
@@ -461,6 +484,7 @@ int main(void)
       draws[i] = (struct pipe_draw_start_count_bias){ .count = 3 };
 
    CHECK(!pvr_device_info_init(&dev, PVR_BVNC_PACK(22, 87, 104, 18)));
+   test_sparse_full_clear(&screen);
    simple_mtx_init(&screen.program_lock, mtx_plain);
    simple_mtx_init(&screen.writer_lock, mtx_plain);
    list_inithead(&screen.writers);

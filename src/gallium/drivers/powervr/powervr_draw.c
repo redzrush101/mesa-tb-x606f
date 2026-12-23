@@ -2872,7 +2872,9 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       }
 
       batch->has_color_writes = true;
-      /* Clears implemented as geometry are partial unless proven full. */
+      /* Geometry clears keep the load for any contents spilled during a
+       * partial render. The batch shares one background with PR/resume.
+       */
       powervr_batch_note_color(batch, color_rt_mask & present, 0);
    }
 
@@ -2899,11 +2901,21 @@ powervr_clear(struct pipe_context *pctx,
       ctx->fb->has_zs;
    const bool clear_depth = has_zs && (buffers & PIPE_CLEAR_DEPTH);
    const bool clear_stencil = has_zs && (buffers & PIPE_CLEAR_STENCIL);
-   /* The background-object fast path only programs RT0. */
-   const bool single_rt = ctx->fb && ctx->fb->nr_present == 1 &&
-                          ctx->fb->att[0].present;
-   const bool color_full =
-      (rt_mask & 1) && single_rt && (color_clear_mask & 0xf) == 0xf;
+   /* The background shader only writes PIXOUT0. A single attachment
+    * occupies it even if its Gallium slot is not zero.
+    */
+   unsigned clear_slot = PIPE_MAX_COLOR_BUFS;
+   if (has_color && ctx->fb->nr_present == 1) {
+      for (unsigned i = 0; i < ctx->fb->nr_atts; i++) {
+         if (ctx->fb->att[i].present) {
+            clear_slot = i;
+            break;
+         }
+      }
+   }
+   const bool color_full = clear_slot < PIPE_MAX_COLOR_BUFS &&
+      (rt_mask & BITFIELD_BIT(clear_slot)) &&
+      ((color_clear_mask >> (4 * clear_slot)) & 0xf) == 0xf;
    bool has_scissor = false;
    bool color_draw, ds_draw;
 
@@ -2951,10 +2963,15 @@ powervr_clear(struct pipe_context *pctx,
         scissor->maxy < ctx->fb->base.height))
       has_scissor = true;
 
-   color_draw = has_color && (!color_full || has_scissor);
+   /* Keep a late sparse-slot clear in the existing pass rather than
+    * adding a split just to use the background path.
+    */
+   const bool late_sparse = clear_slot != 0 && ctx->recording &&
+                            ctx->recording->has_draws;
+   color_draw = has_color && (!color_full || has_scissor || late_sparse);
    ds_draw = has_zs && (clear_depth || clear_stencil);
 
-   /* Fast path: a full, unscissored color clear uses the background object. */
+   /* A full, unscissored color clear can use the background object. */
    if (has_color && !color_draw) {
       if (ctx->recording && ctx->recording->has_draws)
          powervr_context_flush(ctx, NULL, 0);
@@ -2962,11 +2979,11 @@ powervr_clear(struct pipe_context *pctx,
       if (!powervr_batch_ensure(ctx))
          return;
 
-      if (!powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format)) {
+      if (!powervr_batch_clear(ctx->recording, color, clear_slot)) {
          powervr_context_flush(ctx, NULL, 0);
          if (!powervr_batch_ensure(ctx))
             return;
-         powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format);
+         powervr_batch_clear(ctx->recording, color, clear_slot);
       }
    }
 
