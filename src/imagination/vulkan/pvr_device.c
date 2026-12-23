@@ -1160,7 +1160,15 @@ void pvr_GetDeviceImageMemoryRequirements(
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
    if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
-      memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
+      vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {
+         if (sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            VkMemoryDedicatedRequirements *req =
+               (VkMemoryDedicatedRequirements *)ext;
+            req->prefersDedicatedAllocation = VK_FALSE;
+            req->requiresDedicatedAllocation = VK_FALSE;
+         }
+      }
       vk_image_finish(&image.vk);
       return;
    }

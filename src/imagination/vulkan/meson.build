@@ -68,9 +68,9 @@ pvr_deps = [
   dep_libdrm,
   dep_valgrind,
   idep_mesautil,
-  idep_pco_uscgen_programs,
+  idep_pco_uscgen_programs_headers,
   idep_pco_usclib_headers,
-  idep_pdsc_precomp_programs,
+  idep_pdsc_precomp_programs_headers,
   idep_pvr_driver_ds,
   idep_vulkan_runtime,
   idep_vulkan_util,
@@ -176,30 +176,26 @@ foreach arch : ['rogue']
 endforeach
 
 
+pvr_icd_includes = [pvr_includes, inc_imagination, inc_include, inc_src]
+pvr_icd_libs = [
+  libpowervr_common,
+  libpowervr_compiler,
+  libpowervr_drm,
+  libpowervr_pds,
+  libpowervr_pdsc,
+  libpowervr_pdsc_precomp,
+  libpowervr_uscgen,
+  libvulkan_wsi,
+]
+pvr_icd_deps = [pvr_deps, idep_nir_headers]
+
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
   [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h],
-  include_directories : [
-    pvr_includes,
-    inc_imagination,
-    inc_include,
-    inc_src,
-  ],
-  link_whole : [powervr_per_arch_libs],
-  link_with : [
-    libpowervr_common,
-    libpowervr_compiler,
-    libpowervr_drm,
-    libpowervr_pds,
-    libpowervr_pdsc,
-    libpowervr_pdsc_precomp,
-    libpowervr_uscgen,
-    libvulkan_wsi,
-  ],
-  dependencies : [
-    pvr_deps,
-    idep_nir_headers,
-  ],
+  include_directories : pvr_icd_includes,
+  link_whole : powervr_per_arch_libs,
+  link_with : pvr_icd_libs,
+  dependencies : [pvr_icd_deps, idep_pco_uscgen_programs, idep_pdsc_precomp_programs],
   c_args : pvr_flags,
   link_args : [
     vulkan_icd_link_args,
@@ -211,6 +207,10 @@ libvulkan_powervr_mesa = shared_library(
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
+
+if with_tests
+  subdir('tests')
+endif
 
 if with_symbols_check
   test(

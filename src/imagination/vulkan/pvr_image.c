@@ -217,6 +217,7 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
 static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
 
 static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
+                                  unsigned format_plane_count,
                                   unsigned pbe_stride_align,
                                   uint64_t *modifier)
 {
@@ -245,7 +246,8 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
        * an unsupported modifier and expects a Vulkan error, not an abort.
        */
       if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
-          explicit_mod->drmFormatModifierPlaneCount != 1)
+          explicit_mod->drmFormatModifierPlaneCount != 1 ||
+          format_plane_count != 1 || !explicit_mod->pPlaneLayouts)
          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
 
       *modifier = explicit_mod->drmFormatModifier;
@@ -322,6 +324,7 @@ VkResult pvr_image_init(struct pvr_device *device,
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       VkResult res = pvr_pick_modifier(pCreateInfo,
+                                       image->plane_count,
                                        pbe_stride_align,
                                        &image->vk.drm_format_mod);
       if (res != VK_SUCCESS) {
@@ -330,18 +333,21 @@ VkResult pvr_image_init(struct pvr_device *device,
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
          const uint32_t bpp = vk_format_get_blocksize(image->vk.format);
+         const uint64_t modifier = explicit_mod ? explicit_mod->drmFormatModifier
+                                               : DRM_FORMAT_MOD_INVALID;
+         const uint32_t count = explicit_mod ? explicit_mod->drmFormatModifierPlaneCount
+                                             : 0;
 
-         /* A phoc-style linear import can carry an unaligned plane layout.
-          * Report the values that made it invalid instead of aborting.
-          */
          mesa_loge("pvr: unsupported DRM modifier plane layout: "
-                   "offset=%" PRIu64 " rowPitch=%" PRIu64 " width=%u "
-                   "bpp=%u pbe_stride_align=%u",
-                   explicit_mod ? explicit_mod->pPlaneLayouts[0].offset : 0,
-                   explicit_mod ? explicit_mod->pPlaneLayouts[0].rowPitch : 0,
-                   pCreateInfo->extent.width,
-                   bpp,
+                   "modifier=0x%" PRIx64 " count=%u width=%u bpp=%u pbe_stride_align=%u",
+                   modifier, count, pCreateInfo->extent.width, bpp,
                    pbe_stride_align);
+         if (explicit_mod && modifier == DRM_FORMAT_MOD_LINEAR && count == 1 &&
+             image->plane_count == 1 && explicit_mod->pPlaneLayouts) {
+            mesa_loge("pvr: explicit plane offset=%" PRIu64 " rowPitch=%" PRIu64,
+                      explicit_mod->pPlaneLayouts[0].offset,
+                      explicit_mod->pPlaneLayouts[0].rowPitch);
+         }
          return res;
       }
 
@@ -506,7 +512,7 @@ void pvr_GetDeviceImageSubresourceLayout(
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
    if (pvr_image_init(device, pInfo->pCreateInfo, &image) != VK_SUCCESS) {
-      memset(pLayout, 0, sizeof(*pLayout));
+      pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
       vk_image_finish(&image.vk);
       return;
    }
