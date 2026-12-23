@@ -425,6 +425,7 @@ int main(void)
    powervr_fence_screen_init(&screen.base);
    test_completion(&screen);
    ctx.screen = &screen;
+   list_inithead(&ctx.submitted);
    ctx.recording = &batch;
    ctx.fb = &fb;
    ctx.vs = ctx.fs = &state;
