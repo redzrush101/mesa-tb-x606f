@@ -2073,15 +2073,15 @@ test_blit_zs(void)
             .scissor_enable = true, .scissor = {1, 1, width + 1, height + 1},
          };
          /* Distinct bytes for sample zero and all other samples/padding.
-          * In ZLS storage pixel (x,y) starts at (x,2y) for 2x and
-          * (2x,2y) for 4x, including across padded tile boundaries.
+          * Strided ZLS groups all samples of (x,y), even across padded
+          * tile boundaries.
           */
          memset(src, 0xd7, sizeof(src));
          for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                const uint64_t in = mip ? powervr_layout_element_offset(&s.layout,
                                            1, 1, 0, x, y)
-                                       : (2 * y * 96 + x) * (samples / 2) * bs;
+                                       : (y * 96 + x) * samples * bs;
                memset(src + in, 1 + (x + width * y) % 191, bs);
             }
          }

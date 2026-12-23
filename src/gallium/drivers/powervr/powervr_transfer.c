@@ -23,7 +23,6 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 
-#include "include/hwdef/rogue_hw_utils.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
@@ -1287,20 +1286,15 @@ powervr_blit_nearest(int dst, int origin, int extent, int src, int size)
 
 static uint64_t
 powervr_blit_offset(const struct powervr_layout *layout, unsigned level,
-                    const struct powervr_block_box *box, unsigned x, unsigned y,
-                    bool zs)
+                    const struct powervr_block_box *box, unsigned x, unsigned y)
 {
    if (layout->samples > 1) {
       const struct powervr_mip_level *mip = &layout->level[level];
-      uint32_t sx = layout->samples, sy = 1;
-      /* Color stores a pixel's samples together; strided ISP ZLS expands
-       * the sample grid in X and Y (ISP_ZLSCTL.ZLSEXTENT_{X,Y}_Z).
-       * mip->pitch is in pixels, before the X expansion, in bytes.
+      /* GE8320 strided ZLS and color store each pixel's samples together.
+       * The ISP tile extents describe traversal, not the memory swizzle.
        */
-      if (zs)
-         rogue_get_isp_scale_xy_from_samples(layout->samples, &sx, &sy);
-      return mip->offset + ((uint64_t)y * sy * mip->pitch +
-                            (uint64_t)x * layout->block_bytes) * sx;
+      return mip->offset + ((uint64_t)y * mip->pitch +
+                            (uint64_t)x * layout->block_bytes) * layout->samples;
    }
    return powervr_layout_element_offset(layout, level, box->layer, box->z, x, y);
 }
@@ -1390,7 +1384,7 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
          if (sx < 0 || sx >= sw)
             continue;
          const uint8_t *in = src_map + powervr_blit_offset(sl, info->src.level,
-                                                          &src_block, sx, sy, zs);
+                                                          &src_block, sx, sy);
          uint8_t *out = dst_map + powervr_layout_element_offset(dl, info->dst.level,
                                                                dst_block.layer,
                                                                dst_block.z, x, y);
