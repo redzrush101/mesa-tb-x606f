@@ -58,6 +58,7 @@
 #include "powervr_fb.h"
 #include "powervr_format.h"
 #include "powervr_fence.h"
+#include "powervr_pack.h"
 #include "powervr_ppp.h"
 #include "powervr_query.h"
 #include "powervr_resource.h"
@@ -65,15 +66,6 @@
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 #include "powervr_vdm.h"
-
-#define POWERVR_PACK(dst, cmd, name)                                  \
-   for (struct ROGUE_##cmd name = { ROGUE_##cmd##_header },           \
-                           *_loop_terminate = &name;                  \
-        __builtin_expect(_loop_terminate != NULL, 1);                 \
-        ({                                                           \
-           ROGUE_##cmd##_pack((dst), &name);                         \
-           _loop_terminate = NULL;                                   \
-        }))
 
 struct powervr_usc_info {
    struct powervr_pool_alloc code;
@@ -1215,12 +1207,14 @@ powervr_batch_setup_background(struct powervr_batch *batch,
    };
    pdsc_patch_texture_uniform(p, &args, tex.map);
 
-   POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
+   uint32_t *words = (uint32_t *)bgnd_words;
+   struct powervr_packet_cursor dst = { words, words + 6 };
+   POWERVR_EMIT (&dst, CR_PDS_BGRND0_BASE, value) {
       value.shader_addr = PVR_DEV_ADDR(kick.data_offset);
       value.texunicode_addr = PVR_DEV_ADDR(tex.code_offset);
    }
 
-   POWERVR_PACK (&bgnd_words[1], CR_PDS_BGRND1_BASE, value) {
+   POWERVR_EMIT (&dst, CR_PDS_BGRND1_BASE, value) {
       value.texturedata_addr = PVR_DEV_ADDR(tex.data_offset);
    }
 
@@ -1229,7 +1223,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
     */
    const uint32_t shareds = MAX2(bg.shareds, min_shareds);
 
-   POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
+   POWERVR_EMIT (&dst, CR_PDS_BGRND3_SIZEINFO, value) {
       value.usc_sharedsize =
          DIV_ROUND_UP(shareds,
                       ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
@@ -1752,7 +1746,6 @@ powervr_batch_submit(struct powervr_batch *batch)
    uint8_t *frag_stream;
    uint32_t frag_stream_len;
    struct pvr_drm_point waits[1 + POWERVR_MAX_PENDING_WAITS];
-   uint32_t ppp_terminate_words[3];
 
    assert(fb && batch->rt && (batch->has_draws || batch->has_clear));
 
@@ -1908,7 +1901,7 @@ powervr_batch_submit(struct powervr_batch *batch)
    {
       uint32_t *words = powervr_batch_upload(batch,
                                              &screen->general_pool,
-                                             12,
+                                             POWERVR_PPP_TERMINATE_WORDS * sizeof(uint32_t),
                                              4,
                                              &terminate_alloc);
       uint32_t count;
@@ -1922,7 +1915,7 @@ powervr_batch_submit(struct powervr_batch *batch)
       count = powervr_ppp_pack_terminate_pixels(words, bounds.minx,
                                                bounds.miny, bounds.maxx,
                                                bounds.maxy);
-      assert(count == ARRAY_SIZE(ppp_terminate_words));
+      assert(count == POWERVR_PPP_TERMINATE_WORDS);
 
       powervr_vdm_emit_ppp(&batch->vdm, terminate_alloc.dev_addr, count);
       powervr_vdm_emit_terminate(&batch->vdm);
@@ -1987,7 +1980,6 @@ powervr_batch_submit(struct powervr_batch *batch)
          return false;
 
       frag_stream_len = powervr_vdm_pack_frag_stream(frag_map, &frag, dev_info);
-      assert(frag_stream_len == POWERVR_FRAG_STREAM_SIZE);
       frag_stream = frag_map;
    }
 

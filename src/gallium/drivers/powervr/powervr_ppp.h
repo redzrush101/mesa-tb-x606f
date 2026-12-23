@@ -41,9 +41,6 @@ struct powervr_ppp_face {
 };
 
 struct powervr_ppp_params {
-   uint32_t tx;
-   uint32_t ty;
-
    /* ROGUE_TA_OBJTYPE_* for this draw. */
    uint32_t objtype;
 
@@ -69,14 +66,6 @@ struct powervr_ppp_params {
    uint32_t dbindex;
    uint32_t dcmpmode;
    uint32_t dwritedisable;
-   uint32_t sref;
-
-   uint32_t scmpmode;
-   uint32_t sop1;
-   uint32_t sop2;
-   uint32_t sop3;
-   uint32_t swmask;
-   uint32_t scmpmask;
 
    /* Two-sided stencil state of the draw record: face[0] is FA/FB, face[1]
     * is BA/BB. pres_ispctl_* select which of the four words are present and
@@ -121,13 +110,11 @@ struct powervr_ppp_params {
    bool tagwrite_disable;
    /* The clear draw has a fragment program (masked color clear). */
    bool has_fs;
-   uint32_t clear_pds_shader_base;
-   uint32_t clear_pds_texunicode_base;
-   uint32_t clear_pds_varying_base;
-   uint32_t clear_pds_uniform_base;
-   uint32_t clear_pds_sizeinfo1;
-   uint32_t clear_pds_sizeinfo2;
 };
+
+#define POWERVR_PPP_DRAW_WORDS 40
+#define POWERVR_PPP_CLEAR_WORDS 24
+#define POWERVR_PPP_TERMINATE_WORDS 3
 
 uint32_t powervr_ppp_pack_draw(uint32_t *dst,
                                const struct powervr_ppp_params *params);
@@ -138,7 +125,7 @@ void powervr_ppp_pack_xfb_init(uint32_t *dst,
 
 /* Pack the ISP state of an explicit clear draw: pretransformed vertices
  * with a fragment program only for color clears. Depth and stencil use
- * dcmpmode, dwritedisable, sref, scmpmode, the stencil ops and masks.
+ * dcmpmode, dwritedisable and face[0].
  */
 uint32_t powervr_ppp_pack_clear(uint32_t *dst,
                                const struct powervr_ppp_params *params);

@@ -1446,15 +1446,13 @@ powervr_prepare_ppp(struct powervr_batch *batch,
    struct powervr_framebuffer_state *fb = batch->fb;
    struct powervr_pool_alloc ppp_alloc;
    uint32_t *ppp;
-   uint32_t tx = DIV_ROUND_UP(fb->base.width, 16);
-   uint32_t ty = DIV_ROUND_UP(fb->base.height, 16);
    struct powervr_ppp_params params = { 0 };
    uint32_t word_count;
    uint32_t m2 = fui(ctx->viewport.scale[2]);
    uint32_t a2 = fui(ctx->viewport.translate[2]);
    ppp = powervr_batch_upload(batch,
                               &ctx->screen->general_pool,
-                              40 * sizeof(uint32_t),
+                              POWERVR_PPP_DRAW_WORDS * sizeof(uint32_t),
                               4,
                               &ppp_alloc);
    if (!ppp)
@@ -1469,8 +1467,6 @@ powervr_prepare_ppp(struct powervr_batch *batch,
    }
 
    params = (struct powervr_ppp_params){
-      .tx = tx,
-      .ty = ty,
       .objtype = objtype,
       .cullmode = cullmode,
       .flatshade_vtx = flatshade_vtx,
@@ -2682,10 +2678,14 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
          return false;
    }
 
+   /* PPP pointer, VS state without cut index, non-indexed single draw. */
+   if (!powervr_reserve(&batch->vdm, (2 + 5 + 2) * sizeof(uint32_t)))
+      return false;
+
    {
       uint32_t *ppp = powervr_batch_upload(batch,
                                           &screen->general_pool,
-                                          24 * sizeof(uint32_t),
+                                          POWERVR_PPP_CLEAR_WORDS * sizeof(uint32_t),
                                           4,
                                           &ppp_alloc);
 
@@ -2695,22 +2695,24 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       params = (struct powervr_ppp_params){
          .dcmpmode = ROGUE_TA_CMPMODE_ALWAYS,
          .dwritedisable = !has_depth,
-         .sref = has_stencil ? (stencil & 0xff) : 0,
-         .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
-         .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,
-         .sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP,
-         .sop3 = has_stencil ? ROGUE_TA_ISPB_STENCILOP_REPLACE
-                             : ROGUE_TA_ISPB_STENCILOP_KEEP,
-         .swmask = has_stencil ? (stencil_mask & 0xff) : 0,
-         .scmpmask = 0xff,
+         .face[0] = {
+            .sref = has_stencil ? (stencil & 0xff) : 0,
+            .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
+            .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+            .sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+            .sop3 = has_stencil ? ROGUE_TA_ISPB_STENCILOP_REPLACE
+                                : ROGUE_TA_ISPB_STENCILOP_KEEP,
+            .swmask = has_stencil ? (stencil_mask & 0xff) : 0,
+            .scmpmask = 0xff,
+         },
          .tagwrite_disable = !has_color,
          .has_fs = fs_pds.has_fs,
-         .clear_pds_shader_base = fs_pds.shader_base,
-         .clear_pds_texunicode_base = fs_pds.texunicode_base,
-         .clear_pds_varying_base = fs_pds.varying_base,
-         .clear_pds_uniform_base = fs_pds.uniform_base,
-         .clear_pds_sizeinfo1 = fs_pds.sizeinfo1,
-         .clear_pds_sizeinfo2 = fs_pds.sizeinfo2,
+         .pds_shader_base = fs_pds.shader_base,
+         .pds_texunicode_base = fs_pds.texunicode_base,
+         .pds_varying_base = fs_pds.varying_base,
+         .pds_uniform_base = fs_pds.uniform_base,
+         .pds_sizeinfo1 = fs_pds.sizeinfo1,
+         .pds_sizeinfo2 = fs_pds.sizeinfo2,
       };
 
       word_count = powervr_ppp_pack_clear(ppp, &params);

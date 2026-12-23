@@ -40,6 +40,7 @@
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_compute.h"
+#include "powervr_pack.h"
 #include "powervr_disk_cache.h"
 #include "powervr_draw.h"
 #include "powervr_fb.h"
@@ -1604,10 +1605,10 @@ test_cdm_end(void)
       .data_offset = 0x120, .code_offset = 0x140, .data_size = 4,
    };
    uint32_t words[16] = { 0 };
-   uint32_t *dw = words;
+   struct powervr_packet_cursor dst = { words, words + 8 };
    words[8] = 0xfeedface;
-   powervr_cdm_emit_end(&dw, &fence);
-   CHECK_EQ(dw - words, 8);
+   powervr_cdm_emit_end(&dst, &fence);
+   CHECK_EQ(dst.next - words, 8);
    CHECK_EQ(words[0], 7); /* 1 data unit, ANY, fence */
    CHECK_EQ(words[1], 0x126); /* data, PDS dependency, shared */
    CHECK_EQ(words[2], 0x140);
@@ -1639,19 +1640,27 @@ test_cdm_pds_data_units(void)
  * 36 main / 44 total bytes.
  */
 static void
-test_cdm_fw_stream_lengths(const struct pvr_device_info *info)
+test_cdm_fw_stream(const struct pvr_device_info *info)
 {
-   uint32_t main_len = 0, total_len = 0;
-
-   powervr_compute_fw_stream_lengths(info, &main_len, &total_len);
-   CHECK_EQ(main_len, 36);
-   CHECK_EQ(total_len, 44);
-
-   /* Without the extended header both lengths are the main stream. */
-   powervr_compute_fw_stream_lengths(&(struct pvr_device_info){ 0 },
-                                     &main_len, &total_len);
-   CHECK_EQ(main_len, 36);
-   CHECK_EQ(total_len, 36);
+   const struct powervr_compute_ctx compute = {
+      .state.addr = PVR_DEV_ADDR(0x23456000),
+      .usc_unified_size = 3,
+      .sr[0].load_pds.data_size = 5,
+   };
+   const uint32_t expected[] = {
+      36, 0, 0x1000, 0, 0x12345000, 0, 0x23456000, 0,
+      3u << 21 | 1u << 20 | 2u << 11 | 2u << 1, 1, 0x20,
+   };
+   const struct pvr_device_info no_quirk = { 0 };
+   for (unsigned quirk = 0; quirk < 2; quirk++) {
+      uint32_t words[POWERVR_CDM_FW_WORDS];
+      memset(words, 0xa5, sizeof(words));
+      const uint32_t bytes = powervr_compute_pack_fw_stream(quirk ? info : &no_quirk,
+         &compute, PVR_DEV_ADDR(0x4000), PVR_DEV_ADDR(0x12345000), 17, words);
+      CHECK_EQ(bytes, quirk ? 44 : 36);
+      CHECK(!memcmp(words, expected, bytes));
+      CHECK_EQ(words[bytes / 4], 0xa5a5a5a5);
+   }
 }
 
 /* Finite Gallium timeouts are durations; the syncobj wait takes an absolute
@@ -3018,7 +3027,7 @@ int main(void)
    test_native_rt_formats();
    test_cdm_end();
    test_cdm_pds_data_units();
-   test_cdm_fw_stream_lengths(&info);
+   test_cdm_fw_stream(&info);
    test_fence_deadline();
    test_indirect_args();
    test_usc_cache_policy();

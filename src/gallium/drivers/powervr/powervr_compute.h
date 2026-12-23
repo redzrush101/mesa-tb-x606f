@@ -20,6 +20,7 @@ struct pipe_context;
 struct pipe_grid_info;
 struct pipe_resource;
 struct powervr_context;
+struct powervr_packet_cursor;
 struct powervr_screen;
 struct pvr_device_info;
 
@@ -64,14 +65,16 @@ struct powervr_compute_ctx {
 uint32_t powervr_cdm_pds_data_units(uint32_t data_dw);
 
 /* Emit the ordinary PDS fence kernel followed by STREAM_TERMINATE. */
-void powervr_cdm_emit_end(uint32_t **dw, const struct powervr_pds_upload *fence);
+void powervr_cdm_emit_end(struct powervr_packet_cursor *dst,
+                          const struct powervr_pds_upload *fence);
 
-/* Byte lengths of the CDM firmware stream: main (before the extended header)
- * and total submitted size.
- */
-void powervr_compute_fw_stream_lengths(const struct pvr_device_info *dev_info,
-                                       uint32_t *main_len_out,
-                                       uint32_t *total_len_out);
+/* Pack the firmware stream and return its total byte size. */
+#define POWERVR_CDM_FW_WORDS 20
+uint32_t powervr_compute_pack_fw_stream(const struct pvr_device_info *dev_info,
+                                        const struct powervr_compute_ctx *compute,
+                                        pvr_dev_addr_t border, pvr_dev_addr_t ctrl_stream,
+                                        uint32_t max_shared_regs,
+                                        uint32_t words[POWERVR_CDM_FW_WORDS]);
 
 /* Validate a glDispatchComputeIndirect argument block: a buffer resource with
  * a dword-aligned 12-byte record fully inside its range.
