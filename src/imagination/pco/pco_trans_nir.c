@@ -1022,13 +1022,26 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
 
    assert(range->count > 0);
 
+   /* NIR's generic load_ubo offset is always in bytes: vector shrinking
+    * can still add a leading-lane byte offset after I/O lowering.
+    */
+   const bool bytes = intr->intrinsic == nir_intrinsic_load_ubo;
    if (pco_ref_is_null(offset_src) || nir_src_is_const(*noffset_src)) {
       unsigned offset =
          pco_ref_is_null(offset_src) ? 0 : nir_src_as_uint(*noffset_src);
+      if (bytes)
+         offset >>= 2;
       assert(offset < range->count);
 
       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
+   }
+
+   if (bytes) {
+      pco_ref dword_offset = pco_ref_new_ssa32(tctx->func);
+      pco_shift(&tctx->b, dword_offset, offset_src, pco_2, pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_SHR);
+      offset_src = dword_offset;
    }
 
    pco_ref src_base = pco_ref_hwreg_vec(range->start, reg_class, chans);
