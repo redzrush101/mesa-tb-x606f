@@ -33,12 +33,21 @@ powervr_prepared_test = executable(
     '-Wl,--wrap=pvr_drm_heap_base_addr,--wrap=pvr_drm_bo_ref,--wrap=pvr_drm_bo_unref',
     '-Wl,--wrap=powervr_batch_arena_alloc,--wrap=powervr_variant_get',
     '-Wl,--wrap=powervr_batch_submit,--wrap=powervr_batch_destroy',
-    '-Wl,--wrap=pvr_drm_render_submit_once,--wrap=pvr_drm_submit_once',
+    '-Wl,--wrap=pvr_drm_render_submit_checked,--wrap=pvr_drm_submit_checked',
     '-Wl,--wrap=pvr_drm_fd,--wrap=drmGetCap,--wrap=drmSyncobjCreate',
     '-Wl,--wrap=drmSyncobjDestroy,--wrap=drmSyncobjTimelineWait,--wrap=drmSyncobjWait',
   ],
 )
 test('powervr_prepared', powervr_prepared_test, suite : ['powervr'])
+
+powervr_submit_recovery_test = executable(
+  'powervr_submit_recovery_test', 'powervr_submit_recovery_test.c',
+  include_directories : powervr_test_inc,
+  link_with : libpowervr_drm,
+  dependencies : powervr_test_deps,
+  link_args : ['-Wl,--wrap=ioctl'],
+)
+test('powervr_submit_recovery', powervr_submit_recovery_test, suite : ['powervr'])
 
 powervr_linked_cache = executable(
   'powervr_linked_cache', ['powervr_linked_cache.c', main_dispatch_h],

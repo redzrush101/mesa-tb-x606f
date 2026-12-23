@@ -32,6 +32,7 @@
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_drm.h"
 #include "pvr_drm_private.h"
+#include "util/log.h"
 #include "util/macros.h"
 
 #define PVR_DRM_MAX_SUBMIT_JOBS 8
@@ -70,14 +71,26 @@ pvr_drm_submit_jobs(int fd, struct drm_pvr_ioctl_submit_jobs_args *args,
    if (!uncertain)
       return pvr_drm_ioctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, args);
 
-   /* A copyout error can occur after acceptance. Never replay a submit or
-    * infer ownership from jobs.count on this path.
+   /* The Linux PVR SUBMIT_JOBS request is DRM_IOW. Job preparation and
+    * interruptible reservation locking precede all pushes; after the
+    * first push there is no allocation or interruptible step returning
+    * an error to this ioctl. These rejections are safe to retry once.
+    * Keep the conservative ownership rule for all other errors.
     */
-   if (ioctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, args) == 0)
-      return 0;
+   for (unsigned attempt = 0; ; attempt++) {
+      if (ioctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, args) == 0)
+         return 0;
 
-   *uncertain = true;
-   return -errno;
+      const int error = errno;
+      if (error != ENOMEM && error != EINTR && error != EAGAIN) {
+         *uncertain = true;
+         return -error;
+      }
+      if (attempt)
+         return -error;
+
+      mesa_logw("powervr: submit rejected (%d); retrying once", -error);
+   }
 }
 
 static int
@@ -239,9 +252,9 @@ int pvr_drm_render_submit(struct pvr_drm_ctx *ctx,
    return pvr_drm_render_submit_impl(ctx, submit, NULL);
 }
 
-int pvr_drm_render_submit_once(struct pvr_drm_ctx *ctx,
-                               const struct pvr_drm_render_submit *submit,
-                               bool *uncertain)
+int pvr_drm_render_submit_checked(struct pvr_drm_ctx *ctx,
+                                  const struct pvr_drm_render_submit *submit,
+                                  bool *uncertain)
 {
    *uncertain = false;
    return pvr_drm_render_submit_impl(ctx, submit, uncertain);
@@ -328,10 +341,10 @@ int pvr_drm_submit(struct pvr_drm_ctx *ctx,
    return pvr_drm_submit_impl(ctx, streams, syncs, count, NULL);
 }
 
-int pvr_drm_submit_once(struct pvr_drm_ctx *ctx,
-                        const struct pvr_drm_stream *stream,
-                        const struct pvr_drm_syncs *syncs,
-                        bool *uncertain)
+int pvr_drm_submit_checked(struct pvr_drm_ctx *ctx,
+                           const struct pvr_drm_stream *stream,
+                           const struct pvr_drm_syncs *syncs,
+                           bool *uncertain)
 {
    *uncertain = false;
    return pvr_drm_submit_impl(ctx, stream, syncs, 1, uncertain);

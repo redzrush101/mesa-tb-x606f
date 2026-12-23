@@ -172,16 +172,16 @@ void __wrap_powervr_batch_destroy(struct powervr_batch *batch)
    batch_destroys++;
    __real_powervr_batch_destroy(batch);
 }
-WRAP(pvr_drm_render_submit_once);
-int __wrap_pvr_drm_render_submit_once(struct pvr_drm_ctx *ctx,
+WRAP(pvr_drm_render_submit_checked);
+int __wrap_pvr_drm_render_submit_checked(struct pvr_drm_ctx *ctx,
                                      const struct pvr_drm_render_submit *submit,
                                      bool *uncertain)
 {
    *uncertain = mock_submit_uncertain;
    return mock_submit_ret;
 }
-WRAP(pvr_drm_submit_once);
-int __wrap_pvr_drm_submit_once(struct pvr_drm_ctx *ctx,
+WRAP(pvr_drm_submit_checked);
+int __wrap_pvr_drm_submit_checked(struct pvr_drm_ctx *ctx,
                               const struct pvr_drm_stream *stream,
                               const struct pvr_drm_syncs *syncs,
                               bool *uncertain)

@@ -300,16 +300,16 @@ int pvr_drm_submit(struct pvr_drm_ctx *ctx,
                    const struct pvr_drm_stream *streams,
                    const struct pvr_drm_syncs *syncs,
                    unsigned count);
-/* Single-attempt submission: a local rejection leaves uncertain false;
- * any ioctl failure leaves acceptance unproven.
+/* Checked submission: retry once on a known transient pre-push rejection.
+ * If acceptance is unproven, set uncertain and leave ownership to the caller.
  */
-int pvr_drm_render_submit_once(struct pvr_drm_ctx *ctx,
-                               const struct pvr_drm_render_submit *submit,
-                               bool *uncertain);
-int pvr_drm_submit_once(struct pvr_drm_ctx *ctx,
-                        const struct pvr_drm_stream *stream,
-                        const struct pvr_drm_syncs *syncs,
-                        bool *uncertain);
+int pvr_drm_render_submit_checked(struct pvr_drm_ctx *ctx,
+                                  const struct pvr_drm_render_submit *submit,
+                                  bool *uncertain);
+int pvr_drm_submit_checked(struct pvr_drm_ctx *ctx,
+                           const struct pvr_drm_stream *stream,
+                           const struct pvr_drm_syncs *syncs,
+                           bool *uncertain);
 int pvr_drm_sync_join(struct pvr_drm *drm,
                       const struct pvr_drm_point *waits,
                       unsigned wait_count,

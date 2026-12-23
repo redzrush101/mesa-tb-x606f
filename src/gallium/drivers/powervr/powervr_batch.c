@@ -1597,8 +1597,8 @@ powervr_submit_batch(struct powervr_context *ctx,
    simple_mtx_lock(&screen->writer_lock);
    ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
       payload->engine == POWERVR_SUBMIT_RENDER
-         ? pvr_drm_render_submit_once(drm_ctx, payload->render, &uncertain)
-         : pvr_drm_submit_once(drm_ctx, payload->cdm, payload->cdm_syncs,
+         ? pvr_drm_render_submit_checked(drm_ctx, payload->render, &uncertain)
+         : pvr_drm_submit_checked(drm_ctx, payload->cdm, payload->cdm_syncs,
                                &uncertain);
    if (ret) {
       if (uncertain)
