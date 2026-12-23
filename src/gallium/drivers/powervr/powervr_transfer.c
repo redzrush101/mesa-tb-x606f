@@ -1305,8 +1305,20 @@ powervr_blit_offset(const struct powervr_layout *layout, unsigned level,
    return powervr_layout_element_offset(layout, level, box->layer, box->z, x, y);
 }
 
-/* Copy a single selected subresource. A color resolve averages
- * non-integer samples; integer color and Z/S copy sample zero verbatim.
+static bool
+powervr_blit_int_color(const struct pipe_blit_info *info)
+{
+   const enum pipe_format src = info->src.format;
+   const enum pipe_format dst = info->dst.format;
+
+   return !util_format_is_depth_or_stencil(src) &&
+          !util_format_is_depth_or_stencil(dst) &&
+          ((util_format_is_pure_sint(src) && util_format_is_pure_sint(dst)) ||
+           (util_format_is_pure_uint(src) && util_format_is_pure_uint(dst)));
+}
+
+/* Copy one selected subresource. For MSAA, average non-integer color or
+ * select sample zero for integer color and Z/S.
  */
 bool
 powervr_blit_cpu_copy(const struct pipe_blit_info *info,
@@ -1320,6 +1332,8 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
    const unsigned bs = sl->block_bytes;
    const bool zs = util_format_is_depth_or_stencil(src->format);
    const bool sample0 = info->sample0_only || util_format_is_pure_integer(src->format);
+   const bool convert = samples == 1 && powervr_blit_int_color(info) &&
+                        (src->format != dst->format || info->swizzle_enable);
    struct powervr_block_box src_block, dst_block;
    struct pipe_box area;
    unsigned offset = 0, bytes = bs;
@@ -1327,7 +1341,10 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
    if (s->width == INT_MIN || s->height == INT_MIN ||
        s->depth != 1 || d->depth != 1 || dl->samples != 1 ||
        sl->block_w != 1 || sl->block_h != 1 ||
-       dl->block_w != 1 || dl->block_h != 1 || dl->block_bytes != bs ||
+       dl->block_w != 1 || dl->block_h != 1 ||
+       (!convert && dl->block_bytes != bs) ||
+       info->src.format != src->format || info->dst.format != dst->format ||
+       (info->swizzle_enable && !convert) ||
        (samples > 1 && (sl->twiddled || s->z ||
                         abs(s->width) != d->width || abs(s->height) != d->height)))
       return false;
@@ -1338,8 +1355,15 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
          return false;
    } else if (info->mask != PIPE_MASK_RGBA ||
               util_format_is_depth_or_stencil(dst->format) ||
-              (sample0 && src->format != dst->format)) {
+              (sample0 && !convert && src->format != dst->format)) {
       return false;
+   }
+
+   if (info->swizzle_enable) {
+      for (unsigned c = 0; c < 4; c++) {
+         if (info->swizzle[c] > PIPE_SWIZZLE_1)
+            return false;
+      }
    }
 
    if (info->dst.level > dst->last_level || !s->width || !s->height)
@@ -1370,7 +1394,15 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
          uint8_t *out = dst_map + powervr_layout_element_offset(dl, info->dst.level,
                                                                dst_block.layer,
                                                                dst_block.z, x, y);
-         if (zs || sample0) {
+         if (convert) {
+            union pipe_color_union rgba, swizzled;
+            util_format_unpack_rgba(src->format, rgba.ui, in, 1);
+            if (info->swizzle_enable) {
+               util_format_apply_color_swizzle(&swizzled, &rgba, info->swizzle, true);
+               rgba = swizzled;
+            }
+            util_format_pack_rgba(dst->format, out, rgba.ui, 1);
+         } else if (zs || sample0) {
             memcpy(out + offset, in + offset, bytes);
          } else {
             float sum[4] = { 0 }, rgba[4];
@@ -1389,25 +1421,32 @@ powervr_blit_cpu_copy(const struct pipe_blit_info *info,
 }
 
 static bool
-powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
+powervr_blit_cpu(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    struct powervr_resource *src = powervr_resource(info->src.resource);
    struct powervr_resource *dst = powervr_resource(info->dst.resource);
    const bool zs = util_format_is_depth_or_stencil(src->base.format);
+   const bool int_color = src->layout.samples == 1 &&
+                          dst->base.usage != PIPE_USAGE_STAGING &&
+                          powervr_blit_int_color(info) &&
+                          (info->src.format != info->dst.format || info->swizzle_enable ||
+                           info->src.box.width != info->dst.box.width ||
+                           info->src.box.height != info->dst.box.height);
    struct powervr_cpu_access src_cpu = { .fd = -1 }, dst_cpu = { .fd = -1 };
    bool ok = false;
 
-   /* Leave ordinary single-sample color to the GPU/raw blit paths. Keep
-    * the CPU fallback for a flipped 1:1 readback from linear storage.
+   /* Keep raw 1:1 copies and the row-wise integer ReadPixels staging path.
+    * Other single-sample color uses the GPU or a linear flipped readback.
     */
-   if ((!zs && src->layout.samples == 1 &&
+   if ((!zs && !int_color && src->layout.samples == 1 &&
         (src->layout.twiddled || dst->layout.twiddled ||
          info->src.box.width != info->dst.box.width ||
          (int64_t)info->src.box.height != -(int64_t)info->dst.box.height)) ||
        dst->layout.samples != 1 ||
        info->filter != PIPE_TEX_FILTER_NEAREST || info->dst_sample ||
-       info->alpha_blend || info->swizzle_enable || info->num_window_rectangles ||
+       info->alpha_blend || (info->swizzle_enable && !int_color) ||
+       info->num_window_rectangles ||
        (info->render_condition_enable && ctx->query.render_cond_query) ||
        info->src.format != src->base.format || info->dst.format != dst->base.format ||
        src->bo == dst->bo)
@@ -1544,7 +1583,7 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
          return;
       }
       if ((info->sample0_only || !powervr_blit_gpu(pctx, info)) &&
-          !powervr_resolve_ms(pctx, info))
+          !powervr_blit_cpu(pctx, info))
          mesa_loge("powervr: unsupported or failed MS resolve; refusing raw copy");
       return;
    }
@@ -1552,7 +1591,7 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    /* The GPU also handles ordinary flipped color blits. Only map the
     * resources if it declines (e.g. depth/stencil or a linear readback).
     */
-   if (powervr_blit_gpu(pctx, info) || powervr_resolve_ms(pctx, info))
+   if (powervr_blit_gpu(pctx, info) || powervr_blit_cpu(pctx, info))
       return;
 
    if (powervr_blit_integer_convert(pctx, info))

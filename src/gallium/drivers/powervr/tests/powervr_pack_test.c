@@ -2112,6 +2112,56 @@ test_blit_zs(void)
    }
 }
 
+static void
+test_blit_integer_color(void)
+{
+   const int16_t pixels[] = { -32768, -32494, 128, 32767 };
+   const enum pipe_format dst_formats[] = {
+      PIPE_FORMAT_R8_SINT, PIPE_FORMAT_R32_SINT, PIPE_FORMAT_R8G8B8A8_SINT,
+      PIPE_FORMAT_R32_UINT,
+   };
+   struct powervr_resource s = { .base = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R16_SINT,
+      .width0 = 4, .height0 = 1, .depth0 = 1, .array_size = 1,
+   } };
+   CHECK(powervr_layout_init(&s.layout, s.base.format, 4, 1, 1, 1, 0,
+                             false, 64, 1));
+   uint8_t src[64] = { 0 };
+   memcpy(src, pixels, sizeof(pixels));
+
+   for (unsigned i = 0; i < ARRAY_SIZE(dst_formats); i++) {
+      struct powervr_resource d = { .base = s.base };
+      d.base.format = dst_formats[i];
+      CHECK(powervr_layout_init(&d.layout, d.base.format, 4, 1, 1, 1, 0,
+                                false, 64, 1));
+      uint8_t dst[64];
+      memset(dst, 0x5a, sizeof(dst));
+      const struct pipe_blit_info info = {
+         .src = { &s.base, 0, { .x = 4, .width = -4, .height = 1, .depth = 1 }, s.base.format },
+         .dst = { &d.base, 0, { .width = 4, .height = 1, .depth = 1 }, d.base.format },
+         .mask = PIPE_MASK_RGBA, .scissor_enable = true, .scissor = { 1, 0, 3, 1 },
+         .swizzle_enable = i == 2,
+         .swizzle = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_0, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1 },
+      };
+      if (i == 3) {
+         CHECK(!powervr_blit_cpu_copy(&info, dst, src));
+         continue;
+      }
+      CHECK(powervr_blit_cpu_copy(&info, dst, src));
+      const unsigned bs = util_format_get_blocksize(d.base.format);
+      CHECK_EQ(dst[0], 0x5a);
+      CHECK_EQ(dst[3 * bs], 0x5a);
+      for (unsigned x = 1; x <= 2; x++) {
+         int32_t rgba[4];
+         util_format_unpack_rgba(d.base.format, rgba, dst + x * bs, 1);
+         CHECK_EQ(rgba[0], i == 1 ? pixels[3 - x] : (x == 1 ? 127 : -128));
+         CHECK_EQ(rgba[1], 0);
+         CHECK_EQ(rgba[2], 0);
+         CHECK_EQ(rgba[3], 1);
+      }
+   }
+}
+
 /* READ and WRITE are independent DMA-BUF sync directions. */
 static void
 test_transfer_sync_flags(void)
@@ -2812,6 +2862,7 @@ int main(void)
    test_image_records(&info);
    test_layout_external_pitch();
    test_blit_zs();
+   test_blit_integer_color();
    test_transfer_sync_flags();
    test_xfb_counts();
    test_bg_load_plan();
