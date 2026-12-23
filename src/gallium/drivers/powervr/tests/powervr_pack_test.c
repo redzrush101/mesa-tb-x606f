@@ -675,6 +675,68 @@ test_frag_stream(const struct pvr_device_info *info)
 }
 
 static void
+test_zls_plan(const struct pvr_device_info *info)
+{
+   const unsigned z = PIPE_CLEAR_DEPTH, s = PIPE_CLEAR_STENCIL;
+   struct pipe_depth_stencil_alpha_state dsa = {
+      .depth_writemask = true,
+      .stencil[0] = { .enabled = true, .writemask = 0xff },
+      .stencil[1] = { .enabled = true, .zfail_op = PIPE_STENCIL_OP_INCR },
+   };
+   struct powervr_zs_usage usage = powervr_zs_draw_usage(&dsa);
+   CHECK_EQ(usage.read, s);
+   CHECK_EQ(usage.write, 0);
+   dsa.depth_enabled = true;
+   dsa.stencil[1].writemask = 0x10;
+   usage = powervr_zs_draw_usage(&dsa);
+   CHECK_EQ(usage.read, z | s);
+   CHECK_EQ(usage.write, z | s);
+
+   const struct {
+      unsigned present, read, write, load, store;
+      bool drawn, eligible;
+   } cases[] = {
+      { 0,     z | s, z | s, 0,     0,     true,  true },
+      { z,     0,     0,     0,     0,     true,  true },
+      { z,     z,     0,     z,     0,     true,  true },
+      { z,     0,     z,     z,     z,     true,  true },
+      { s,     s,     0,     s,     0,     true,  true },
+      { s,     0,     s,     s,     s,     true,  true },
+      { z,     0,     0,     z,     z,     true,  false },
+      { z | s, z,     s,     z | s, z | s, true,  false },
+      { z | s, 0,     0,     0,     0,     false, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct powervr_frag_params params = {
+         .zls = {
+            .present = true,
+            .has_depth = cases[i].present & z,
+            .has_stencil = cases[i].present & s,
+            .x_extent = 3,
+            .y_extent = 4,
+            .zload_addr = PVR_DEV_ADDR(0x8000),
+            .sload_addr = PVR_DEV_ADDR(0x8000),
+         },
+      };
+      usage = (struct powervr_zs_usage){ cases[i].read, cases[i].write };
+      powervr_zls_plan(&params.zls, usage, cases[i].drawn, cases[i].eligible);
+      alignas(8) uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
+      CHECK_EQ(powervr_vdm_pack_frag_stream(stream, &params, info), sizeof(stream));
+      struct ROGUE_CR_ISP_ZLSCTL ctl;
+      ROGUE_CR_ISP_ZLSCTL_unpack(stream + 32, &ctl);
+      CHECK_EQ(ctl.zloaden, !!(cases[i].load & z));
+      CHECK_EQ(ctl.sloaden, !!(cases[i].load & s));
+      CHECK_EQ(ctl.zstoreen, !!(cases[i].store & z));
+      CHECK_EQ(ctl.sstoreen, !!(cases[i].store & s));
+      CHECK_EQ(ctl.forcezload, !!cases[i].load);
+      CHECK_EQ(ctl.forcezstore, !!cases[i].store);
+      CHECK_EQ(ctl.zlsextent_x_z, 3);
+      CHECK_EQ(ctl.zlsextent_y_z, 4);
+   }
+}
+
+static void
 test_vs_limits(const struct pvr_device_info *info)
 {
    uint32_t cam_size, max_instances;
@@ -2318,6 +2380,7 @@ int main(void)
    test_geom_stream(&info);
    test_index_list();
    test_frag_stream(&info);
+   test_zls_plan(&info);
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();

@@ -167,6 +167,7 @@ struct powervr_screen {
    bool async_cdm;
    bool async_gpu_barrier;
    bool wait_stats;
+   bool attachment_zls;
 
    /* Any uncertain submission makes writer publication unsafe on this
     * screen. Set under writer_lock and also read atomically without it.

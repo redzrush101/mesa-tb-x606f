@@ -21,6 +21,7 @@
 
 #include "powervr_pool.h"
 #include "powervr_screen.h"
+#include "powervr_zls.h"
 
 struct powervr_context;
 struct powervr_attachment;
@@ -140,6 +141,7 @@ struct powervr_batch {
    bool has_clear;
    bool has_draws;
    bool non_pbe_write;
+   struct powervr_zs_usage zs_usage;
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
     */
