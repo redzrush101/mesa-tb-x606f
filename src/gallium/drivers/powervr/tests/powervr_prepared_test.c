@@ -32,6 +32,7 @@
 #include "powervr_sampler.h"
 #include "powervr_shader.h"
 #include "powervr_state.h"
+#include "powervr_vdm.h"
 #include "powervr_xfb.h"
 #include "util/u_math.h"
 #include "util/u_inlines.h"
@@ -525,6 +526,46 @@ test_stencil_facing(struct powervr_context *ctx, struct powervr_batch *batch)
    }
    ctx->base.bind_depth_stencil_alpha_state(&ctx->base, NULL);
    ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+}
+
+static void
+test_point_line_scissor(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   const struct pipe_viewport_state saved = ctx->viewport;
+   const struct pipe_viewport_state viewport = {
+      .scale = { 13, -11, 0.5 }, .translate = { 29, 34, 0.5 },
+   };
+   const struct pipe_scissor_state api = { 8, 24, 39, 63 };
+   const struct pipe_scissor_state vp = { 16, 23, 42, 45 };
+   const struct pipe_scissor_state both = { 16, 24, 39, 45 };
+   const struct pipe_draw_start_count_bias draw = { .count = 6 };
+   const enum mesa_prim modes[] = { MESA_PRIM_LINES, MESA_PRIM_POINTS };
+   struct powervr_rasterizer_state states[] = {
+      { .base.scissor = true },
+      { .base.point_line_tri_clip = true },
+      { .base.point_line_tri_clip = true, .base.scissor = true },
+   };
+   const struct pipe_scissor_state *const expected[] = { &api, &vp, &both };
+
+   ctx->base.set_viewport_states(&ctx->base, 0, 1, &viewport);
+   ctx->base.set_scissor_states(&ctx->base, 0, 1, &api);
+   for (unsigned i = 0; i < ARRAY_SIZE(states); i++) {
+      ctx->base.bind_rasterizer_state(&ctx->base, &states[i]);
+      uint32_t words[2];
+      powervr_vdm_pack_scissor_box(words, expected[i]);
+      for (unsigned j = 0; j < ARRAY_SIZE(modes); j++) {
+         const struct pipe_draw_info info = { .mode = modes[j], .instance_count = 1 };
+         const unsigned start = batch->vdm.size;
+         ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+         CHECK(batch->vdm.size > start);
+         const unsigned n = util_dynarray_num_elements(&batch->scissor_rows, uint32_t);
+         CHECK(n >= 2);
+         CHECK(!memcmp(util_dynarray_element(&batch->scissor_rows, uint32_t, n - 2),
+                       words, sizeof(words)));
+      }
+   }
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+   ctx->base.set_viewport_states(&ctx->base, 0, 1, &saved);
 }
 
 static void
@@ -1158,6 +1199,7 @@ int main(void)
    powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
 
    test_stencil_facing(&ctx, &batch);
+   test_point_line_scissor(&ctx, &batch);
    test_late_clear(&ctx, &batch);
    test_xfb_packets(&ctx, &batch, &res);
    powervr_batch_refs_fini(&batch);

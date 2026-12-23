@@ -1609,8 +1609,8 @@ powervr_flatshade_control(struct powervr_context *ctx, enum mesa_prim prim)
              : ROGUE_VDMCTRL_FLATSHADE_CONTROL_VERTEX_0;
 }
 
-/* Pixel rectangle a draw can touch: the framebuffer bounds intersected with
- * the enabled GL scissor and, for filled primitives, the viewport.
+/* Pixel rectangle a draw can touch: framebuffer bounds intersected with
+ * the API scissor and, when clipping rasterized coverage, the viewport.
  */
 static void
 powervr_draw_scissor_rect(struct powervr_context *ctx,
@@ -1628,7 +1628,13 @@ powervr_draw_scissor_rect(struct powervr_context *ctx,
       maxy = MIN2(maxy, (int)ctx->scissor.maxy);
    }
 
-   if (powervr_prim_has_facing(prim)) {
+   /* GLES clips point and line coverage to the viewport after rasterization
+    * in XY; the guard-band clipper still handles geometry and near/far Z.
+    * Honor the rasterizer contract without imposing a viewport scissor on
+    * desktop GL point and line coverage.
+    */
+   if (powervr_prim_has_facing(prim) ||
+       (ctx->rasterizer && ctx->rasterizer->base.point_line_tri_clip)) {
       const float *translate = ctx->viewport.translate;
       const float *scale = ctx->viewport.scale;
 
