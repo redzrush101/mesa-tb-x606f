@@ -262,6 +262,18 @@ test_clear_color(void)
    powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
    CHECK_EQ(packed[0], 0xc0300801);
 
+   /* The packed clear words must unpack into the ReadPixels UINT32 stage. */
+   const uint32_t colors[][4] = { { 755, 658, 183, 2 }, { 786, 131, 835, 1 } };
+   const uint32_t words[] = { 0x8b7a4af3, 0x74320f12 };
+   for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
+      uint32_t stage[4];
+      memcpy(color.ui, colors[i], sizeof(color.ui));
+      powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
+      CHECK_EQ(packed[0], words[i]);
+      util_format_unpack_rgba(PIPE_FORMAT_R10G10B10A2_UINT, stage, packed, 1);
+      CHECK(!memcmp(stage, colors[i], sizeof(stage)));
+   }
+
    color = (union pipe_color_union){ .ui = { 256, UINT32_MAX, 42, 0 } };
    powervr_get_hw_clear_color(PIPE_FORMAT_R8G8B8A8_UINT, &color, packed);
    CHECK_EQ(packed[0], 0x002affff);

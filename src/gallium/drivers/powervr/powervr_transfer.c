@@ -1472,6 +1472,7 @@ powervr_integer_rgba_pair(enum pipe_format src, enum pipe_format dst)
    case PIPE_FORMAT_R8_UINT:
    case PIPE_FORMAT_R8G8_UINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_R16_UINT:
    case PIPE_FORMAT_R16G16_UINT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
