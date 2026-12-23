@@ -39,3 +39,7 @@ idep_pco_usclib = declare_dependency(
   sources : [pco_usclib],
   include_directories : include_directories('.'),
 )
+
+idep_pco_usclib_headers = declare_dependency(
+  sources : [pco_usclib[1]],
+)

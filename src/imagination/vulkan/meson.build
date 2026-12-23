@@ -69,6 +69,7 @@ pvr_deps = [
   dep_valgrind,
   idep_mesautil,
   idep_pco_uscgen_programs,
+  idep_pco_usclib_headers,
   idep_pdsc_precomp_programs,
   idep_pvr_driver_ds,
   idep_vulkan_runtime,
