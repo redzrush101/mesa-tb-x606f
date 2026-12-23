@@ -807,6 +807,21 @@ powervr_zls_format(enum pipe_format format)
 }
 
 void
+powervr_batch_note_raster(struct powervr_batch *batch,
+                          const struct pipe_scissor_state *rect)
+{
+   struct pipe_scissor_state *bounds = &batch->raster_bounds;
+   if (!bounds->maxx) {
+      *bounds = *rect;
+      return;
+   }
+   bounds->minx = MIN2(bounds->minx, rect->minx);
+   bounds->miny = MIN2(bounds->miny, rect->miny);
+   bounds->maxx = MAX2(bounds->maxx, rect->maxx);
+   bounds->maxy = MAX2(bounds->maxy, rect->maxy);
+}
+
+void
 powervr_batch_note_color(struct powervr_batch *batch,
                          uint32_t stores,
                          uint32_t overwrite)
@@ -876,10 +891,9 @@ powervr_pbe_source_format(enum pipe_format format)
 
 static void
 powervr_get_pbe_surf_params(const struct powervr_attachment *att,
-                            const struct pipe_framebuffer_state *base,
+                            const struct pipe_scissor_state *bounds,
                             struct pvr_rogue_pbe_surf_params *surf,
                             struct pvr_rogue_pbe_render_params *render,
-                            enum pipe_format fs_output_format,
                             unsigned mrt_index)
 {
    const enum pipe_format format = powervr_fs_output_format(att->format);
@@ -913,17 +927,15 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
    };
 
    *render = (struct pvr_rogue_pbe_render_params){
-      .min_x_clip = 0,
-      .max_x_clip = MAX2(base->width, 1) - 1,
-      .min_y_clip = 0,
-      .max_y_clip = MAX2(base->height, 1) - 1,
+      .min_x_clip = bounds->minx,
+      .max_x_clip = bounds->maxx - 1,
+      .min_y_clip = bounds->miny,
+      .max_y_clip = bounds->maxy - 1,
       .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0,
       .slice = att->phys_depth ? att->first_layer : 0,
       .mrt_index = mrt_index,
       .z_only_render = false,
    };
-
-   (void)fs_output_format;
 }
 
 /* Dwords of accumulated color the background clear program stores for a
@@ -1592,6 +1604,30 @@ powervr_zls_eligible(const struct powervr_batch *batch)
    return true;
 }
 
+/* Temporary A/B switch for the tablet: restore full-target processing. */
+static bool
+powervr_full_target(void)
+{
+   return debug_get_bool_option("POWERVR_FULL_TARGET", false);
+}
+
+static bool
+powervr_batch_can_clip(const struct powervr_batch *batch)
+{
+   const struct powervr_framebuffer_state *fb = batch->fb;
+   if (powervr_full_target() ||
+       batch->has_clear || batch->non_pbe_write || fb->has_zs ||
+       fb->base.samples > 1 || fb->nr_present != 1 ||
+       !batch->rt_load_mask || !batch->raster_bounds.maxx)
+      return false;
+
+   const unsigned slot = ffs(batch->rt_load_mask) - 1;
+   const enum pipe_format format = powervr_fs_output_format(fb->att[slot].format);
+   return fb->base.cbufs[slot].texture->target == PIPE_TEXTURE_2D &&
+          (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           format == PIPE_FORMAT_B8G8R8A8_UNORM);
+}
+
 bool
 powervr_batch_submit(struct powervr_batch *batch)
 {
@@ -1613,7 +1649,6 @@ powervr_batch_submit(struct powervr_batch *batch)
    struct powervr_pool_alloc vdm_alloc, terminate_alloc, scissor_alloc;
    uint32_t geom_stream[48];
    uint32_t geom_stream_len;
-   uint32_t tx, ty;
    uint32_t *scissor;
    uint8_t *frag_stream;
    uint32_t frag_stream_len;
@@ -1622,8 +1657,15 @@ powervr_batch_submit(struct powervr_batch *batch)
 
    assert(fb && batch->rt && (batch->has_draws || batch->has_clear));
 
-   tx = DIV_ROUND_UP(fb->base.width, 16);
-   ty = DIV_ROUND_UP(fb->base.height, 16);
+   struct pipe_scissor_state bounds = {
+      .maxx = MAX2(fb->base.width, 1), .maxy = MAX2(fb->base.height, 1),
+   };
+   const struct pipe_scissor_state *raster = &batch->raster_bounds;
+   const bool clipped = powervr_batch_can_clip(batch) &&
+      (raster->minx || raster->miny ||
+       raster->maxx < bounds.maxx || raster->maxy < bounds.maxy);
+   if (clipped)
+      bounds = *raster;
 
    {
       unsigned output_reg = 0;
@@ -1651,8 +1693,7 @@ powervr_batch_submit(struct powervr_batch *batch)
             continue;
          }
 
-         powervr_get_pbe_surf_params(att, &fb->base, &surf, &render,
-                                     PIPE_FORMAT_NONE, emit);
+         powervr_get_pbe_surf_params(att, &bounds, &surf, &render, emit);
          /* Each PBE emit sources its pixels from one of the USC output
           * registers. A wide MRT can run past that window, and silently
           * aliasing two targets onto the last register would write the
@@ -1801,7 +1842,7 @@ powervr_batch_submit(struct powervr_batch *batch)
          return false;
 
       frag.enable_bg_tag = true;
-      frag.process_empty_tiles = true;
+      frag.process_empty_tiles = !clipped;
    }
 
    frag.bgnd_words[0] = bgnd_words[0];
@@ -1838,7 +1879,12 @@ powervr_batch_submit(struct powervr_batch *batch)
       if (!words)
          return false;
 
-      count = powervr_ppp_pack_terminate(words, tx, ty);
+      /* GE8320 uses 16x16 tiles. PPP bounds are inclusive tile indices;
+       * PBE above uses inclusive pixels, including on a pre-terminate PR.
+       */
+      count = powervr_ppp_pack_terminate_pixels(words, bounds.minx,
+                                               bounds.miny, bounds.maxx,
+                                               bounds.maxy);
       assert(count == ARRAY_SIZE(ppp_terminate_words));
 
       powervr_vdm_emit_ppp(&batch->vdm, terminate_alloc.dev_addr, count);

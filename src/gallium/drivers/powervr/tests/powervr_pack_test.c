@@ -493,6 +493,139 @@ test_ppp_depth_feedback(void)
 }
 
 static void
+test_ppp_terminate_edges(void)
+{
+   static const struct {
+      uint32_t minx, miny, maxx, maxy;
+      uint32_t left, top, right, bottom;
+   } cases[] = {
+      /* Exclusive pixel edges on both sides of a 16x16 boundary. */
+      { 0, 0, 15, 15, 0, 0, 0, 0 },
+      { 0, 0, 16, 16, 0, 0, 0, 0 },
+      { 0, 0, 17, 17, 0, 0, 1, 1 },
+      { 15, 15, 16, 16, 0, 0, 0, 0 },
+      { 15, 15, 17, 17, 0, 0, 1, 1 },
+      { 16, 16, 17, 17, 1, 1, 1, 1 },
+      { 1, 2, 31, 33, 0, 0, 1, 2 },
+      /* NPOT framebuffer edges: 1280x800 and one pixel less in each axis. */
+      { 0, 0, 1280, 800, 0, 0, 79, 49 },
+      { 0, 0, 1279, 799, 0, 0, 79, 49 },
+      { 1264, 784, 1280, 800, 79, 49, 79, 49 },
+      { 1265, 785, 1280, 800, 79, 49, 79, 49 },
+      { 64, 32, 1279, 799, 4, 2, 79, 49 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      uint32_t words[3];
+      struct ROGUE_TA_STATE_TERMINATE0 term0;
+      struct ROGUE_TA_STATE_TERMINATE1 term1;
+
+      CHECK_EQ(powervr_ppp_pack_terminate_pixels(words, cases[i].minx,
+                                                 cases[i].miny, cases[i].maxx,
+                                                 cases[i].maxy), 3);
+      ROGUE_TA_STATE_TERMINATE0_unpack(&words[1], &term0);
+      ROGUE_TA_STATE_TERMINATE1_unpack(&words[2], &term1);
+      CHECK_EQ(term1.clip_left, cases[i].left);
+      CHECK_EQ(term0.clip_top, cases[i].top);
+      CHECK_EQ(term0.clip_right, cases[i].right);
+      CHECK_EQ(term0.clip_bottom, cases[i].bottom);
+   }
+
+   /* The full 1280x800 framebuffer is exactly the old full terminate. */
+   uint32_t clipped[3], full[3];
+   powervr_ppp_pack_terminate_pixels(clipped, 0, 0, 1280, 800);
+   powervr_ppp_pack_terminate(full, 0, 0, 1280 / 16 - 1, 800 / 16 - 1);
+   CHECK(!memcmp(clipped, full, sizeof(clipped)));
+}
+
+static void
+test_raster_bounds(void)
+{
+   struct powervr_batch *batch = rzalloc(NULL, struct powervr_batch);
+   const struct pipe_scissor_state first = { 10, 20, 30, 40 };
+
+   CHECK(batch);
+   powervr_batch_note_raster(batch, &first);
+   CHECK_EQ(batch->raster_bounds.minx, 10);
+   CHECK_EQ(batch->raster_bounds.maxx, 30);
+
+   /* Disjoint boxes grow the union to their bounding box. */
+   const struct pipe_scissor_state far = { 100, 5, 120, 50 };
+   powervr_batch_note_raster(batch, &far);
+   CHECK_EQ(batch->raster_bounds.minx, 10);
+   CHECK_EQ(batch->raster_bounds.miny, 5);
+   CHECK_EQ(batch->raster_bounds.maxx, 120);
+   CHECK_EQ(batch->raster_bounds.maxy, 50);
+
+   /* A one-pixel sliver at the far edge extends the union exactly, and a
+    * contained draw never shrinks or moves it. Only nonempty scissor rects
+    * reach this helper.
+    */
+   const struct pipe_scissor_state sliver = { 120, 50, 121, 51 };
+   const struct pipe_scissor_state inside = { 20, 10, 25, 15 };
+   powervr_batch_note_raster(batch, &sliver);
+   powervr_batch_note_raster(batch, &inside);
+   CHECK_EQ(batch->raster_bounds.minx, 10);
+   CHECK_EQ(batch->raster_bounds.miny, 5);
+   CHECK_EQ(batch->raster_bounds.maxx, 121);
+   CHECK_EQ(batch->raster_bounds.maxy, 51);
+
+   /* A rolled-back wider draw after a narrower one still wins. */
+   const struct pipe_scissor_state wide = { 0, 0, 200, 60 };
+   powervr_batch_note_raster(batch, &wide);
+   CHECK_EQ(batch->raster_bounds.minx, 0);
+   CHECK_EQ(batch->raster_bounds.maxy, 60);
+
+   /* A new batch starts from zero, so nothing leaks from the previous one. */
+   struct powervr_batch *next = rzalloc(NULL, struct powervr_batch);
+   CHECK(next);
+   const struct pipe_scissor_state narrow = { 70, 80, 90, 95 };
+   powervr_batch_note_raster(next, &narrow);
+   CHECK_EQ(next->raster_bounds.minx, 70);
+   CHECK_EQ(next->raster_bounds.miny, 80);
+   CHECK_EQ(next->raster_bounds.maxx, 90);
+   CHECK_EQ(next->raster_bounds.maxy, 95);
+
+   ralloc_free(next);
+   ralloc_free(batch);
+}
+
+static void
+test_mrt_load_masks(void)
+{
+   struct powervr_batch *batch = rzalloc(NULL, struct powervr_batch);
+   CHECK(batch);
+
+   /* First use of two slots: both need their old contents. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(0) | BITFIELD_BIT(2), 0);
+   CHECK_EQ(batch->rt_load_mask, BITFIELD_BIT(0) | BITFIELD_BIT(2));
+   CHECK_EQ(batch->rt_store_mask, BITFIELD_BIT(0) | BITFIELD_BIT(2));
+
+   /* A later slot joins the loads; an already defined slot does not. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(1) | BITFIELD_BIT(2), 0);
+   CHECK_EQ(batch->rt_load_mask,
+            BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(2));
+
+   /* A first full clear of a slot drops its load, but it is still stored. */
+   ralloc_free(batch);
+   batch = rzalloc(NULL, struct powervr_batch);
+   CHECK(batch);
+   powervr_batch_note_color(batch, BITFIELD_BIT(0) | BITFIELD_BIT(2),
+                            BITFIELD_BIT(0) | BITFIELD_BIT(2));
+   CHECK_EQ(batch->rt_load_mask, 0);
+   CHECK_EQ(batch->rt_store_mask, BITFIELD_BIT(0) | BITFIELD_BIT(2));
+
+   /* Mixed clear: a written-but-uncleared target still loads. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(1), 0);
+   CHECK_EQ(batch->rt_load_mask, BITFIELD_BIT(1));
+
+   /* A partial write to an already stored target adds no load. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(0), 0);
+   CHECK_EQ(batch->rt_load_mask, BITFIELD_BIT(1));
+
+   ralloc_free(batch);
+}
+
+static void
 test_ppp_terminate(void)
 {
    uint32_t words[3];
@@ -501,7 +634,7 @@ test_ppp_terminate(void)
    struct ROGUE_TA_STATE_TERMINATE0 term0;
    struct ROGUE_TA_STATE_TERMINATE1 term1;
 
-   count = powervr_ppp_pack_terminate(words, 5, 4);
+   count = powervr_ppp_pack_terminate(words, 1, 2, 4, 3);
    CHECK_EQ(count, 3);
 
    ROGUE_TA_STATE_HEADER_unpack(&words[0], &header);
@@ -510,10 +643,11 @@ test_ppp_terminate(void)
    ROGUE_TA_STATE_TERMINATE0_unpack(&words[1], &term0);
    CHECK_EQ(term0.clip_right, 4);
    CHECK_EQ(term0.clip_bottom, 3);
+   CHECK_EQ(term0.clip_top, 2);
 
    ROGUE_TA_STATE_TERMINATE1_unpack(&words[2], &term1);
    CHECK_EQ(term1.render_target, 0);
-   CHECK_EQ(term1.clip_left, 0);
+   CHECK_EQ(term1.clip_left, 1);
 }
 
 static void
@@ -2614,6 +2748,9 @@ int main(void)
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
    test_ppp_terminate();
+   test_ppp_terminate_edges();
+   test_raster_bounds();
+   test_mrt_load_masks();
    test_scissor();
    test_geom_stream(&info);
    test_index_list();

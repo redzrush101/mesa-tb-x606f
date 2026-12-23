@@ -151,6 +151,10 @@ struct _pco_fs_data;
 uint32_t powervr_ppp_fs_passtype(const struct _pco_fs_data *fs);
 
 /* Three-word PPP terminate record: header + terminate0 + terminate1. */
-uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t tx, uint32_t ty);
+uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t left,
+                                    uint32_t top, uint32_t right, uint32_t bottom);
+uint32_t powervr_ppp_pack_terminate_pixels(uint32_t *dst, uint32_t minx,
+                                           uint32_t miny, uint32_t maxx,
+                                           uint32_t maxy);
 
 #endif /* POWERVR_PPP_H */

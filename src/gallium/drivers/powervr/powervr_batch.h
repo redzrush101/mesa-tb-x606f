@@ -141,6 +141,7 @@ struct powervr_batch {
    bool has_clear;
    bool has_draws;
    bool non_pbe_write;
+   struct pipe_scissor_state raster_bounds; /* Half-open; initially empty. */
    struct powervr_zs_usage zs_usage;
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
@@ -200,6 +201,8 @@ void powervr_batch_refs_init(struct powervr_batch *batch);
 void powervr_batch_refs_fini(struct powervr_batch *batch);
 bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res);
+void powervr_batch_note_raster(struct powervr_batch *batch,
+                               const struct pipe_scissor_state *rect);
 bool powervr_batch_add_variant(struct powervr_batch *batch,
                                struct powervr_variant *variant);
 bool powervr_batch_add_bo(struct powervr_batch *batch,

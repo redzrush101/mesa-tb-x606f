@@ -422,7 +422,8 @@ uint32_t powervr_ppp_pack_clear(uint32_t *dst,
    return dst - start;
 }
 
-uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t tx, uint32_t ty)
+uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t left,
+                                    uint32_t top, uint32_t right, uint32_t bottom)
 {
    uint32_t *start = dst;
 
@@ -432,16 +433,29 @@ uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t tx, uint32_t ty)
    dst += ROGUE_TA_STATE_HEADER_length;
 
    POWERVR_PACK (dst, TA_STATE_TERMINATE0, term0) {
-      term0.clip_right = tx - 1;
-      term0.clip_bottom = ty - 1;
+      term0.clip_right = right;
+      term0.clip_top = top;
+      term0.clip_bottom = bottom;
    }
    dst += ROGUE_TA_STATE_TERMINATE0_length;
 
    POWERVR_PACK (dst, TA_STATE_TERMINATE1, term1) {
       term1.render_target = 0;
-      term1.clip_left = 0;
+      term1.clip_left = left;
    }
    dst += ROGUE_TA_STATE_TERMINATE1_length;
 
    return dst - start;
+}
+
+uint32_t powervr_ppp_pack_terminate_pixels(uint32_t *dst, uint32_t minx,
+                                           uint32_t miny, uint32_t maxx,
+                                           uint32_t maxy)
+{
+   assert(minx < maxx && miny < maxy);
+   /* PPP terminate fields are inclusive 16x16 tile indices: round the
+    * starting edge down and the exclusive ending edge up.
+    */
+   return powervr_ppp_pack_terminate(dst, minx / 16, miny / 16,
+                                    (maxx - 1) / 16, (maxy - 1) / 16);
 }
