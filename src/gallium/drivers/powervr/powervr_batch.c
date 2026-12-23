@@ -834,6 +834,7 @@ bool powervr_batch_clear(struct powervr_batch *batch,
 
    assert(batch->fb->nr_present == 1 && batch->fb->att[slot].present);
    const enum pipe_format format = batch->fb->att[slot].format;
+   powervr_batch_cancel_discard(batch);
    batch->has_clear = true;
    batch->has_color_writes = true;
    batch->clear_dwords = powervr_clear_color_dwords(format);
@@ -1585,6 +1586,56 @@ powervr_batch_overlap_safe(const struct powervr_batch *batch)
    return true;
 }
 
+static bool
+powervr_discard_private(struct pipe_resource *pres)
+{
+   return !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                         PIPE_BIND_DISPLAY_TARGET)) &&
+          !pvr_drm_bo_is_shared(powervr_resource(pres)->bo);
+}
+
+void
+powervr_invalidate_resource(struct pipe_context *pctx,
+                            struct pipe_resource *pres)
+{
+   struct powervr_batch *batch = powervr_context(pctx)->recording;
+
+   /* No buffer/range renaming and no resource-wide validity bit: this only
+    * annotates an unsubmitted pass on the exact single-subresource texture.
+    * Keep all MSAA backing (potential resolve sources).
+    */
+   if (!batch || pres->target != PIPE_TEXTURE_2D || pres->last_level ||
+       pres->array_size != 1 || pres->depth0 != 1 || pres->nr_samples > 1 ||
+       !powervr_discard_private(pres))
+      return;
+
+   const struct powervr_framebuffer_state *fb = batch->fb;
+   if (fb->base.samples > 1)
+      return;
+
+   for (unsigned i = 0; i < fb->nr_atts; ++i) {
+      if (fb->base.cbufs[i].texture == pres)
+         batch->rt_discard_mask |= BITFIELD_BIT(i);
+   }
+   if (fb->has_zs && fb->base.zsbuf.texture == pres)
+      batch->discard_zs = true;
+}
+
+/* Called under the same lock used to mark a BO for FD export. Retain the
+ * unchanged stream as a fallback if export won the race with submit.
+ */
+static bool
+powervr_batch_discard_still_private(const struct powervr_batch *batch)
+{
+   u_foreach_bit (i, batch->rt_discard_mask) {
+      if (!powervr_discard_private(batch->fb->base.cbufs[i].texture))
+         return false;
+   }
+
+   return !batch->discard_zs ||
+          powervr_discard_private(batch->fb->base.zsbuf.texture);
+}
+
 enum powervr_submit_result
 powervr_submit_batch(struct powervr_context *ctx,
                      struct powervr_batch *batch,
@@ -1597,11 +1648,20 @@ powervr_submit_batch(struct powervr_context *ctx,
                                     : ctx->compute.ctx;
    bool uncertain = false;
    int ret;
+   struct pvr_drm_render_submit fallback;
+   const struct pvr_drm_render_submit *render = payload->render;
 
    simple_mtx_lock(&screen->writer_lock);
+   if (payload->engine == POWERVR_SUBMIT_RENDER &&
+       render->frag.bytes != render->pr.bytes &&
+       !powervr_batch_discard_still_private(batch)) {
+      fallback = *render;
+      fallback.frag = render->pr;
+      render = &fallback;
+   }
    ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
       payload->engine == POWERVR_SUBMIT_RENDER
-         ? pvr_drm_render_submit_checked(drm_ctx, payload->render, &uncertain)
+         ? pvr_drm_render_submit_checked(drm_ctx, render, &uncertain)
          : pvr_drm_submit_checked(drm_ctx, payload->cdm, payload->cdm_syncs,
                                &uncertain);
    if (ret) {
@@ -1621,6 +1681,57 @@ powervr_submit_batch(struct powervr_context *ctx,
    return POWERVR_SUBMIT_ACCEPTED;
 }
 
+static bool
+powervr_batch_pbe(struct powervr_batch *batch,
+                  const struct pvr_device_info *dev_info,
+                  const struct pipe_scissor_state *bounds, uint32_t stores,
+                  struct powervr_frag_params *frag, unsigned *pixel_width)
+{
+   uint32_t states[PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_STATE_WORDS];
+   const unsigned max_src_regs =
+      PVR_HAS_FEATURE(dev_info, eight_output_registers) ? 8 : 4;
+   unsigned emit = 0, output_reg = 0;
+
+   memset(frag->pbe_reg_words, 0, sizeof(frag->pbe_reg_words));
+   for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
+      const struct powervr_attachment *att = &batch->fb->att[i];
+      if (!att->present)
+         continue;
+
+      if ((stores & BITFIELD_BIT(i)) && emit < PVR_MAX_COLOR_ATTACHMENTS) {
+         struct pvr_rogue_pbe_surf_params surf;
+         struct pvr_rogue_pbe_render_params render;
+
+         if (output_reg >= max_src_regs) {
+            mesa_loge("powervr: color target %u starts at register %u, past "
+                      "the %u-register PBE source window", i, output_reg,
+                      max_src_regs);
+            return false;
+         }
+
+         powervr_get_pbe_surf_params(att, bounds, &surf, &render, emit);
+         render.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + output_reg;
+         render.z_only_render = !batch->has_color_writes;
+         pvr_rogue_setup_pbe_state(dev_info, &surf, &render,
+                                  &states[emit * ROGUE_NUM_PBESTATE_STATE_WORDS],
+                                  frag->pbe_reg_words[emit]);
+         emit++;
+      }
+
+      /* Dropping a PBE emit must not move any USC output register. */
+      output_reg += powervr_pbe_accum_dwords(att->format);
+   }
+
+   if (!emit) {
+      /* A render with no color stores still requires an end-of-tile event. */
+      pvr_rogue_setup_pbe_empty_state(states);
+      emit = 1;
+   }
+
+   *pixel_width = MAX2(output_reg, 2);
+   return powervr_batch_setup_eot(batch, states, emit, &frag->eot_pds_data_offset);
+}
+
 bool
 powervr_batch_submit(struct powervr_batch *batch)
 {
@@ -1630,12 +1741,8 @@ powervr_batch_submit(struct powervr_batch *batch)
    struct powervr_framebuffer_state *fb = batch->fb;
    struct pvr_drm_render_submit submit = { 0 };
    struct powervr_frag_params frag = { 0 };
-   uint32_t pbe_state_words[PVR_MAX_COLOR_ATTACHMENTS *
-                            ROGUE_NUM_PBESTATE_STATE_WORDS] = { 0 };
-   uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS *
-                          ROGUE_NUM_PBESTATE_REG_WORDS] = { 0 };
-   unsigned nr_pbe = 0;
-   unsigned pbe_pixel_width = 2;
+   unsigned pbe_pixel_width;
+   _Alignas(uint32_t) uint8_t final_stream[POWERVR_FRAG_STREAM_SIZE];
    struct powervr_pool_alloc vdm_alloc, terminate_alloc, scissor_alloc;
    uint32_t geom_stream[48];
    uint32_t geom_stream_len;
@@ -1662,83 +1769,9 @@ powervr_batch_submit(struct powervr_batch *batch)
    if (clipped)
       bounds = *raster;
 
-   {
-      unsigned output_reg = 0;
-      unsigned emit = 0;
-      /* Only attachments that store have anything for the PBE to write
-       * back; loaded but untouched tile contents are discarded.
-       */
-      const uint32_t live = batch->rt_store_mask;
-
-      for (unsigned i = 0; i < fb->nr_atts; i++) {
-         const struct powervr_attachment *att = &fb->att[i];
-         struct pvr_rogue_pbe_surf_params surf = { 0 };
-         struct pvr_rogue_pbe_render_params render = { 0 };
-
-         if (!att->present)
-            continue;
-
-         /* Only render targets that were written (or loaded) hold defined
-          * tile data. An attached but untouched target must keep its stored
-          * contents, so it gets no PBE emit.
-          */
-         if (!(live & BITFIELD_BIT(i)) ||
-             emit >= PVR_MAX_COLOR_ATTACHMENTS) {
-            output_reg += powervr_pbe_accum_dwords(att->format);
-            continue;
-         }
-
-         powervr_get_pbe_surf_params(att, &bounds, &surf, &render, emit);
-         /* Each PBE emit sources its pixels from one of the USC output
-          * registers. A wide MRT can run past that window, and silently
-          * aliasing two targets onto the last register would write the
-          * wrong attachment: report it instead of clamping.
-          */
-         const unsigned max_src_regs =
-            PVR_HAS_FEATURE(dev_info, eight_output_registers) ? 8 : 4;
-
-         if (output_reg >= max_src_regs) {
-            mesa_loge("powervr: color target %u starts at register %u, past "
-                      "the %u-register PBE source window",
-                      i, output_reg, max_src_regs);
-            return false;
-         }
-
-         render.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + output_reg;
-         /* A depth/stencil-only clear draw must not enable an unprogrammed
-          * color background: only geometry that writes color sets this.
-          */
-         render.z_only_render = !batch->has_color_writes;
-
-         pvr_rogue_setup_pbe_state(dev_info,
-                                  &surf,
-                                  &render,
-                                  &pbe_state_words[emit *
-                                                   ROGUE_NUM_PBESTATE_STATE_WORDS],
-                                  &pbe_reg_words[emit *
-                                                 ROGUE_NUM_PBESTATE_REG_WORDS]);
-         emit++;
-         output_reg += powervr_pbe_accum_dwords(att->format);
-      }
-      nr_pbe = emit;
-
-      if (!nr_pbe) {
-         /* Depth/stencil-only target: one empty no-output emit. */
-         struct pvr_rogue_pbe_surf_params surf = { 0 };
-         struct pvr_rogue_pbe_render_params render = {
-            .z_only_render = true,
-         };
-
-         pvr_rogue_setup_pbe_state(dev_info,
-                                  &surf,
-                                  &render,
-                                  pbe_state_words,
-                                  pbe_reg_words);
-         nr_pbe = 1;
-      }
-
-      pbe_pixel_width = MAX2(output_reg, 2);
-   }
+   if (!powervr_batch_pbe(batch, dev_info, &bounds, batch->rt_store_mask,
+                          &frag, &pbe_pixel_width))
+      return false;
 
    if (fb->has_zs) {
       const struct powervr_attachment *zs = &fb->zs;
@@ -1826,9 +1859,6 @@ powervr_batch_submit(struct powervr_batch *batch)
                          : PVR_DEV_ADDR_INVALID;
    frag.samples = MAX2(fb->base.samples, 1);
 
-   memcpy(frag.pbe_reg_words[0], pbe_reg_words,
-          nr_pbe * ROGUE_NUM_PBESTATE_REG_WORDS * sizeof(uint64_t));
-
    const uint32_t initial_load = batch->has_clear ? 0 : batch->rt_load_mask;
    /* A color defined by an initial background clear can also contain
     * fragments by the time it is spilled. A resume must load that color,
@@ -1871,10 +1901,6 @@ powervr_batch_submit(struct powervr_batch *batch)
                                    0,
                                    &frag.isp_ctl_bits,
                                    &frag.pixel_ctl);
-
-   if (!powervr_batch_setup_eot(batch, pbe_state_words, nr_pbe,
-                                &frag.eot_pds_data_offset))
-      return false;
 
    /* Terminate PPP record. */
    {
@@ -1963,6 +1989,31 @@ powervr_batch_submit(struct powervr_batch *batch)
       frag_stream = frag_map;
    }
 
+   const uint32_t discard_color = batch->rt_store_mask & batch->rt_discard_mask;
+   const bool discard_zs = batch->discard_zs &&
+      (frag.zls.zstore || frag.zls.sstore);
+   bool final_discard = (discard_color || discard_zs) &&
+      !batch->non_pbe_write && !batch->was_predicated &&
+      !powervr_query_batch_has_visibility(batch) &&
+      !ctx->query.render_cond_query && !powervr_xfb_query_active(ctx);
+   if (final_discard && discard_color) {
+      /* Optional EOT allocation must not fail the whole render. The full
+       * stream is already packed and can be reused for both jobs.
+       */
+      final_discard = powervr_batch_pbe(batch, dev_info, &bounds,
+                                       batch->rt_store_mask & ~discard_color,
+                                       &frag, &pbe_pixel_width);
+   }
+   if (final_discard) {
+      /* PR keeps the full store and both original BG programs. */
+      if (discard_zs)
+         frag.zls.zstore = frag.zls.sstore = false;
+
+      const unsigned len = powervr_vdm_pack_frag_stream(final_stream, &frag, dev_info);
+      assert(len == frag_stream_len);
+      (void)len;
+   }
+
    batch->fence = powervr_fence_create(ctx, false);
    struct powervr_writer_record *writer;
    if (!batch->fence || !powervr_writer_record_create(screen, batch, &writer))
@@ -1998,11 +2049,9 @@ powervr_batch_submit(struct powervr_batch *batch)
       .size_B = frag_stream_len,
       .flags = frag_flags,
    };
-   submit.frag = (struct pvr_drm_stream){
-      .bytes = frag_stream,
-      .size_B = frag_stream_len,
-      .flags = frag_flags,
-   };
+   submit.frag = submit.pr;
+   if (final_discard)
+      submit.frag.bytes = final_stream;
 
    const struct powervr_fence *completion = (const struct powervr_fence *)batch->fence;
    submit.geom_syncs.waits = waits;

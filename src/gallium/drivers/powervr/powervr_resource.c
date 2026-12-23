@@ -464,7 +464,9 @@ powervr_resource_get_handle(struct pipe_screen *pscreen,
     * already submitted can be published (the caller must submit a recording
     * batch before handing the handle out).
     */
+   simple_mtx_lock(&screen->writer_lock);
    pvr_drm_bo_mark_shared(res->bo);
+   simple_mtx_unlock(&screen->writer_lock);
 
    if (pctx) {
       struct powervr_context *ctx = powervr_context(pctx);

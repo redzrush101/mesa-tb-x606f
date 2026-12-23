@@ -596,6 +596,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.destroy = powervr_context_destroy;
    ctx->base.flush = powervr_context_flush_cb;
    ctx->base.fence_server_sync = powervr_fence_server_sync;
+   ctx->base.invalidate_resource = powervr_invalidate_resource;
    ctx->base.get_device_reset_status = powervr_context_get_device_reset_status;
 
    ctx->screen = screen;

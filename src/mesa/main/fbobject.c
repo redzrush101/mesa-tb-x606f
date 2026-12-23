@@ -53,6 +53,7 @@
 #include "texobj.h"
 #include "api_exec_decl.h"
 
+#include "util/format/u_format.h"
 #include "util/u_memory.h"
 #include "state_tracker/st_cb_eglimage.h"
 #include "state_tracker/st_context.h"
@@ -5738,51 +5739,41 @@ get_fb_attachment_index(struct gl_context *ctx, struct gl_framebuffer *fb,
    }
 }
 
-static void
-do_discard_framebuffer(struct gl_context *ctx, struct gl_framebuffer *fb,
-                       struct gl_renderbuffer_attachment *att)
+static struct pipe_resource *
+discard_attachment_resource(const struct gl_framebuffer *fb, unsigned buffer)
 {
-   struct pipe_resource *prsc;
-
-   if (!att->Renderbuffer || !att->Complete)
-      return;
-
-   prsc = att->Renderbuffer->texture;
-
-   /* using invalidate_resource will only work for simple 2D resources */
-   if (prsc->depth0 != 1 || prsc->array_size != 1 || prsc->last_level != 0)
-      return;
-
-   if (ctx->pipe->invalidate_resource)
-      ctx->pipe->invalidate_resource(ctx->pipe, prsc);
+   const struct gl_renderbuffer_attachment *att = &fb->Attachment[buffer];
+   return att->Renderbuffer && att->Complete ? att->Renderbuffer->texture : NULL;
 }
 
 static void
 discard_attachments(struct gl_context *ctx, struct gl_framebuffer *fb,
                     uint32_t mask)
 {
-   const uint32_t zsmask = BITFIELD_BIT(BUFFER_DEPTH) | BITFIELD_BIT(BUFFER_STENCIL);
+   if (!mask || !ctx->pipe->invalidate_resource)
+      return;
 
-   /* If we're asked to invalidate just depth or just stencil, but the
-    * attachment is packed depth/stencil, then we can only use
-    * DiscardFramebuffer if the attachments list includes both depth
-    * and stencil and they both point at the same renderbuffer.
-    *
-    * Note EXT_discard_framebuffer says that discarding only one component
-    * of a packed z/s implicitly discards both.  But glInvalidateFramebuffer
-    * does not appear to specify the behavior.  So this may be overly
-    * conservative.
-    */
-   if ((mask & zsmask) && ((mask & zsmask) != zsmask) &&
-       (fb->Attachment[BUFFER_DEPTH].Renderbuffer ==
-             fb->Attachment[BUFFER_STENCIL].Renderbuffer)) {
-      mask &= ~zsmask;
-   }
+   FLUSH_VERTICES(ctx, 0, 0);
 
    u_foreach_bit (b, mask) {
-      struct gl_renderbuffer_attachment *att = &fb->Attachment[b];
+      struct pipe_resource *prsc = discard_attachment_resource(fb, b);
 
-      do_discard_framebuffer(ctx, fb, att);
+      /* Gallium has no subresource or aspect argument for this hook. */
+      if (!prsc || prsc->depth0 != 1 || prsc->array_size != 1 ||
+          prsc->last_level != 0)
+         continue;
+
+      if (b == BUFFER_DEPTH || b == BUFFER_STENCIL) {
+         const struct util_format_description *desc =
+            util_format_description(prsc->format);
+         const unsigned other = b == BUFFER_DEPTH ? BUFFER_STENCIL : BUFFER_DEPTH;
+         if (util_format_has_depth(desc) && util_format_has_stencil(desc) &&
+             (!(mask & BITFIELD_BIT(other)) ||
+              discard_attachment_resource(fb, other) != prsc))
+            continue;
+      }
+
+      ctx->pipe->invalidate_resource(ctx->pipe, prsc);
    }
 }
 

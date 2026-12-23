@@ -166,6 +166,7 @@ __wrap_powervr_variant_get(struct powervr_context *ctx,
 static bool mock_submit_ok;
 static int mock_submit_ret;
 static bool mock_submit_uncertain;
+static bool mock_distinct_final;
 static unsigned batch_destroys;
 
 WRAP(powervr_batch_submit);
@@ -185,6 +186,7 @@ int __wrap_pvr_drm_render_submit_checked(struct pvr_drm_ctx *ctx,
                                      const struct pvr_drm_render_submit *submit,
                                      bool *uncertain)
 {
+   mock_distinct_final = submit->frag.bytes != submit->pr.bytes;
    *uncertain = mock_submit_uncertain;
    return mock_submit_ret;
 }
@@ -196,6 +198,66 @@ int __wrap_pvr_drm_submit_checked(struct pvr_drm_ctx *ctx,
 {
    *uncertain = mock_submit_uncertain;
    return mock_submit_ret;
+}
+
+static void
+test_invalidate(struct powervr_screen *screen)
+{
+   struct pvr_drm_bo bo = { 0 };
+   struct powervr_resource res = { .bo = &bo, .base = {
+      .target = PIPE_TEXTURE_2D, .depth0 = 1, .array_size = 1,
+   } };
+   struct powervr_framebuffer_state fb = { .nr_atts = 2, .has_zs = true };
+   struct powervr_context ctx = { .screen = screen };
+   struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .vis_slot = UINT32_MAX,
+                                  .rt_store_mask = 3, .rt_load_mask = 3 };
+   ctx.recording = &batch;
+   fb.base.cbufs[1].texture = &res.base;
+
+   res.base.last_level = 1;
+   powervr_invalidate_resource(&ctx.base, &res.base);
+   CHECK(!batch.rt_discard_mask);
+   res.base.last_level = 0;
+   res.base.nr_samples = 4;
+   powervr_invalidate_resource(&ctx.base, &res.base);
+   CHECK(!batch.rt_discard_mask);
+   res.base.nr_samples = 0;
+   res.base.bind = PIPE_BIND_SCANOUT;
+   powervr_invalidate_resource(&ctx.base, &res.base);
+   CHECK(!batch.rt_discard_mask);
+   res.base.bind = PIPE_BIND_RENDER_TARGET;
+   powervr_invalidate_resource(&ctx.base, &res.base);
+   CHECK(batch.rt_discard_mask == 2 && !batch.discard_zs);
+   CHECK(batch.rt_store_mask == 3 && batch.rt_load_mask == 3);
+
+   /* The preserving PR stream is also the final stream if another context
+    * exports the resource after it was invalidated.
+    */
+   uint8_t pr, final;
+   const struct pvr_drm_render_submit render = {
+      .pr.bytes = &pr, .frag.bytes = &final,
+   };
+   const struct powervr_submit_payload payload = {
+      .engine = POWERVR_SUBMIT_RENDER, .render = &render,
+   };
+   mock_submit_ret = -EIO;
+   CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payload) == POWERVR_SUBMIT_REJECTED);
+   CHECK(mock_distinct_final);
+   pvr_drm_bo_mark_shared(&bo);
+   CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payload) == POWERVR_SUBMIT_REJECTED);
+   CHECK(!mock_distinct_final);
+   powervr_batch_cancel_discard(&batch);
+   powervr_invalidate_resource(&ctx.base, &res.base);
+   CHECK(!batch.rt_discard_mask && !batch.discard_zs);
+
+   p_atomic_set(&bo.shared, 0);
+   fb.base.cbufs[1].texture = NULL;
+   fb.base.zsbuf.texture = &res.base;
+   res.base.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   powervr_invalidate_resource(&ctx.base, &res.base);
+   CHECK(!batch.rt_discard_mask && batch.discard_zs);
+   powervr_batch_cancel_discard(&batch);
+   CHECK(!batch.rt_discard_mask && !batch.discard_zs);
 }
 
 static void
@@ -768,6 +830,7 @@ int main(void)
    test_completion(&screen);
    check_pending_wait_recovery(&screen);
    test_geom_overlap_waits(&screen);
+   test_invalidate(&screen);
    test_submit_ownership(&screen);
    ctx.screen = &screen;
    list_inithead(&ctx.submitted);
@@ -795,7 +858,10 @@ int main(void)
    const unsigned cold = uploads;
    const struct powervr_prepared_draw *p = &batch.prepared;
    CHECK(packet && p->valid == BITFIELD_MASK(6) && cold >= 5);
+   batch.rt_discard_mask = 1;
+   batch.discard_zs = true;
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 100);
+   CHECK(!batch.rt_discard_mask && !batch.discard_zs);
    CHECK(batch.vdm.size == packet * 101 && probes == 1 && uploads == cold);
    for (unsigned i = 1; i <= 100; i++)
       CHECK(!memcmp(batch.vdm.data, (uint8_t *)batch.vdm.data + i * packet, packet));

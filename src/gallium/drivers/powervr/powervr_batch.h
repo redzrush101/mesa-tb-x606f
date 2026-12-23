@@ -159,6 +159,10 @@ struct powervr_batch {
     * loaded, indexed by Gallium color buffer slot. */
    uint32_t rt_store_mask;
    uint32_t rt_load_mask;
+   /* End-of-pass hints only. These must never change spill/restore state. */
+   uint32_t rt_discard_mask;
+   bool discard_zs;
+   bool was_predicated;
    uint32_t clear_dwords;
    uint32_t clear_color[4];
 
@@ -183,6 +187,15 @@ struct powervr_batch {
    struct powervr_query *vis_query;
 };
 
+static inline void
+powervr_batch_cancel_discard(struct powervr_batch *batch)
+{
+   batch->rt_discard_mask = 0;
+   batch->discard_zs = false;
+}
+
+void powervr_invalidate_resource(struct pipe_context *pctx,
+                                 struct pipe_resource *pres);
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
 void powervr_batch_destroy(struct powervr_batch *batch);
 

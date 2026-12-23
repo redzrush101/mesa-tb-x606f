@@ -2046,6 +2046,8 @@ powervr_record_draw(struct powervr_batch *batch,
    batch->max_shared_regs = MAX3(batch->max_shared_regs,
                                  variant->vs_data.common.shareds,
                                  variant->fs_data.common.shareds);
+   powervr_batch_cancel_discard(batch);
+   batch->was_predicated |= ctx->query.render_cond_query != NULL;
    batch->has_draws = true;
    if (!empty) {
       powervr_batch_note_raster(batch, &rect);
@@ -2853,6 +2855,8 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       !batch->has_draws && !batch->has_clear &&
       fb->nr_present > 1 && !fb->has_zs && fb->base.samples <= 1 &&
       x0 == 0 && y0 == 0 && x1 == fb->base.width && y1 == fb->base.height;
+   powervr_batch_cancel_discard(batch);
+   batch->was_predicated |= ctx->query.render_cond_query != NULL;
    batch->has_draws = true;
    const struct pipe_scissor_state rect = { x0, y0, x1, y1 };
    powervr_batch_note_raster(batch, &rect);
