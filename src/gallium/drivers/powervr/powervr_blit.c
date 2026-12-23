@@ -44,6 +44,7 @@ struct powervr_blit {
 
    /* Linear texel fetch with a varying coordinate (framebuffer blits). */
    void *fs_blit[PIPE_MAX_TEXTURE_TYPES];
+   void *fs_nearest_2d;
    /* Indexed by source target and 2x/4x. */
    void *fs_resolve[PIPE_MAX_TEXTURE_TYPES][2];
    /* Exact 2x2 box filter with texel fetch (mipmap generation). */
@@ -122,11 +123,9 @@ powervr_blit_create_vs(bool with_tex)
    return nir;
 }
 
-/* Linear texel fetch for scaled/copied blits: the coordinate is interpolated
- * across the destination rectangle.
- */
 static nir_shader *
-powervr_blit_create_fs_blit(enum pipe_texture_target target, unsigned samples)
+powervr_blit_create_fs_blit(enum pipe_texture_target target, unsigned samples,
+                            bool affine)
 {
    const bool is_array = target == PIPE_TEXTURE_2D_ARRAY;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -138,7 +137,7 @@ powervr_blit_create_fs_blit(enum pipe_texture_target target, unsigned samples)
    tex_in = nir_variable_create(nir, nir_var_shader_in, glsl_vec4_type(),
                                  "tex");
    tex_in->data.location = VARYING_SLOT_VAR0;
-   tex_in->data.interpolation = INTERP_MODE_SMOOTH;
+   tex_in->data.interpolation = affine ? INTERP_MODE_FLAT : INTERP_MODE_SMOOTH;
 
    color_out = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(),
                                     "color");
@@ -164,6 +163,22 @@ powervr_blit_create_fs_blit(enum pipe_texture_target target, unsigned samples)
          sum = sum ? nir_fadd(&b, sum, tap) : tap;
       }
       tex = nir_fmul_imm(&b, sum, 1.0f / samples);
+   } else if (affine) {
+      /* Resolve texel-edge ties independently of the triangle and other axis. */
+      nir_variable *pos = nir_variable_create(nir, nir_var_shader_in,
+                                               glsl_vec4_type(), "pos");
+      pos->data.location = VARYING_SLOT_POS;
+      pos->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+      nir_def *pixel = nir_channels(&b, nir_load_var(&b, pos), 0x3);
+      nir_def *edge = nir_ffma(&b, pixel, uv, nir_channels(&b, coord, 0xc));
+      nir_def *xy = nir_f2i32(&b, nir_ffloor(&b, edge));
+      nir_def *size = nir_txs(&b, .dim = GLSL_SAMPLER_DIM_2D,
+                              .texture_index = 0, .sampler_index = 0);
+      xy = nir_imax(&b, xy, nir_imm_int(&b, 0));
+      xy = nir_imin(&b, xy, nir_iadd_imm(&b, size, -1));
+      tex = nir_txf(&b, xy, .dim = GLSL_SAMPLER_DIM_2D,
+                    .dest_type = nir_type_float32,
+                    .texture_index = 0, .sampler_index = 0);
    } else {
       tex = nir_tex(&b, uv, .dim = GLSL_SAMPLER_DIM_2D,
                     .is_array = is_array, .dest_type = nir_type_float32,
@@ -365,10 +380,13 @@ powervr_blit_init(struct pipe_context *pctx)
 
    blit->fs_blit[PIPE_TEXTURE_2D] =
       powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
-                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D, 1));
+                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D, 1, false));
    blit->fs_blit[PIPE_TEXTURE_2D_ARRAY] =
       powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
-                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D_ARRAY, 1));
+                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D_ARRAY, 1, false));
+   blit->fs_nearest_2d =
+      powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
+                                 powervr_blit_create_fs_blit(PIPE_TEXTURE_2D, 1, true));
 
    blit->fs_mipmap[PIPE_TEXTURE_2D] =
       powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
@@ -393,6 +411,8 @@ powervr_blit_destroy(struct pipe_context *pctx)
       pctx->delete_vs_state(pctx, blit->vs_pos);
    if (blit->vs_tex)
       pctx->delete_vs_state(pctx, blit->vs_tex);
+   if (blit->fs_nearest_2d)
+      pctx->delete_fs_state(pctx, blit->fs_nearest_2d);
 
    for (unsigned i = 0; i < ARRAY_SIZE(blit->fs_blit); i++) {
       if (blit->fs_blit[i])
@@ -617,6 +637,12 @@ powervr_blit_render(struct pipe_context *pctx,
 
    sw = MAX2(u_minify(src->width0, src_level), 1);
    sh = MAX2(u_minify(src->height0, src_level), 1);
+   const bool affine = !mipmap && !is_array && samples == 1 &&
+                       filter == PIPE_TEX_FILTER_NEAREST &&
+                       ((src_box->width != dst_box->width &&
+                         src_box->width != -dst_box->width) ||
+                        (src_box->height != dst_box->height &&
+                         src_box->height != -dst_box->height));
 
    if (samples > 1) {
       const int64_t y1 = (int64_t)src_box->y + src_box->height;
@@ -638,7 +664,7 @@ powervr_blit_render(struct pipe_context *pctx,
       void **slot = &blit->fs_resolve[src->target][samples == 4];
       if (!*slot)
          *slot = powervr_blit_create_shader(pctx, MESA_SHADER_FRAGMENT,
-                    powervr_blit_create_fs_blit(src->target, samples));
+                    powervr_blit_create_fs_blit(src->target, samples, false));
       if (!*slot)
          return false;
       resolve_fs = *slot;
@@ -646,6 +672,13 @@ powervr_blit_render(struct pipe_context *pctx,
       v0 = src_box->y;
       u1 = src_box->x + src_box->width;
       v1 = y1;
+   } else if (affine) {
+      if (!blit->fs_nearest_2d)
+         return false;
+      u0 = (float)src_box->width / dst_box->width;
+      v0 = (float)src_box->height / dst_box->height;
+      u1 = src_box->x - dst_box->x * u0;
+      v1 = src_box->y - dst_box->y * v0;
    } else {
       u0 = (float)src_box->x / (float)sw;
       v0 = (float)src_box->y / (float)sh;
@@ -680,6 +713,11 @@ powervr_blit_render(struct pipe_context *pctx,
    };
 
    memcpy(verts, quad, sizeof(quad));
+   if (affine) {
+      const float transform[4] = { u0, v0, u1, v1 };
+      for (unsigned i = 0; i < ARRAY_SIZE(quad); i++)
+         memcpy(verts + 6 * i + 2, transform, sizeof(transform));
+   }
 
    /* Destination surface. */
    fb.width = MAX2(u_minify(dst->width0, dst_level), 1);
@@ -758,7 +796,8 @@ powervr_blit_render(struct pipe_context *pctx,
       pctx->bind_fs_state(pctx, blit->fs_mipmap[src->target]);
    } else {
       pctx->bind_vs_state(pctx, blit->vs_tex);
-      pctx->bind_fs_state(pctx, resolve_fs ? resolve_fs : blit->fs_blit[src->target]);
+      pctx->bind_fs_state(pctx, affine ? blit->fs_nearest_2d :
+                          resolve_fs ? resolve_fs : blit->fs_blit[src->target]);
    }
 
    viewport = (struct pipe_viewport_state){
