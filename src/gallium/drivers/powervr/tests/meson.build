@@ -54,6 +54,7 @@ test('powervr_submit_recovery', powervr_submit_recovery_test, suite : ['powervr'
 powervr_transfer_test = executable(
   'powervr_transfer_test', ['powervr_transfer_test.c', '../powervr_layout.c'],
   include_directories : powervr_test_inc,
+  link_with : libgallium,
   dependencies : [idep_nir, idep_mesautil, dep_libdrm, dep_thread],
   c_args : [no_override_init_args],
   link_args : ['-Wl,--gc-sections', '-Wl,--wrap=ioctl', '-Wl,--wrap=malloc'],
