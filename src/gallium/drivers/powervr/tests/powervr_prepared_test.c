@@ -267,6 +267,43 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    ralloc_free(xfb_info);
 }
 
+static void
+test_stencil_facing(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   struct powervr_rasterizer_state rast = { .base.cull_face = PIPE_FACE_FRONT };
+   struct powervr_depth_stencil_alpha_state dsa = {
+      .base.stencil = {
+         { .enabled = true, .func = PIPE_FUNC_ALWAYS, .valuemask = 0xff },
+         { .enabled = true, .func = PIPE_FUNC_NEVER, .valuemask = 0xff },
+      },
+   };
+   const struct pipe_stencil_ref ref = { .ref_value = { 12, 34 } };
+   const struct pipe_draw_start_count_bias draw = { .count = 6 };
+   const enum mesa_prim modes[] = {
+      MESA_PRIM_TRIANGLES, MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_TRIANGLES,
+   };
+
+   ctx->base.bind_rasterizer_state(&ctx->base, &rast);
+   ctx->base.bind_depth_stencil_alpha_state(&ctx->base, &dsa);
+   ctx->base.set_stencil_ref(&ctx->base, ref);
+   for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
+      const struct pipe_draw_info info = { .mode = modes[i], .instance_count = 1 };
+      const unsigned start = batch->vdm.size;
+      ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+      CHECK(batch->vdm.size > start);
+      const uint32_t *ppp = (const uint32_t *)(arena + batch->prepared.ppp.addr);
+      struct ROGUE_TA_STATE_ISPA fa;
+      struct ROGUE_TA_STATE_ISPB fb;
+      ROGUE_TA_STATE_ISPA_unpack(ppp + 2, &fa);
+      ROGUE_TA_STATE_ISPB_unpack(ppp + 3, &fb);
+      const bool front = modes[i] != MESA_PRIM_TRIANGLES;
+      CHECK(fa.sref == (front ? 12 : 34));
+      CHECK(fb.scmpmode == (front ? ROGUE_TA_CMPMODE_ALWAYS : ROGUE_TA_CMPMODE_NEVER));
+   }
+   ctx->base.bind_depth_stencil_alpha_state(&ctx->base, NULL);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+}
+
 static struct powervr_batch *
 accept_mock_batch(struct powervr_context *ctx)
 {
@@ -422,6 +459,7 @@ int main(void)
    nir.info.writes_memory = false;
    ctx.base.bind_rasterizer_state(&ctx.base, NULL);
 
+   test_stencil_facing(&ctx, &batch);
    test_xfb_packets(&ctx, &batch, &res);
    powervr_batch_refs_fini(&batch);
    CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);

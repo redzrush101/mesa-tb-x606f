@@ -1470,12 +1470,10 @@ powervr_dsa_params(struct powervr_context *ctx,
                                                ctx->stencil_ref.ref_value[1])
                         : off;
 
-   /* With one-sided stencil the state tracker only guarantees the enabled
-    * bit of stencil[1]; GL applies the front state to both faces. Mirror it
-    * before cull selection so a culled front face cannot leave the back
-    * state looking two-sided.
+   /* Points and lines are always front-facing and can't be culled. For
+    * triangles with one-sided stencil, GL applies the front state to both.
     */
-   if (!stencil_back)
+   if (!stencil_back || params->objtype != ROGUE_TA_OBJTYPE_TRIANGLE)
       params->face[1] = params->face[0];
 
    if (!powervr_face_equal(&params->face[0], &params->face[1])) {
@@ -1666,12 +1664,12 @@ powervr_prepare_ppp(struct powervr_batch *batch,
 }
 
 static uint32_t
-powervr_cullmode(struct powervr_context *ctx)
+powervr_cullmode(struct powervr_context *ctx, uint32_t objtype)
 {
    const struct pipe_rasterizer_state *rast =
       ctx->rasterizer ? &ctx->rasterizer->base : NULL;
 
-   if (!rast)
+   if (!rast || objtype != ROGUE_TA_OBJTYPE_TRIANGLE)
       return ROGUE_TA_CULLMODE_NO_CULLING;
 
    switch (rast->cull_face) {
@@ -1999,7 +1997,8 @@ powervr_record_draw(struct powervr_batch *batch,
          goto fail;
       }
       if (!powervr_prepare_ppp(batch, &p, objtype, bias_index, scindex,
-                               powervr_cullmode(ctx), powervr_flatshade_vtx(ctx, p.prim),
+                               powervr_cullmode(ctx, objtype),
+                               powervr_flatshade_vtx(ctx, p.prim),
                                &rect, &so))
          goto fail;
    }
