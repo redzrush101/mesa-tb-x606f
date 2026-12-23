@@ -766,12 +766,13 @@ powervr_resident_recover(struct powervr_context *ctx,
 
    powervr_reap_trim_idle(ctx);
 
-   /* Keep at most two excess submissions of either kind in flight. A real
-    * allocation failure can wait for one owner below the line.
+   /* Reaping and trimming can already make room. Only wait if the request
+    * still crosses the waterline, or a real allocation failure needs recovery.
     */
    const unsigned submitted = powervr_context_submitted_count(ctx);
 
-   if ((over && submitted > 2) || (alloc_failed && submitted > 0)) {
+   if ((submitted > 2 && powervr_resident_above(screen, request_B)) ||
+       (alloc_failed && submitted > 0)) {
       if (!powervr_context_wait_oldest(ctx))
          return false;
 
