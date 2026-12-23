@@ -57,6 +57,13 @@ struct powervr_batch_ref_set {
    uintptr_t next_index;
 };
 
+/* ISP depth-bias table ABI: three consecutive float32 values. */
+struct powervr_depth_bias {
+   float constant_factor;
+   float slope_factor;
+   float clamp;
+};
+
 struct powervr_batch {
    struct powervr_context *ctx;
 
@@ -112,6 +119,7 @@ struct powervr_batch {
     * the PPP record that references them.
     */
    struct util_dynarray scissor_rows;
+   struct util_dynarray depth_bias_rows;
 
    uint32_t max_shared_regs;
 
@@ -192,6 +200,8 @@ void *powervr_batch_upload(struct powervr_batch *batch,
 /* Append an ISP scissor box and return its table row index. */
 uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
                                    const struct pipe_scissor_state *box);
+uint32_t powervr_batch_add_depth_bias(struct powervr_batch *batch,
+                                      const struct powervr_depth_bias *bias);
 bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               pdsc_program *program,
                               uint32_t code_offset,

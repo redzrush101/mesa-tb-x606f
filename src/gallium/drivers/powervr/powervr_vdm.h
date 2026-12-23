@@ -113,6 +113,7 @@ struct powervr_zls {
 
 struct powervr_frag_params {
    pvr_dev_addr_t scissor_addr;
+   pvr_dev_addr_t depth_bias_addr;
    pvr_dev_addr_t border_table_addr;
    /* Visibility counter bank for occlusion queries, or
     * PVR_DEV_ADDR_INVALID when the batch has no visibility work.
@@ -126,6 +127,7 @@ struct powervr_frag_params {
    uint32_t pixel_ctl;
    uint32_t isp_ctl_bits;
    uint8_t samples;
+   bool depth_bias_is_int;
 
    uint32_t eot_pds_data_offset;
 

@@ -136,7 +136,7 @@ uint32_t powervr_ppp_pack_draw(uint32_t *dst,
       dst += powervr_ppp_pack_ispb(dst, &params->face[1]);
 
    POWERVR_PACK (dst, TA_STATE_ISPDBSC, ispdbsc) {
-      ispdbsc.dbindex = 0;
+      ispdbsc.dbindex = params->dbindex;
       ispdbsc.scindex = params->scindex;
    }
    dst += ROGUE_TA_STATE_ISPDBSC_length;

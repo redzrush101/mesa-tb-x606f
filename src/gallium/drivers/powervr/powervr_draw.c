@@ -1113,6 +1113,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                     uint32_t fs_meta,
                     uint32_t ff_op,
                     uint32_t flat_shademodel,
+                    bool depth_bias,
                     struct powervr_fs_pds *out)
 {
    struct powervr_context *ctx = batch->ctx;
@@ -1164,6 +1165,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
             .shademodel = PDSC_DOUTI_SHADEMODEL_GOURAUD,
             .size = PDSC_DOUTI_SIZE_1D,
             .dest = dest++,
+            .depth_bias = depth_bias,
          };
       }
 
@@ -1473,7 +1475,6 @@ powervr_dsa_params(struct powervr_context *ctx,
    bool pres_fb = false, pres_ba = false, pres_bb = false;
    bool two_sided = false;
 
-   params->dbenable = false;
    params->dcmpmode = depth_test ? powervr_cmpmode(dsa->depth_func)
                                  : ROGUE_TA_CMPMODE_ALWAYS;
    params->dwritedisable = !depth_write;
@@ -1560,6 +1561,7 @@ powervr_emit_ppp(struct powervr_batch *batch,
                  struct powervr_variant *variant,
                  const struct powervr_fs_pds *fs,
                  uint32_t objtype,
+                 uint32_t bias_index,
                  uint32_t cullmode,
                  uint32_t flatshade_vtx,
                  const struct pipe_scissor_state *rect)
@@ -1607,6 +1609,8 @@ powervr_emit_ppp(struct powervr_batch *batch,
       .region_top = rect->miny / 16,
       .region_bottom = DIV_ROUND_UP(rect->maxy, 16) - 1,
       .scindex = scindex,
+      .dbenable = bias_index != UINT32_MAX,
+      .dbindex = bias_index != UINT32_MAX ? bias_index : 0,
       .viewport = {
          fui(ctx->viewport.translate[0]),
          fui(ctx->viewport.scale[0]),
@@ -1805,6 +1809,52 @@ powervr_draw_scissor_rect(struct powervr_context *ctx,
 }
 
 static bool
+powervr_get_depth_bias(struct powervr_batch *batch, uint32_t objtype,
+                       struct powervr_depth_bias *bias)
+{
+   const struct powervr_context *ctx = batch->ctx;
+   const struct pipe_rasterizer_state *rast =
+      ctx->rasterizer ? &ctx->rasterizer->base : NULL;
+   const enum pipe_format format = batch->fb->zs.format;
+
+   if (!rast || !rast->offset_tri || objtype != ROGUE_TA_OBJTYPE_TRIANGLE ||
+       (!rast->offset_units && !rast->offset_scale) || !batch->fb->has_zs ||
+       !util_format_has_depth(util_format_description(format)))
+      return false;
+
+   const struct pvr_device_info *dev_info = pvr_drm_info(ctx->screen->drm);
+   const bool z16 = format == PIPE_FORMAT_Z16_UNORM;
+   const bool z24 = format == PIPE_FORMAT_Z24X8_UNORM ||
+                    format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   float units = rast->offset_units;
+
+   if (!rast->offset_units_unscaled && (z16 || z24)) {
+      /* Match the Rogue Vulkan table encoding. GE8320 uses integer mode
+       * without ERN42307 and consumes a fraction of the full ZLS range.
+       */
+      if (PVR_HAS_ENHANCEMENT(dev_info, 42307)) {
+         units *= z16 ? 0x1p-15f : 0x1p-23f;
+      } else if (PVR_HAS_FEATURE(dev_info, dbias_int)) {
+         units *= z16 ? 0x1p-16f : 0x1p-24f;
+      } else {
+         /* Float-mode approximation for UNORM ZLS on other BVNCs. */
+         const float scale = z16 ? 512.0f : 2.0f;
+         const float nudge = z16 ? 1.0f : 2.0f;
+         units *= scale;
+         if (units && fabsf(units) < nudge)
+            units += copysignf(nudge, units);
+      }
+   }
+
+   *bias = (struct powervr_depth_bias){
+      .constant_factor = units,
+      .slope_factor = rast->offset_scale,
+      .clamp = rast->offset_clamp,
+   };
+   return true;
+}
+
+static bool
 powervr_emit_draw(struct powervr_batch *batch,
                   struct powervr_variant *variant,
                   struct powervr_draw_params *params)
@@ -1872,12 +1922,22 @@ powervr_emit_draw(struct powervr_batch *batch,
    if (!powervr_emit_vs_attrib(batch, variant, params, &vs))
       return false;
 
+   const uint32_t objtype = powervr_ppp_primitive_objtype(params->prim);
+   struct powervr_depth_bias bias;
+   uint32_t bias_index = UINT32_MAX;
+   if (powervr_get_depth_bias(batch, objtype, &bias)) {
+      bias_index = powervr_batch_add_depth_bias(batch, &bias);
+      if (bias_index == UINT32_MAX)
+         return false;
+   }
+
    fs_meta = powervr_fs_meta(ctx, &variant->fs_data,
                              MAX2(ctx->fb->base.samples, 1));
 
    if (!powervr_emit_fs_pds(batch, variant, fs_meta,
                             powervr_ff_op(ctx, params->prim),
                             powervr_flat_shademodel(ctx, params->prim),
+                            bias_index != UINT32_MAX,
                             &fs))
       return false;
 
@@ -1902,8 +1962,7 @@ powervr_emit_draw(struct powervr_batch *batch,
    }
 
    /* PPP state. */
-   if (!powervr_emit_ppp(batch, variant, &fs,
-                         powervr_ppp_primitive_objtype(params->prim),
+   if (!powervr_emit_ppp(batch, variant, &fs, objtype, bias_index,
                          powervr_cullmode(ctx),
                          powervr_flatshade_vtx(ctx, params->prim),
                          &rect))
@@ -2234,6 +2293,14 @@ powervr_draw_direct(struct pipe_context *pctx,
 
       if (!draw->count || !info->instance_count)
          continue;
+
+      /* Each batch has its own 16-bit ISP depth-bias indices. */
+      if (util_dynarray_num_elements(&ctx->recording->depth_bias_rows,
+                                     struct powervr_depth_bias) > UINT16_MAX) {
+         powervr_context_flush(ctx, NULL, 0);
+         if (ctx->sync_failed || !powervr_batch_ensure(ctx))
+            return;
+      }
 
       params.prim = info->mode;
       params.base_instance = info->start_instance;
@@ -2600,6 +2667,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
                             fs_meta,
                             PCO_FRONT_FACE_OP_TRUE,
                             PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2,
+                            false,
                             &fs)) {
       ralloc_free(clear_usc.shader);
       return false;

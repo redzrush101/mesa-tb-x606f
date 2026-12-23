@@ -626,6 +626,7 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    powervr_batch_refs_init(batch);
    util_dynarray_init(&batch->variants, NULL);
    util_dynarray_init(&batch->scissor_rows, NULL);
+   util_dynarray_init(&batch->depth_bias_rows, NULL);
 
    return batch;
 }
@@ -659,6 +660,7 @@ void powervr_batch_destroy(struct powervr_batch *batch)
 
    util_dynarray_fini(&batch->vdm);
    util_dynarray_fini(&batch->scissor_rows);
+   util_dynarray_fini(&batch->depth_bias_rows);
 
    powervr_dataset_unref(batch->rt);
    powervr_framebuffer_state_unref(batch->fb);
@@ -728,6 +730,34 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
    util_dynarray_append(&batch->scissor_rows, words[0]);
    util_dynarray_append(&batch->scissor_rows, words[1]);
 
+   return index;
+}
+
+uint32_t powervr_batch_add_depth_bias(struct powervr_batch *batch,
+                                      const struct powervr_depth_bias *bias)
+{
+   STATIC_ASSERT(sizeof(struct powervr_depth_bias) == 3 * sizeof(uint32_t));
+   const unsigned index = util_dynarray_num_elements(&batch->depth_bias_rows,
+                                                    struct powervr_depth_bias);
+
+   if (index) {
+      const struct powervr_depth_bias *last =
+         util_dynarray_element(&batch->depth_bias_rows,
+                              struct powervr_depth_bias, index - 1);
+      if (!memcmp(last, bias, sizeof(*bias)))
+         return index - 1;
+   }
+
+   /* The PPP record references the row with a 16-bit index. */
+   if (index > UINT16_MAX)
+      return UINT32_MAX;
+
+   struct powervr_depth_bias *row =
+      util_dynarray_grow(&batch->depth_bias_rows, struct powervr_depth_bias, 1);
+   if (!row)
+      return UINT32_MAX;
+
+   *row = *bias;
    return index;
 }
 
@@ -1697,6 +1727,24 @@ powervr_batch_submit(struct powervr_batch *batch,
          powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
       }
       frag.scissor_addr = scissor_alloc.dev_addr;
+   }
+
+   if (batch->depth_bias_rows.size) {
+      struct powervr_pool_alloc alloc;
+      void *map = powervr_batch_upload(batch, &screen->general_pool,
+                                      batch->depth_bias_rows.size,
+                                      pvr_get_slc_cache_line_size(dev_info),
+                                      &alloc);
+      if (!map)
+         return false;
+
+      memcpy(map, batch->depth_bias_rows.data, batch->depth_bias_rows.size);
+      frag.depth_bias_addr = alloc.dev_addr;
+      frag.depth_bias_is_int =
+         (PVR_HAS_ENHANCEMENT(dev_info, 42307) ||
+          PVR_HAS_FEATURE(dev_info, dbias_int)) &&
+         (frag.zls.zstore_format == ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT ||
+          frag.zls.zstore_format == ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT);
    }
    frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
    frag.oclqry_addr = powervr_query_batch_has_visibility(batch)

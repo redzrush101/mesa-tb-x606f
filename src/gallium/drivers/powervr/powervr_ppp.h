@@ -66,6 +66,7 @@ struct powervr_ppp_params {
 
    /* Depth/stencil test state. */
    bool dbenable;
+   uint32_t dbindex;
    uint32_t dcmpmode;
    uint32_t dwritedisable;
    uint32_t sref;

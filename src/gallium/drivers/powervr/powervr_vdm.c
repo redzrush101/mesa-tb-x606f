@@ -305,7 +305,7 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    stream_ptr += ROGUE_CR_ISP_SCISSOR_BASE_length;
 
    POWERVR_PACK (stream_ptr, CR_ISP_DBIAS_BASE, value) {
-      value.addr = PVR_DEV_ADDR_INVALID;
+      value.addr = params->depth_bias_addr;
    }
    stream_ptr += ROGUE_CR_ISP_DBIAS_BASE_length;
 
@@ -434,6 +434,7 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    POWERVR_PACK (stream_ptr, CR_ISP_CTL, value) {
       value.sample_pos = true;
       value.process_empty_tiles = params->process_empty_tiles;
+      value.dbias_is_int = params->depth_bias_is_int;
    }
    *stream_ptr |= params->isp_ctl_bits;
    stream_ptr += ROGUE_CR_ISP_CTL_length;

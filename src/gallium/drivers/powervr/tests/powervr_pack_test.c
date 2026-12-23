@@ -305,6 +305,30 @@ test_ppp_terminate(void)
 }
 
 static void
+test_ppp_depth_bias(void)
+{
+   uint32_t words[40];
+   struct ROGUE_TA_STATE_ISPCTL ispctl;
+   struct ROGUE_TA_STATE_ISPDBSC ispdbsc;
+   const struct powervr_ppp_params params = {
+      .dbenable = true,
+      .dbindex = 7,
+      .scindex = 4,
+   };
+
+   powervr_ppp_pack_draw(words, &params);
+   ROGUE_TA_STATE_ISPCTL_unpack(&words[1], &ispctl);
+   ROGUE_TA_STATE_ISPDBSC_unpack(&words[3], &ispdbsc);
+   CHECK(ispctl.dbenable);
+   CHECK_EQ(ispdbsc.dbindex, 7);
+   CHECK_EQ(ispdbsc.scindex, 4);
+
+   powervr_ppp_pack_clear(words, &params);
+   ROGUE_TA_STATE_ISPCTL_unpack(&words[1], &ispctl);
+   CHECK(!ispctl.dbenable);
+}
+
+static void
 test_geom_stream(const struct pvr_device_info *info)
 {
    uint32_t stream[48 / 4] = { 0 };
@@ -512,6 +536,8 @@ test_frag_stream(const struct pvr_device_info *info)
 
    params = (struct powervr_frag_params){
       .scissor_addr = PVR_DEV_ADDR(0x3000),
+      .depth_bias_addr = PVR_DEV_ADDR(0x5000),
+      .depth_bias_is_int = true,
       .border_table_addr = PVR_DEV_ADDR(0x4000),
       .pixel_ctl = pixel_ctl,
       .isp_ctl_bits = isp_ctl,
@@ -540,6 +566,13 @@ test_frag_stream(const struct pvr_device_info *info)
    }
 
    {
+      struct ROGUE_CR_ISP_DBIAS_BASE base;
+
+      ROGUE_CR_ISP_DBIAS_BASE_unpack((uint64_t *)&stream[16], &base);
+      CHECK_EQ(base.addr.addr, 0x5000);
+   }
+
+   {
       uint32_t word;
 
       memcpy(&word, &stream[344], sizeof(word));
@@ -564,6 +597,7 @@ test_frag_stream(const struct pvr_device_info *info)
       ROGUE_CR_ISP_CTL_unpack(&word, &ctl);
       CHECK(ctl.sample_pos);
       CHECK(ctl.process_empty_tiles);
+      CHECK(ctl.dbias_is_int);
       CHECK(ctl.pipe_enable != 0);
    }
 
@@ -1145,6 +1179,21 @@ test_scissor_row_dedup(void)
    util_dynarray_fini(&batch.scissor_rows);
 }
 
+static void
+test_depth_bias_row_dedup(void)
+{
+   struct powervr_batch batch = { 0 };
+   const struct powervr_depth_bias a = { 0x1p-24f, -2.0f, -0.5f };
+   const struct powervr_depth_bias b = { -0x1p-24f, 2.0f, 0.5f };
+
+   util_dynarray_init(&batch.depth_bias_rows, NULL);
+   CHECK_EQ(powervr_batch_add_depth_bias(&batch, &a), 0);
+   CHECK_EQ(powervr_batch_add_depth_bias(&batch, &a), 0);
+   CHECK_EQ(powervr_batch_add_depth_bias(&batch, &b), 1);
+   CHECK_EQ(powervr_batch_add_depth_bias(&batch, &a), 2);
+   CHECK_EQ(batch.depth_bias_rows.size, 9 * sizeof(uint32_t));
+   util_dynarray_fini(&batch.depth_bias_rows);
+}
 
 static struct powervr_vs_pds_key
 vs_pds_key(void)
@@ -2172,6 +2221,7 @@ int main(void)
    test_pbe(&info);
    test_clear_color();
    test_ppp_depth_feedback();
+   test_ppp_depth_bias();
    test_ppp_terminate();
    test_scissor();
    test_geom_stream(&info);
@@ -2199,6 +2249,7 @@ int main(void)
    test_usc_cache_policy();
    test_pds_template_patch_isolation();
    test_scissor_row_dedup();
+   test_depth_bias_row_dedup();
    test_vs_pds_key();
    test_vs_pds_cache();
    test_vs_pds_patch();
