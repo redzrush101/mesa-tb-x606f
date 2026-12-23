@@ -279,6 +279,14 @@ powervr_set_sample_mask(struct pipe_context *pctx, unsigned mask)
 }
 
 static void
+powervr_set_min_samples(struct pipe_context *pctx, unsigned min_samples)
+{
+   struct powervr_context *ctx = powervr_context(pctx);
+   ctx->min_samples = min_samples;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_SAMPLE_STATE | POWERVR_DIRTY_FS_META);
+}
+
+static void
 powervr_set_sample_coverage(struct pipe_context *pctx, float value, bool invert)
 {
    struct powervr_context *ctx = powervr_context(pctx);
@@ -436,6 +444,7 @@ void powervr_state_init(struct pipe_context *pctx)
    pctx->set_polygon_stipple = powervr_set_polygon_stipple;
    pctx->set_stencil_ref = powervr_set_stencil_ref;
    pctx->set_sample_mask = powervr_set_sample_mask;
+   pctx->set_min_samples = powervr_set_min_samples;
    pctx->set_sample_coverage = powervr_set_sample_coverage;
 
    pctx->set_shader_buffers = powervr_set_shader_buffers;

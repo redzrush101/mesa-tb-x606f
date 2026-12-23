@@ -1253,6 +1253,14 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (dst->nr_samples > 1)
       return false;
 
+   if (samples > 1 &&
+       (info->src.box.width <= 0 || info->filter != PIPE_TEX_FILTER_NEAREST ||
+        info->alpha_blend || info->swizzle_enable ||
+        info->src.format != src->format || info->dst.format != dst->format ||
+        ((info->sample0_only || util_format_is_pure_integer(src->format) ||
+          util_format_is_pure_integer(dst->format)) && src->format != dst->format)))
+      return false;
+
    /* A single-sample flip is still a copy; anything else is left to the
     * GPU blit.
     */
@@ -1344,6 +1352,12 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
                          (uint64_t)info->dst.box.x * bs;
 
       for (unsigned x = 0; x < sw; x++) {
+         if (samples > 1 &&
+             (info->sample0_only || util_format_is_pure_integer(src->format))) {
+            memcpy(dst_row + (uint64_t)x * bs,
+                   src_row + (uint64_t)x * samples * bs, bs);
+            continue;
+         }
          float sum[4] = { 0 };
          float rgba[4];
 
@@ -1466,6 +1480,24 @@ static void
 powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
    struct pipe_box src_box = info->src.box;
+
+   if (!info->src.resource || !info->dst.resource)
+      return;
+   if (info->src.resource->nr_samples > 1 && info->dst.resource->nr_samples <= 1) {
+      struct powervr_context *ctx = powervr_context(pctx);
+      if (ctx->sync_failed)
+         return;
+      if (info->dst_sample || info->num_window_rectangles ||
+          ctx->query.render_cond_query || info->src.level ||
+          info->dst.level > info->dst.resource->last_level) {
+         mesa_loge("powervr: unsupported MS resolve state");
+         return;
+      }
+      if ((info->sample0_only || !powervr_blit_gpu(pctx, info)) &&
+          !powervr_resolve_ms(pctx, info))
+         mesa_loge("powervr: unsupported or failed MS resolve; refusing raw copy");
+      return;
+   }
 
    if (powervr_resolve_ms(pctx, info))
       return;

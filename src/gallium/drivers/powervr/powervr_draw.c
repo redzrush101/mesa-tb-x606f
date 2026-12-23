@@ -1037,18 +1037,12 @@ powervr_fs_meta(struct powervr_context *ctx,
    uint32_t meta;
 
    if (samples > 1) {
-      /* Coverage is quantized before inversion so that
-       * glSampleCoverage(v, false) and glSampleCoverage(1 - v, true)
-       * produce complementary masks.
-       */
-      float coverage = ctx->sample_coverage_invert
-                          ? 1.0f - ctx->sample_coverage
-                          : ctx->sample_coverage;
-      unsigned bits = (unsigned)(coverage * samples + 0.5f);
-
-      bits = MIN2(bits, samples);
-      mask &= bits >= 32 ? ~0u : ((1u << bits) - 1);
-      mask &= (1u << samples) - 1;
+      const uint32_t legal = BITFIELD_MASK(samples);
+      const unsigned bits = (unsigned)(ctx->sample_coverage * samples + 0.5f);
+      uint32_t coverage = BITFIELD_MASK(MIN2(bits, samples));
+      if (ctx->sample_coverage_invert)
+         coverage ^= legal;
+      mask &= coverage;
    } else {
       /* The sample mask does not apply to single-sample rendering. */
       mask = 1;
@@ -1061,6 +1055,9 @@ powervr_fs_meta(struct powervr_context *ctx,
 
    meta = (mask << PVR_FS_META_SAMPLE_MASK_OFFSET) |
           (color_writes << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET);
+
+   if (samples > 1 && (fs_data->fs.uses.sample_shading || ctx->min_samples > 1))
+      meta |= BITFIELD_BIT(PVR_FS_META_SAMPLE_SHADING);
 
    if (ctx->blend) {
       if (ctx->blend->base.alpha_to_one)
@@ -1088,16 +1085,29 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
 
    /* FS kick: data at 0, code at +32. */
    {
+      struct pvr_drm_heap *usc_heap =
+         pvr_drm_heap(screen->drm, DRM_PVR_HEAP_USC_CODE);
+      const uint64_t base = pvr_drm_heap_base_addr(usc_heap).addr;
+      const uint64_t addr = variant->fs_usc.dev_addr.addr + variant->fs_entry;
       pdsc_program *p;
+
+      /* DOUTU takes the low 32 bits of an aligned USC address, in the
+       * same 4 GiB window as the heap base (as for the VS kick).
+       */
+      if (addr < base || addr - base >= pvr_drm_heap_size(usc_heap) ||
+          (addr >> 32) != (base >> 32) || (addr & 3))
+         return false;
 
       if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_KICK, 0, 32,
                                       &kick, &p))
          return false;
 
       struct pdsc_doutu_src0 doutu = {
-         .exe_off = variant->fs_usc.dev_addr.addr + variant->fs_entry,
+         .exe_off = (uint32_t)addr,
          .temps = fs_data->common.temps,
-         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+         .sample_rate = batch->fb->base.samples > 1
+                           ? PDSC_DOUTU_SAMPLE_RATE_FULL
+                           : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
          .dual_phase = fs_data->fs.uses.phase_change,
       };
       pdsc_patch_kick_usc(p, &doutu, kick.map);
@@ -1185,20 +1195,24 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       /* Meta word. */
       {
          struct powervr_pool_alloc meta_alloc;
-         void *map = powervr_batch_upload(batch,
-                                           &screen->general_pool,
-                                           sizeof(fs_meta),
-                                           4,
-                                           &meta_alloc);
+         /* Standard packed 2x and 4x sample locations, as in Vulkan. */
+         const uint32_t words[] = { fs_meta, 0x000044cc, 0xeaa26e26 };
+         const unsigned count = 1 + fs_data->fs.sample_locations.count;
+         if (count > ARRAY_SIZE(words) ||
+             (count > 1 && fs_data->fs.sample_locations.start !=
+                              fs_data->fs.meta.start + 1))
+            return false;
+         void *map = powervr_batch_upload(batch, &screen->general_pool,
+                                          count * sizeof(*words), 4, &meta_alloc);
          if (!map) {
             return false;
          }
 
-         memcpy(map, &fs_meta, sizeof(fs_meta));
+         memcpy(map, words, count * sizeof(*words));
 
          if (!powervr_emit_desc_buffer(&args, &buffer,
                                         fs_data->fs.meta.start,
-                                        fs_data->fs.meta.count,
+                                        count,
                                         meta_alloc.dev_addr.addr)) {
             return false;
          }
@@ -1598,7 +1612,7 @@ powervr_emit_ppp(struct powervr_batch *batch,
    {
       const bool a2c = ctx->blend && ctx->blend->base.alpha_to_coverage;
       const bool skip_fs =
-         !a2c &&
+         fb->base.samples <= 1 && !a2c &&
          !variant->fs_data.fs.uses.discard &&
          !variant->fs_data.fs.uses.depth_feedback &&
          !variant->fs_data.fs.uses.fbfetch &&

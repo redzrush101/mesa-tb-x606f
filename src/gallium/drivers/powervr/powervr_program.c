@@ -268,6 +268,14 @@ powervr_setup_fs_sysvals(pco_data *data, nir_shader *nir)
       .start = data->common.shareds++,
       .count = 1,
    };
+
+   if (data->fs.uses.sample_locations) {
+      data->fs.sample_locations = (pco_range){
+         .start = data->common.shareds,
+         .count = 2, /* 2x and 4x, contiguous with meta for one DMA */
+      };
+      data->common.shareds += 2;
+   }
 }
 
 /* Highest dword end reached by a constant inline-UBO access in the final NIR.

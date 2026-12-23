@@ -172,6 +172,7 @@ struct powervr_context {
    struct pipe_blend_color blend_color;
    struct pipe_stencil_ref stencil_ref;
    uint32_t sample_mask;
+   unsigned min_samples;
    float sample_coverage;
    bool sample_coverage_invert;
 
