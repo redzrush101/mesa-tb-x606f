@@ -436,11 +436,6 @@ powervr_resource_get_param(UNUSED struct pipe_screen *pscreen,
    }
 }
 
-struct pvr_drm_bo *powervr_resource_bo(struct pipe_resource *pres)
-{
-   return powervr_resource(pres)->bo;
-}
-
 void
 powervr_resource_screen_init(struct pipe_screen *pscreen)
 {

@@ -145,13 +145,6 @@ powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
                                 const struct pipe_framebuffer_state *fb);
 void powervr_framebuffer_idle_fini(struct powervr_context *ctx);
 
-
-static inline struct powervr_framebuffer_state *
-powervr_framebuffer(struct pipe_framebuffer_state *fb)
-{
-   return (struct powervr_framebuffer_state *)fb;
-}
-
 /* Dense index of the first present color attachment. The PBE pixel outputs
  * and the background load program are laid out over present attachments
  * only, so this may differ from the Gallium slot 0 when RT0 is a hole.

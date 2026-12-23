@@ -98,7 +98,6 @@ struct powervr_variant_key {
 };
 
 struct powervr_variant {
-   struct powervr_variant *next;
    struct powervr_variant_key key;
    unsigned refcount;
 

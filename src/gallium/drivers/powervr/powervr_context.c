@@ -9,7 +9,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
@@ -77,9 +76,6 @@ powervr_context_destroy(struct pipe_context *pctx)
       pctx->sampler_view_release(pctx, ctx->dummy_view);
    if (ctx->dummy_sampler_state)
       pctx->delete_sampler_state(pctx, ctx->dummy_sampler_state);
-
-   if (ctx->variants)
-      _mesa_hash_table_destroy(ctx->variants, NULL);
 
    powervr_job_ctx_fini(&ctx->job);
 
@@ -355,12 +351,6 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (!ctx->base.const_uploader)
       goto err_destroy_stream_uploader;
 
-   ctx->variants = _mesa_hash_table_create(NULL,
-                                         _mesa_hash_pointer,
-                                         _mesa_key_pointer_equal);
-   if (!ctx->variants)
-      goto err_destroy_const_uploader;
-
    ctx->base.set_framebuffer_state = powervr_framebuffer_state_set;
 
    powervr_query_init(&ctx->base);
@@ -376,9 +366,6 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    powervr_context_init_dummy_texture(ctx);
 
    return &ctx->base;
-
-err_destroy_const_uploader:
-   u_upload_destroy(ctx->base.const_uploader);
 
 err_destroy_stream_uploader:
    u_upload_destroy(ctx->base.stream_uploader);

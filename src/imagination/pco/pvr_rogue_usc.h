@@ -33,12 +33,6 @@ struct pvr_rogue_usc_binary {
    bool dual_phase;
 };
 
-/* Single-color end-of-tile program emitting the given PBE state words. */
-bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
-                         uint32_t state0,
-                         uint32_t state1,
-                         struct pvr_rogue_usc_binary *binary_out);
-
 /* End-of-tile program for emit_count live PBE emits. state_words holds two
  * words per emit. */
 bool pvr_rogue_uscgen_eot_multi(pco_ctx *ctx,

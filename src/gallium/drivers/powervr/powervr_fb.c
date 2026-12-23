@@ -584,7 +584,6 @@ powervr_attachment_init(struct powervr_attachment *att,
    struct powervr_resource *res = powervr_resource(surf->texture);
    const struct util_format_description *desc =
       util_format_description(surf->format);
-   unsigned plane = 0;
 
    memset(att, 0, sizeof(*att));
    att->format = surf->format;
@@ -633,7 +632,6 @@ powervr_attachment_init(struct powervr_attachment *att,
    } else {
       att->layer_size = (uint64_t)att->pitch * att->height * samples;
    }
-   (void)plane;
 }
 
 struct powervr_framebuffer_state *

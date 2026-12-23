@@ -69,16 +69,6 @@ pvr_rogue_build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    return pvr_rogue_build_shader_from_lowered_nir(ctx, nir, data);
 }
 
-bool pvr_rogue_uscgen_eot(pco_ctx *ctx,
-                         uint32_t state0,
-                         uint32_t state1,
-                         struct pvr_rogue_usc_binary *const binary_out)
-{
-   const uint32_t state_words[2] = { state0, state1 };
-
-   return pvr_rogue_uscgen_eot_multi(ctx, state_words, 1, binary_out);
-}
-
 /* End-of-tile program for up to four live PBE emits. Each emit consumes two
  * state words; WOP separates emits and only the last emit frees the pixel.
  */

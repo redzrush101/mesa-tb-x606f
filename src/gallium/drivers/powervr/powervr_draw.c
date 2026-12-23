@@ -42,7 +42,6 @@
 #include "pdsc/programs/pdsc_descriptor.h"
 #include "pdsc/programs/pdsc_kick_usc.h"
 #include "pdsc/programs/pdsc_vertex.h"
-#include "pdsc/programs/pdsc_vertex.h"
 #include "pds/pvr_pds.h"
 #include "winsys/pvr_drm.h"
 
@@ -2034,12 +2033,6 @@ powervr_draw_direct(struct pipe_context *pctx,
       return;
    }
 
-   /* The fragment job carries one ISP scissor; a scissored background clear
-    * must not clip later draws of the same batch.
-    */
-   if (ctx->recording && ctx->recording->has_clear_scissor)
-      powervr_context_flush(ctx, NULL, 0);
-
    if (!powervr_batch_ensure(ctx))
       return;
 
@@ -2613,11 +2606,6 @@ powervr_clear(struct pipe_context *pctx,
          if (!powervr_batch_ensure(ctx))
             return;
          powervr_batch_clear(ctx->recording, color, ctx->fb->att[0].format);
-      }
-
-      if (has_scissor) {
-         ctx->recording->clear_scissor = *scissor;
-         ctx->recording->has_clear_scissor = true;
       }
    }
 

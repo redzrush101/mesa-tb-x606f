@@ -56,8 +56,6 @@ powervr_resource(struct pipe_resource *pres)
    return (struct powervr_resource *)pres;
 }
 
-struct pvr_drm_bo *powervr_resource_bo(struct pipe_resource *pres);
-
 void powervr_resource_screen_init(struct pipe_screen *pscreen);
 
 #endif /* POWERVR_RESOURCE_H */

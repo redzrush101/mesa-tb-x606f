@@ -13,7 +13,6 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_state.h"
 
-#include "util/hash_table.h"
 #include "util/list.h"
 
 #include "powervr_compute.h"
@@ -114,8 +113,6 @@ struct powervr_context {
    struct pipe_sampler_view *dummy_view;
    void *dummy_sampler_state;
 
-   struct hash_table *variants;
-
    /* Visibility/occlusion query and conditional render state. */
    struct powervr_query_state query;
 
@@ -148,10 +145,5 @@ void powervr_context_wait_on_bo(struct powervr_context *ctx,
 
 /* Wait for all submitted work. */
 void powervr_context_wait_idle(struct powervr_context *ctx);
-
-void powervr_context_render_init(struct pipe_context *pctx);
-void powervr_context_draw_init(struct pipe_context *pctx);
-void powervr_context_state_init(struct pipe_context *pctx);
-void powervr_context_transfer_init(struct pipe_context *pctx);
 
 #endif /* POWERVR_CONTEXT_H */

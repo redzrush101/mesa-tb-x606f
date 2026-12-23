@@ -457,11 +457,8 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
       /* Row 0 is the batch default, used by records without an explicit
        * scissor index (the clear record).
        */
-      if (batch->has_clear_scissor)
-         powervr_vdm_pack_scissor_box(words, &batch->clear_scissor);
-      else
-         powervr_vdm_pack_scissor(words, batch->fb->base.width,
-                                 batch->fb->base.height);
+      powervr_vdm_pack_scissor(words, batch->fb->base.width,
+                              batch->fb->base.height);
       util_dynarray_append(&batch->scissor_rows, words[0]);
       util_dynarray_append(&batch->scissor_rows, words[1]);
    }
@@ -1454,8 +1451,7 @@ powervr_batch_submit(struct powervr_batch *batch,
 
    assert(fb && batch->rt);
 
-   if (!batch->has_draws && !batch->has_clear && !batch->has_depth_clear &&
-       !batch->has_stencil_clear) {
+   if (!batch->has_draws && !batch->has_clear) {
       if (fence_out)
          *fence_out = NULL;
       return true;
@@ -1564,10 +1560,10 @@ powervr_batch_submit(struct powervr_batch *batch,
 
       /* A batch that neither draws nor clears depth/stencil leaves both
        * aspects untouched in memory: don't load or store them, which also
-       * keeps a color-only background object from rewriting depth.
+       * keeps a color-only background object from rewriting depth. Clear
+       * draws count as draws, so has_draws covers them too.
        */
-      const bool zs_touched = batch->has_draws || batch->has_depth_clear ||
-                              batch->has_stencil_clear;
+      const bool zs_touched = batch->has_draws;
       uint32_t zls_tiles_x, zls_tiles_y;
 
       /* The ZLS backing extent depends on the sample count: mulitsample
@@ -1621,11 +1617,6 @@ powervr_batch_submit(struct powervr_batch *batch,
       if (rows) {
          memcpy(scissor, batch->scissor_rows.data,
                 rows * 2 * sizeof(uint32_t));
-      } else if (batch->has_clear_scissor) {
-         /* Background-object clear without a PPP record: the fast-path
-          * clear still needs its own scissor.
-          */
-         powervr_vdm_pack_scissor_box(scissor, &batch->clear_scissor);
       } else {
          powervr_vdm_pack_scissor(scissor, fb->base.width, fb->base.height);
       }

@@ -54,8 +54,6 @@ struct powervr_batch {
    struct list_head link;
 
    bool has_clear;
-   bool has_depth_clear;
-   bool has_stencil_clear;
    bool has_draws;
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
@@ -75,12 +73,6 @@ struct powervr_batch {
    uint32_t rt_store_mask;
    uint32_t rt_load_mask;
    uint32_t clear_color[4];
-   uint32_t clear_depth;
-   uint32_t clear_stencil;
-
-   /* Scissor of the pending clear, if it is smaller than the target. */
-   struct pipe_scissor_state clear_scissor;
-   bool has_clear_scissor;
 
    /* ISP scissor table rows (two dwords each), indexed by the scindex of
     * the PPP record that references them.

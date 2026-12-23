@@ -714,26 +714,6 @@ powervr_desc_set_image_init(pco_data *data)
       rzalloc_array(NULL, pco_binding_data, set->binding_count);
 }
 
-static bool
-powervr_usc_upload(struct powervr_screen *screen,
-                   const void *code,
-                   unsigned size_B,
-                   struct powervr_pool_alloc *alloc_out)
-{
-   /* The USC prefetches the next instruction; keep a mapped 32-byte tail. */
-   const unsigned tail = 32;
-   struct powervr_pool_alloc alloc;
-
-   if (!powervr_pool_alloc(&screen->usc_pool, size_B + tail, 64, &alloc))
-      return false;
-
-   memcpy(alloc.map, code, size_B);
-   memset((uint8_t *)alloc.map + size_B, 0, tail);
-
-   *alloc_out = alloc;
-   return true;
-}
-
 struct powervr_variant *
 powervr_program_compile(struct powervr_context *ctx,
                         struct powervr_shader_state *vs,
@@ -983,28 +963,28 @@ powervr_program_compile(struct powervr_context *ctx,
 
    if (vs_pco) {
       variant->vs_entry = vs_data.common.entry_offset;
-      if (!powervr_usc_upload(screen,
-                              pco_shader_binary_data(vs_pco),
-                              pco_shader_binary_size(vs_pco),
-                              &variant->vs_usc))
+      if (!powervr_pool_upload_usc(&screen->usc_pool,
+                                   pco_shader_binary_data(vs_pco),
+                                   pco_shader_binary_size(vs_pco),
+                                   &variant->vs_usc))
          goto err_variant;
    }
 
    if (fs_pco) {
       variant->fs_entry = fs_data.common.entry_offset;
-      if (!powervr_usc_upload(screen,
-                              pco_shader_binary_data(fs_pco),
-                              pco_shader_binary_size(fs_pco),
-                              &variant->fs_usc))
+      if (!powervr_pool_upload_usc(&screen->usc_pool,
+                                   pco_shader_binary_data(fs_pco),
+                                   pco_shader_binary_size(fs_pco),
+                                   &variant->fs_usc))
          goto err_vs_usc;
    }
 
    if (cs_pco) {
       variant->cs_entry = cs_data.common.entry_offset;
-      if (!powervr_usc_upload(screen,
-                              pco_shader_binary_data(cs_pco),
-                              pco_shader_binary_size(cs_pco),
-                              &variant->cs_usc))
+      if (!powervr_pool_upload_usc(&screen->usc_pool,
+                                   pco_shader_binary_data(cs_pco),
+                                   pco_shader_binary_size(cs_pco),
+                                   &variant->cs_usc))
          goto err_fs_usc;
    }
 
