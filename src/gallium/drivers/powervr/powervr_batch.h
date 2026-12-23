@@ -24,10 +24,33 @@ struct powervr_dataset;
 struct powervr_query;
 struct powervr_framebuffer_state;
 struct powervr_variant;
+struct hash_table;
 
 struct powervr_batch_bo_ref {
    struct pvr_drm_bo *bo;
    bool write;
+};
+
+#define POWERVR_BATCH_INLINE_REFS 8
+
+/* Fast dedup for the ordered reference lists: last hit, a small inline array,
+ * then a lazily allocated pointer hash table. A miss caused by allocation
+ * failure only means an extra reference is appended, never a dropped hazard.
+ */
+struct powervr_batch_ref_entry {
+   void *key;
+   uintptr_t index;
+};
+
+struct powervr_batch_ref_set {
+   void *last;
+   uintptr_t last_index;
+
+   unsigned num_inline;
+   struct powervr_batch_ref_entry inline_refs[POWERVR_BATCH_INLINE_REFS];
+
+   struct hash_table *table;
+   uintptr_t next_index;
 };
 
 struct powervr_batch {
@@ -49,6 +72,10 @@ struct powervr_batch {
    struct util_dynarray variants;
    /* Backing BOs for hazard tracking. */
    struct util_dynarray bos;
+
+   /* Dedup state for resources/bos, indexed like their ordered arrays. */
+   struct powervr_batch_ref_set resource_set;
+   struct powervr_batch_ref_set bo_set;
 
    struct pipe_fence_handle *fence;
    struct list_head link;

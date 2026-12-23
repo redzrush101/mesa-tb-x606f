@@ -16,6 +16,7 @@
 #include "util/bitscan.h"
 #include "util/format/format_utils.h"
 #include "util/half_float.h"
+#include "util/hash_table.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
@@ -198,6 +199,9 @@ bool powervr_batch_add_upload(struct powervr_batch *batch,
 void
 powervr_batch_refs_init(struct powervr_batch *batch)
 {
+   batch->resource_set = (struct powervr_batch_ref_set){ 0 };
+   batch->bo_set = (struct powervr_batch_ref_set){ 0 };
+
    util_dynarray_init(&batch->uploads, NULL);
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->bos, NULL);
@@ -217,27 +221,93 @@ powervr_batch_refs_fini(struct powervr_batch *batch)
    util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref)
       pvr_drm_bo_unref(ref->bo);
    util_dynarray_fini(&batch->bos);
+
+   _mesa_hash_table_destroy(batch->resource_set.table, NULL);
+   _mesa_hash_table_destroy(batch->bo_set.table, NULL);
+   batch->resource_set = (struct powervr_batch_ref_set){ 0 };
+   batch->bo_set = (struct powervr_batch_ref_set){ 0 };
 }
 
-/* Deduplication stays a small linear scan: past the cap a repeated entry is
- * merely an extra reference, never a correctness problem.
+/* Register a key in a dedup set. Returns true when the caller must append a
+ * new ordered entry; index_out is its position in that array. A false return
+ * is a hit whose entry is at index_out.
  */
-#define POWERVR_BATCH_DEDUP_LIMIT 64
+static bool
+powervr_batch_ref_set_add(struct powervr_batch_ref_set *set,
+                          void *key,
+                          uintptr_t *index_out)
+{
+   uintptr_t index;
+
+   if (key == set->last) {
+      *index_out = set->last_index;
+      return false;
+   }
+
+   for (unsigned i = 0; i < set->num_inline; i++) {
+      if (set->inline_refs[i].key == key) {
+         set->last = key;
+         set->last_index = set->inline_refs[i].index;
+         *index_out = set->last_index;
+         return false;
+      }
+   }
+
+   if (set->table) {
+      struct hash_entry *entry = _mesa_hash_table_search(set->table, key);
+
+      if (entry) {
+         set->last = key;
+         set->last_index = (uintptr_t)entry->data - 1;
+         *index_out = set->last_index;
+         return false;
+      }
+   }
+
+   index = set->next_index++;
+
+   *index_out = index;
+
+   if (set->num_inline < ARRAY_SIZE(set->inline_refs)) {
+      set->inline_refs[set->num_inline++] = (struct powervr_batch_ref_entry){
+         .key = key,
+         .index = index,
+      };
+      set->last = key;
+      set->last_index = index;
+      return true;
+   }
+
+   /* Past the inline array, grow into a hash table. Allocation failure is not
+    * a lost hazard: the caller appends the entry, so a later duplicate is
+    * merely an extra reference.
+    */
+   if (!set->table) {
+      set->table = _mesa_hash_table_create(NULL,
+                                           _mesa_hash_pointer,
+                                           _mesa_key_pointer_equal);
+   }
+
+   if (set->table &&
+       _mesa_hash_table_insert(set->table, key, (void *)(index + 1))) {
+      set->last = key;
+      set->last_index = index;
+   }
+
+   return true;
+}
 
 bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res)
 {
    struct pipe_resource *ref = NULL;
+   uintptr_t index;
 
    if (!res)
       return false;
 
-   if (batch->resources.size / sizeof(res) <= POWERVR_BATCH_DEDUP_LIMIT) {
-      util_dynarray_foreach (&batch->resources, struct pipe_resource *, it) {
-         if (*it == res)
-            return true;
-      }
-   }
+   if (!powervr_batch_ref_set_add(&batch->resource_set, res, &index))
+      return true;
 
    pipe_resource_reference(&ref, res);
    util_dynarray_append(&batch->resources, ref);
@@ -247,9 +317,7 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
     * the storage while the GPU still reads it, so record the canonical BO
     * access as well.
     */
-   powervr_batch_add_bo(batch, powervr_resource(res)->bo, false);
-
-   return true;
+   return powervr_batch_add_bo(batch, powervr_resource(res)->bo, false);
 }
 
 bool powervr_batch_add_variant(struct powervr_batch *batch,
@@ -264,14 +332,19 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
                           struct pvr_drm_bo *bo,
                           bool write)
 {
-   if (batch->bos.size / sizeof(struct powervr_batch_bo_ref) <=
-       POWERVR_BATCH_DEDUP_LIMIT) {
-      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, it) {
-         if (it->bo == bo) {
-            it->write |= write;
-            return true;
-         }
-      }
+   uintptr_t index;
+
+   if (!bo)
+      return false;
+
+   if (!powervr_batch_ref_set_add(&batch->bo_set, bo, &index)) {
+      /* A hit still upgrades the access: a read followed by a write is a
+       * write hazard.
+       */
+      util_dynarray_element(&batch->bos,
+                            struct powervr_batch_bo_ref,
+                            index)->write |= write;
+      return true;
    }
 
    pvr_drm_bo_ref(bo);
