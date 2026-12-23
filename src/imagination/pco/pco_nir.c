@@ -509,7 +509,15 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
       unsigned desc_set;
       unsigned binding;
 
-      nir_scalar scalar = nir_scalar_resolved(low->src[0].ssa, 0);
+      nir_def *desc = low->src[0].ssa;
+      if (desc->num_components != 2)
+         return false;
+
+      /* Only lane 0 is the packed descriptor; lane 1 can be dynamic. */
+      nir_scalar scalar = nir_scalar_resolved(desc, 0);
+      if (!nir_scalar_is_const(scalar))
+         return false;
+
       uint32_t packed_desc = nir_scalar_as_uint(scalar);
 
       pco_unpack_desc(packed_desc, &desc_set, &binding);
@@ -523,7 +531,8 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    return true;
 }
 
-static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
+static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data,
+                        bool algebraic, bool lowered_resources)
 {
    bool progress;
 
@@ -574,7 +583,11 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_constant_folding);
 
       nir_load_store_vectorize_options vectorize_opts = {
-         .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global,
+         /* Before ABI lowering, UBO source 0 is not a packed descriptor.
+          * In Gallium it is the (possibly dynamic) constant-buffer slot.
+          */
+         .modes = nir_var_mem_ssbo | nir_var_mem_global |
+                  (lowered_resources ? nir_var_mem_ubo : 0),
          .callback = should_vectorize_mem_cb,
          .cb_data = &data->common,
       };
@@ -706,7 +719,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_deref);
    NIR_PASS(_, nir, nir_opt_dce);
 
-   pco_nir_opt(ctx, nir, data, true);
+   pco_nir_opt(ctx, nir, data, true, false);
 
    if (!internal) {
       /* TODO: test with different size_threshold values. */
@@ -724,7 +737,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_function_temp,
             UINT32_MAX);
 
-   pco_nir_opt(ctx, nir, data, true);
+   pco_nir_opt(ctx, nir, data, true, false);
    NIR_PASS(_, nir, nir_opt_idiv_const, 32);
    NIR_PASS(_,
             nir,
@@ -756,7 +769,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_io_array_vars_to_elements_no_indirects,
             nir->info.stage == MESA_SHADER_VERTEX);
 
-   pco_nir_opt(ctx, nir, data, true);
+   pco_nir_opt(ctx, nir, data, true, false);
 
    if (pco_should_print_nir(nir)) {
       puts("after pco_preprocess_nir:");
@@ -794,11 +807,11 @@ void pco_link_nir(pco_ctx *ctx,
    NIR_PASS(_, producer, nir_lower_io_vars_to_scalar, nir_var_shader_out);
    NIR_PASS(_, consumer, nir_lower_io_vars_to_scalar, nir_var_shader_in);
 
-   pco_nir_opt(ctx, producer, producer_data, true);
-   pco_nir_opt(ctx, consumer, consumer_data, true);
+   pco_nir_opt(ctx, producer, producer_data, true, false);
+   pco_nir_opt(ctx, consumer, consumer_data, true, false);
 
    if (nir_link_opt_varyings(producer, consumer))
-      pco_nir_opt(ctx, consumer, consumer_data, true);
+      pco_nir_opt(ctx, consumer, consumer_data, true, false);
 
    nir_remove_dead_variables_options rdv = {
       .can_remove_var = can_remove_var,
@@ -825,8 +838,8 @@ void pco_link_nir(pco_ctx *ctx,
                nir_var_shader_in | nir_var_shader_out,
                UINT32_MAX);
 
-      pco_nir_opt(ctx, producer, producer_data, true);
-      pco_nir_opt(ctx, consumer, consumer_data, true);
+      pco_nir_opt(ctx, producer, producer_data, true, false);
+      pco_nir_opt(ctx, consumer, consumer_data, true, false);
    }
 
    NIR_PASS(_, producer, nir_opt_vectorize_io_vars, nir_var_shader_out);
@@ -1210,7 +1223,7 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
    NIR_PASS(_, nir, nir_opt_dead_write_vars);
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
 
-   pco_nir_opt(ctx, nir, data, true);
+   pco_nir_opt(ctx, nir, data, true, resources_ok);
 
    NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
 
@@ -1228,7 +1241,7 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
                nir);
    }
 
-   pco_nir_opt(ctx, nir, data, true);
+   pco_nir_opt(ctx, nir, data, true, resources_ok);
 
    if (pco_should_print_nir(nir)) {
       puts("after pco_lower_nir:");
@@ -1313,7 +1326,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
 
-   pco_nir_opt(ctx, nir, data, false);
+   pco_nir_opt(ctx, nir, data, false, true);
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 
