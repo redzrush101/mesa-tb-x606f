@@ -152,7 +152,6 @@ static inline enum pco_dim to_pco_dim(enum glsl_sampler_dim dim)
       return PCO_DIM_3D;
 
    /* case GLSL_SAMPLER_DIM_RECT: */
-   /* case GLSL_SAMPLER_DIM_EXTERNAL: */
    default:
       break;
    }
@@ -1268,7 +1267,8 @@ unsigned pco_tex_possible_fixups(const nir_tex_instr *tex,
        pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18))
       fixups |= PCO_TEX_FIXUP_SHADOW_DREF;
 
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_shadow &&
+   if ((tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+        tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL) && !tex->is_shadow &&
        (PVR_HAS_FEATURE(dev_info, sampler_snorm_raw_filter) ||
         PVR_HAS_FEATURE(dev_info, sampler_etc2_border_meta)))
       fixups |= PCO_TEX_FIXUP_FILTERED;
@@ -1310,6 +1310,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    pco_data *data = state->data;
    pco_ctx *ctx = state->ctx;
    const struct pvr_device_info *dev_info = ctx->dev_info;
+
+   /* Gallium external images use normalized 2D views. Emulated YUV is
+    * already lowered to ordinary 2D plane samples by the state tracker;
+    * remaining external samples use the same path and format workarounds. */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL)
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+
    const unsigned possible_fixups = pco_tex_possible_fixups(tex, dev_info);
 
    unsigned tex_desc_set;

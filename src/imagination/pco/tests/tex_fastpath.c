@@ -5,10 +5,16 @@
 #include "pco_test_helpers.h"
 #include "pco_uscgen_programs.h"
 
-enum fixture { FILTERED, GATHER, CUBE, SHADOW };
+enum fixture { FILTERED, GATHER, CUBE, SHADOW, EXTERNAL };
+
+static bool is_filtered_2d(enum fixture kind)
+{
+   return kind == FILTERED || kind == EXTERNAL;
+}
 
 static const struct { const char *name; nir_texop op; unsigned fixups; } fixtures[] = {
    [FILTERED] = { "filtered 2D", nir_texop_tex, PCO_TEX_FIXUP_FILTERED },
+   [EXTERNAL] = { "external 2D", nir_texop_tex, PCO_TEX_FIXUP_FILTERED },
    [GATHER] = { "2D gather with offset", nir_texop_tg4,
                 PCO_TEX_FIXUP_GATHER_MIRRORED | PCO_TEX_FIXUP_GATHER_BORDER },
    [CUBE] = { "cube LOD", nir_texop_txl, PCO_TEX_FIXUP_NONSEAMLESS_CUBE },
@@ -43,9 +49,10 @@ static nir_shader *make_shader(enum fixture kind, bool dynamic)
    nir_def *coords = nir_load_preamble(&b, num_coords, 32, .base = 0);
    nir_def *elem = dynamic ? nir_load_preamble(&b, 1, 32, .base = num_coords)
                            : nir_imm_int(&b, 0);
-   nir_tex_instr *tex = nir_tex_instr_create(b.shader, kind == FILTERED ? 3 : 4);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, is_filtered_2d(kind) ? 3 : 4);
    tex->op = fixtures[kind].op;
-   tex->sampler_dim = kind == CUBE ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D;
+   tex->sampler_dim = kind == CUBE ? GLSL_SAMPLER_DIM_CUBE :
+                      kind == EXTERNAL ? GLSL_SAMPLER_DIM_EXTERNAL : GLSL_SAMPLER_DIM_2D;
    tex->dest_type = nir_type_float32;
    tex->coord_components = num_coords;
    tex->texture_index = tex->sampler_index = pco_pack_desc(1, 2);
@@ -53,7 +60,8 @@ static nir_shader *make_shader(enum fixture kind, bool dynamic)
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_backend1, elem);
    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_backend2, elem);
    switch (kind) {
-   case FILTERED: break;
+   case FILTERED:
+   case EXTERNAL: break;
    case CUBE:
       tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.0f));
       break;
@@ -143,14 +151,14 @@ static void check_lowering(pco_ctx *ctx, enum fixture kind, unsigned skip, bool 
    }
 
    const unsigned needed = fixtures[kind].fixups & ~skipped;
-   const bool needs_border = (kind == FILTERED && needed) ||
+   const bool needs_border = (is_filtered_2d(kind) && needed) ||
                              (kind == GATHER && (needed & PCO_TEX_FIXUP_GATHER_BORDER));
    CHECK(compares == (kind == SHADOW));
    CHECK(border == needs_border && compare_meta == (needs_border || kind == SHADOW));
    CHECK(data.common.uses.usclib == (kind != SHADOW && needed));
-   CHECK(raw == (kind == GATHER || (kind == FILTERED && needed)));
+   CHECK(raw == (kind == GATHER || (is_filtered_2d(kind) && needed)));
    CHECK(native == (kind != GATHER) + (kind == CUBE && needed));
-   CHECK((kind == FILTERED ? !!image_meta : image_meta) ==
+   CHECK((is_filtered_2d(kind) ? !!image_meta : image_meta) ==
          (kind == SHADOW ? !skipped : kind != GATHER && !!needed));
    ralloc_free(nir);
 }
@@ -186,6 +194,12 @@ static void check_fixup_prefilter(const struct pvr_device_info *dev)
       };
       CHECK(pco_tex_possible_fixups(&tex, dev) == cases[i].expect);
    }
+
+   const nir_tex_instr external = {
+      .op = nir_texop_tex, .sampler_dim = GLSL_SAMPLER_DIM_EXTERNAL,
+      .dest_type = nir_type_float32,
+   };
+   CHECK(pco_tex_possible_fixups(&external, dev) == PCO_TEX_FIXUP_FILTERED);
 }
 
 static void check_dref_proof(void)
@@ -258,7 +272,7 @@ main(void)
       unsigned proof;
       const char *name;
    } cases[] = {
-      { FILTERED }, { GATHER }, { CUBE },
+      { FILTERED }, { GATHER }, { CUBE }, { EXTERNAL },
       { SHADOW, PCO_TEX_FIXUP_SHADOW_UNORM, "2D shadow UNORM" },
       { SHADOW, PCO_TEX_FIXUP_SHADOW_FLOAT, "2D shadow float" },
       { GATHER, PCO_TEX_FIXUP_GATHER_MIRRORED, "gather, mirrored only" },
