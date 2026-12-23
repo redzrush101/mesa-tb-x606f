@@ -290,8 +290,8 @@ powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format forma
       const unsigned pot_d = util_next_power_of_two(base_d);
       /* 3D textures tile in 4x4x4 elements; everything else is packed. */
       const unsigned a = volume ? 4 : 1;
-      const bool compact_2d = !volume && array_size == 1 &&
-                              layout->samples == 1 && block_w == 1 && block_h == 1;
+      const bool compact_2d = !volume && layout->samples == 1 &&
+                              block_w == 1 && block_h == 1;
 
       unsigned level = 0;
       unsigned ew = pot_w, eh = pot_h, ed = pot_d;
@@ -315,8 +315,9 @@ powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format forma
              !powervr_add64(offset, level_bytes, &offset))
             return false;
 
-         /* Keep the padded chain, but do not interleave an unused Morton
-          * bit when a 2D mip's logical axis has shrunk to one texel.
+         /* Keep the padded chain and layer stride, but do not interleave an
+          * unused Morton bit when a 2D mip's logical axis has shrunk to one
+          * texel. The same addressing applies within each array layer.
           */
          layout->level[level] = (struct powervr_mip_level){
             .offset = offset - level_bytes,

@@ -1404,9 +1404,23 @@ test_layout(void)
    CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 7, 3, 1, 1,
                              2, true, 4096, 1));
    CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 2, 0), 136);
-   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 2,
+   CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 3, 7, 1, 5,
                              2, true, 4096, 1));
-   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 0, 0, 0, 2), 144);
+   CHECK_EQ(layout.level[1].offset, 128);
+   CHECK_EQ(layout.level[2].offset, 160);
+   CHECK_EQ(layout.layer_stride, 4096);
+   CHECK_EQ(layout.total_size, 5 * 4096);
+   CHECK_EQ(powervr_layout_element_offset(&layout, 1, 4, 0, 0, 2),
+            4 * 4096 + 136);
+   uint8_t array_texels[5 * 4096] = { 0 };
+   powervr_layout_copy_in(&layout, array_texels, 1, 4, 0, 0, 0, 1, 3, 1,
+                          rows, sizeof(rows[0]), sizeof(rows));
+   CHECK(!memcmp(array_texels + 4 * 4096 + 128, rows, sizeof(rows)));
+   CHECK_EQ(array_texels[4 * 4096 + 144], 0);
+   CHECK_EQ(array_texels[3 * 4096 + 136], 0);
+   powervr_layout_copy_out(&layout, array_texels, 1, 4, 0, 0, 0, 1, 3, 1,
+                           readback, sizeof(readback[0]), sizeof(readback));
+   CHECK(!memcmp(readback, rows, sizeof(rows)));
 
    /* A cube face holds a full chain and faces are page aligned. */
    CHECK(powervr_layout_init(&layout, PIPE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6,
