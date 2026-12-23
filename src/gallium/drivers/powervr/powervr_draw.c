@@ -1477,7 +1477,6 @@ powervr_dsa_params(struct powervr_context *ctx,
    params->dcmpmode = depth_test ? powervr_cmpmode(dsa->depth_func)
                                  : ROGUE_TA_CMPMODE_ALWAYS;
    params->dwritedisable = !depth_write;
-   params->dfbztestenable = depth_test || stencil_front || stencil_back;
 
    params->face[0] = stencil_front
                         ? powervr_stencil_face(&dsa->stencil[0],
@@ -2775,7 +2774,6 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       params = (struct powervr_ppp_params){
          .dcmpmode = ROGUE_TA_CMPMODE_ALWAYS,
          .dwritedisable = !has_depth,
-         .dfbztestenable = has_depth || has_stencil,
          .sref = has_stencil ? (stencil & 0xff) : 0,
          .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
          .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,

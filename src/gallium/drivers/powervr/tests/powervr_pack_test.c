@@ -253,6 +253,27 @@ test_clear_color(void)
 }
 
 static void
+test_ppp_depth_feedback(void)
+{
+   const struct powervr_ppp_params params = {
+      .fs_passtype = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK,
+      .dcmpmode = ROGUE_TA_CMPMODE_LESS,
+      .dwritedisable = true,
+      .fs_uses_z = true,
+      .vtxsize = 4,
+   };
+   uint32_t words[48];
+   struct ROGUE_TA_STATE_ISPA ispa;
+
+   powervr_ppp_pack_draw(words, &params);
+   ROGUE_TA_STATE_ISPA_unpack(&words[2], &ispa);
+   CHECK_EQ(ispa.passtype, ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK);
+   CHECK_EQ(ispa.dcmpmode, ROGUE_TA_CMPMODE_LESS);
+   CHECK(ispa.dwritedisable);
+   CHECK(!ispa.dfbztestenable);
+}
+
+static void
 test_ppp_terminate(void)
 {
    uint32_t words[3];
@@ -2143,6 +2164,7 @@ int main(void)
    test_rt_geometry(&info);
    test_pbe(&info);
    test_clear_color();
+   test_ppp_depth_feedback();
    test_ppp_terminate();
    test_scissor();
    test_geom_stream(&info);

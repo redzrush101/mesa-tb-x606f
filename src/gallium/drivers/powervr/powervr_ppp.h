@@ -66,7 +66,6 @@ struct powervr_ppp_params {
 
    /* Depth/stencil test state. */
    bool dbenable;
-   bool dfbztestenable;
    uint32_t dcmpmode;
    uint32_t dwritedisable;
    uint32_t sref;
@@ -132,10 +131,9 @@ struct powervr_ppp_params {
 uint32_t powervr_ppp_pack_draw(uint32_t *dst,
                                const struct powervr_ppp_params *params);
 
-/* Pack the ISP state of an explicit clear draw: pretransformed vertices, no
- * fragment program and no PDS state. Uses dcmpmode, dwritedisable,
- * dfbztestenable, sref, scmpmode, the stencil ops, swmask and scmpmask from
- * params.
+/* Pack the ISP state of an explicit clear draw: pretransformed vertices
+ * with a fragment program only for color clears. Depth and stencil use
+ * dcmpmode, dwritedisable, sref, scmpmode, the stencil ops and masks.
  */
 uint32_t powervr_ppp_pack_clear(uint32_t *dst,
                                const struct powervr_ppp_params *params);

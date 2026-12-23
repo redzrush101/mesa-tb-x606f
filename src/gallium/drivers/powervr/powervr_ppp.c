@@ -69,7 +69,12 @@ powervr_ppp_pack_ispa(uint32_t *dst,
       ispa.passtype = params->fs_passtype;
       ispa.dcmpmode = (enum ROGUE_TA_CMPMODE)params->dcmpmode;
       ispa.dwritedisable = params->dwritedisable;
-      ispa.dfbztestenable = params->dfbztestenable;
+      /* DFBZTESTENABLE is an up-front test for depth feedback, not the
+       * depth-test enable. It can discard shader memory writes or test
+       * against the wrong depth. PCO drops the feedback for explicit early
+       * tests; otherwise wait for the shader's depth before comparing.
+       */
+      ispa.dfbztestenable = false;
       ispa.sref = face->sref;
       ispa.pointlinewidth = 15;
    }
@@ -284,7 +289,6 @@ uint32_t powervr_ppp_pack_clear(uint32_t *dst,
       ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
       ispa.dcmpmode = (enum ROGUE_TA_CMPMODE)params->dcmpmode;
       ispa.dwritedisable = params->dwritedisable;
-      ispa.dfbztestenable = params->dfbztestenable;
       ispa.sref = params->sref;
       ispa.pointlinewidth = 15;
    }
