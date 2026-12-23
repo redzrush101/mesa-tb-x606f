@@ -241,7 +241,19 @@ struct pvr_drm {
    struct pvr_drm_vma *general_vma;
    struct pvr_drm_vma *pds_vma;
    struct pvr_drm_vma *usc_vma;
+
+   /* Account the canonical GEM object once. Accessed with p_atomic_*: no
+    * lock covers every allocation path.
+    */
+   p_atomic_uint64_t resident_bytes;
+   p_atomic_uint64_t resident_peak_bytes;
 };
+
+/* Charge/release accounted GEM bytes of one canonical BO. Creation and first
+ * import charge; only a successful GEM close releases.
+ */
+void pvr_drm_resident_charge(struct pvr_drm *drm, uint64_t size);
+void pvr_drm_resident_release(struct pvr_drm *drm, uint64_t size);
 
 static inline void *pvr_drm_alloc(struct pvr_drm *drm,
                                   size_t size,

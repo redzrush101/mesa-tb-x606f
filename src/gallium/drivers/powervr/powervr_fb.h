@@ -119,21 +119,25 @@ struct powervr_framebuffer_state {
 };
 
 struct powervr_dataset *
-powervr_dataset_create(struct powervr_screen *screen,
+powervr_dataset_create(struct powervr_context *ctx,
                        uint32_t width,
                        uint32_t height,
                        uint32_t samples,
-                       uint32_t layers);
+                       uint32_t layers,
+                       bool *recover_budget);
 void powervr_dataset_ref(struct powervr_dataset *rt);
 void powervr_dataset_unref(struct powervr_dataset *rt);
 
 void powervr_framebuffer_state_set(struct pipe_context *pctx,
                                    const struct pipe_framebuffer_state *fb);
 struct powervr_framebuffer_state *
-powervr_framebuffer_state_create(struct powervr_screen *screen,
+powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb);
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
+
+/* Release idle framebuffer states that are not referenced elsewhere. */
+void powervr_framebuffer_trim_idle(struct powervr_context *ctx);
 
 /* Context-local idle list of complete framebuffer states, keyed by exact
  * immutable attachment identity. Insert takes over one reference.

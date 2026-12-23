@@ -95,6 +95,11 @@ bool powervr_compute_ctx_init(struct powervr_screen *screen,
                               struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_fini(struct powervr_compute_ctx *compute);
 void powervr_compute_ctx_drain(struct powervr_context *ctx);
+/* Non-blocking reap of retained compute submissions whose fence signalled. */
+void powervr_compute_ctx_reap(struct powervr_context *ctx);
+/* Checked wait on the oldest retained compute submission and release it.
+ * Returns false (and retains it) when completion cannot be proven. */
+bool powervr_compute_ctx_wait_oldest(struct powervr_context *ctx);
 /* Does any retained (failed-wait) compute submission touch bo with a
  * conflicting access? */
 bool powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,

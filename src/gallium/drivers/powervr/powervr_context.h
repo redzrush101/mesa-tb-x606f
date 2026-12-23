@@ -287,6 +287,13 @@ powervr_context_reset_status(struct powervr_context *ctx);
  */
 bool powervr_context_wait_idle(struct powervr_context *ctx);
 
+/* Number of accepted submissions still owned by this context. */
+unsigned powervr_context_submitted_count(const struct powervr_context *ctx);
+
+/* Checked wait/retire of the oldest accepted submission only. Returns false
+ * if the wait failed; the batch then stays pinned. */
+bool powervr_context_wait_oldest(struct powervr_context *ctx);
+
 /* Destroy submitted batches whose completion fence is already signalled.
  * Called before a render target reuse lookup so a completed batch stops
  * pinning its framebuffer state and dataset.

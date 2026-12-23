@@ -191,11 +191,10 @@ void powervr_get_hw_clear_color(enum pipe_format format,
    memcpy(packed_out, packed.u32, 4 * sizeof(packed.u32[0]));
 }
 
-bool powervr_batch_add_upload(struct powervr_batch *batch,
-                              const struct powervr_pool_alloc *alloc)
+void powervr_batch_add_pool_ref(struct powervr_batch *batch,
+                                const struct powervr_pool_alloc *alloc)
 {
-   util_dynarray_append(&batch->uploads, *alloc);
-   return true;
+   util_dynarray_append(&batch->pool_refs, *alloc);
 }
 
 /* The reference lists are shared with the transient CDM batch, which is not a
@@ -206,8 +205,9 @@ powervr_batch_refs_init(struct powervr_batch *batch)
 {
    batch->resource_set = (struct powervr_batch_ref_set){ 0 };
    batch->bo_set = (struct powervr_batch_ref_set){ 0 };
+   batch->arena = (struct powervr_batch_arena){ 0 };
 
-   util_dynarray_init(&batch->uploads, NULL);
+   util_dynarray_init(&batch->pool_refs, NULL);
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->bos, NULL);
 }
@@ -215,9 +215,11 @@ powervr_batch_refs_init(struct powervr_batch *batch)
 void
 powervr_batch_refs_fini(struct powervr_batch *batch)
 {
-   util_dynarray_foreach (&batch->uploads, struct powervr_pool_alloc, alloc)
+   powervr_batch_arena_release(batch);
+
+   util_dynarray_foreach (&batch->pool_refs, struct powervr_pool_alloc, alloc)
       powervr_pool_alloc_unref(alloc);
-   util_dynarray_fini(&batch->uploads);
+   util_dynarray_fini(&batch->pool_refs);
 
    util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
@@ -359,6 +361,23 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
    return true;
 }
 
+static bool
+powervr_pool_to_arena(struct powervr_screen *screen,
+                      struct powervr_pool *pool,
+                      enum powervr_arena_heap *heap)
+{
+   if (pool == &screen->general_pool)
+      *heap = POWERVR_ARENA_GENERAL;
+   else if (pool == &screen->pds_pool)
+      *heap = POWERVR_ARENA_PDS;
+   else if (pool == &screen->usc_pool)
+      *heap = POWERVR_ARENA_USC;
+   else
+      return false;
+
+   return true;
+}
+
 void *
 powervr_batch_upload(struct powervr_batch *batch,
                      struct powervr_pool *pool,
@@ -366,12 +385,15 @@ powervr_batch_upload(struct powervr_batch *batch,
                      uint64_t alignment,
                      struct powervr_pool_alloc *alloc_out)
 {
+   enum powervr_arena_heap heap;
    struct powervr_pool_alloc alloc;
 
-   if (!powervr_pool_alloc(pool, size, alignment, &alloc))
+   if (!powervr_pool_to_arena(batch->ctx->screen, pool, &heap))
       return NULL;
 
-   powervr_batch_add_upload(batch, &alloc);
+   if (!powervr_batch_arena_alloc(batch, heap, size, alignment, &alloc))
+      return NULL;
+
    *alloc_out = alloc;
 
    return alloc.map;
@@ -384,15 +406,43 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
                               uint32_t data_size,
                               struct powervr_pds_upload *upload_out)
 {
-   if (!powervr_pool_upload_pds(&batch->ctx->screen->pds_pool,
-                                program,
-                                code_offset,
-                                data,
-                                data_size,
-                                upload_out))
+   const uint32_t code_size = program ? pdsc_program_code_size(program) : 0;
+   struct powervr_pds_raw_layout layout;
+   pvr_dev_addr_t heap_base;
+   struct powervr_pool_alloc alloc;
+   uint8_t *map;
+
+   if (!powervr_pds_upload_layout(data_size, code_size, code_offset, &layout))
       return false;
 
-   powervr_batch_add_upload(batch, &upload_out->alloc);
+   map = powervr_batch_upload(batch,
+                              &batch->ctx->screen->pds_pool,
+                              layout.total_bytes,
+                              64,
+                              &alloc);
+   if (!map)
+      return false;
+
+   /* Zero the data-section rounding and any placement gap before patching. */
+   memset(map, 0, layout.total_bytes);
+   if (data_size)
+      memcpy(map, data, data_size);
+   if (code_size)
+      memcpy(map + layout.code_start, pdsc_program_code(program), code_size);
+
+   heap_base = pvr_drm_heap_base_addr(
+      pvr_drm_heap(batch->ctx->screen->drm, DRM_PVR_HEAP_PDS_CODE_DATA));
+
+   *upload_out = (struct powervr_pds_upload){
+      .alloc = alloc,
+      .map = map,
+      .data_offset = alloc.dev_addr.addr - heap_base.addr,
+      .data_size = layout.data_dwords,
+      .code_offset = code_size ? (alloc.dev_addr.addr + layout.code_start) -
+                                    heap_base.addr
+                               : 0,
+      .code_size = layout.code_dwords,
+   };
 
    return true;
 }
@@ -400,22 +450,7 @@ bool powervr_batch_pds_upload(struct powervr_batch *batch,
 bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
                             struct powervr_pds_raw_layout *layout)
 {
-   const uint32_t alignment = 16;
-   const uint32_t code_start = ALIGN_POT(data_size, alignment);
-   const uint32_t code_aligned = ALIGN_POT(code_size, alignment);
-   const uint32_t total = code_start + code_aligned;
-
-   if (!total)
-      return false;
-
-   *layout = (struct powervr_pds_raw_layout){
-      .code_start = code_start,
-      .total_bytes = total,
-      .data_dwords = code_start / sizeof(uint32_t),
-      .code_dwords = code_size / sizeof(uint32_t),
-   };
-
-   return true;
+   return powervr_pds_upload_layout(data_size, code_size, 0, layout);
 }
 
 bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
@@ -443,7 +478,14 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
 
    /* The size pass passes NULL for both sources: it only reserves space and
     * reports the offsets, and the caller writes the code in a later pass.
+    * Zero only the section padding; caller-owned regions stay writable.
     */
+   if (data_size < layout.code_start)
+      memset(map + data_size, 0, layout.code_start - data_size);
+   if (code_size && layout.code_start + code_size < layout.total_bytes)
+      memset(map + layout.code_start + code_size, 0,
+             layout.total_bytes - layout.code_start - code_size);
+
    if (data && data_size)
       memcpy(map, data, data_size);
    if (code && code_size)
@@ -1210,7 +1252,7 @@ powervr_usc_cache_pin(struct powervr_batch *batch,
    }
 
    powervr_pool_alloc_ref(&entry->code);
-   util_dynarray_append(&batch->uploads, entry->code);
+   powervr_batch_add_pool_ref(batch, &entry->code);
 
    *info = (struct powervr_usc_info){
       .code = entry->code,

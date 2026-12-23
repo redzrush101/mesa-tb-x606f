@@ -166,6 +166,36 @@ uint64_t pvr_drm_bo_size(const struct pvr_drm_bo *const bo)
    return bo->size;
 }
 
+uint64_t pvr_drm_resident_bytes(const struct pvr_drm *const drm)
+{
+   return p_atomic_read(&drm->resident_bytes.value);
+}
+
+uint64_t pvr_drm_resident_peak_bytes(const struct pvr_drm *const drm)
+{
+   return p_atomic_read(&drm->resident_peak_bytes.value);
+}
+
+void pvr_drm_resident_charge(struct pvr_drm *const drm, uint64_t size)
+{
+   uint64_t total = p_atomic_add_return(&drm->resident_bytes.value, size);
+   uint64_t peak = p_atomic_read(&drm->resident_peak_bytes.value);
+
+   while (total > peak) {
+      uint64_t prev =
+         p_atomic_cmpxchg(&drm->resident_peak_bytes.value, peak, total);
+
+      if (prev == peak)
+         break;
+      peak = prev;
+   }
+}
+
+void pvr_drm_resident_release(struct pvr_drm *const drm, uint64_t size)
+{
+   p_atomic_add(&drm->resident_bytes.value, -size);
+}
+
 void pvr_drm_bo_mark_shared(struct pvr_drm_bo *const bo)
 {
    if (bo)
@@ -211,6 +241,7 @@ int pvr_drm_bo_create(struct pvr_drm *const drm,
    bo->flags = flags;
 
    p_atomic_set(&bo->ref_count, 1);
+   pvr_drm_resident_charge(drm, size);
 
    *bo_out = bo;
 
@@ -252,6 +283,7 @@ int pvr_drm_bo_import(struct pvr_drm *const drm,
       bo->handle = handle;
 
       p_atomic_set(&bo->ref_count, 1);
+      pvr_drm_resident_charge(drm, bo->size);
    } else {
       pvr_drm_bo_acquire(bo);
    }
@@ -454,6 +486,7 @@ void pvr_drm_bo_unref(struct pvr_drm_bo *const bo)
 
    if (p_atomic_dec_return(&bo->ref_count) == 0) {
       uint32_t handle = bo->handle;
+      uint64_t size = bo->size;
       int ret;
 
       /* Our BO structs are stored in a sparse array in the winsys structure,
@@ -467,10 +500,16 @@ void pvr_drm_bo_unref(struct pvr_drm_bo *const bo)
       memset(bo, 0, sizeof(*bo));
 
       ret = pvr_drm_destroy_gem_bo(drm, handle);
-      if (ret)
+      if (ret) {
+         /* The GEM object was not released: keep its accounted bytes rather
+          * than pretending the storage is gone.
+          */
          mesa_loge("Failed to destroy gem bo (errno %d: %s)",
                    -ret,
                    strerror(-ret));
+      } else {
+         pvr_drm_resident_release(drm, size);
+      }
    }
 
    u_rwlock_rdunlock(&drm->bo_lock);

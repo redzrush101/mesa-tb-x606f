@@ -6,6 +6,7 @@
 #include "powervr_job.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1414,6 +1415,60 @@ powervr_compute_ctx_drain(struct powervr_context *ctx)
    powervr_writer_records_prune(ctx->screen);
 }
 
+/* Non-blocking variant for resident-pressure recovery: release only owners
+ * whose completion is already signalled.
+ */
+void
+powervr_compute_ctx_reap(struct powervr_context *ctx)
+{
+   struct powervr_compute_ctx *compute = &ctx->compute;
+
+   while (compute->pending &&
+          powervr_fence_wait(ctx->screen, compute->pending->fence, 0)) {
+      struct powervr_compute_pending *pending = compute->pending;
+
+      compute->pending = pending->next;
+      powervr_compute_batch_fini(&pending->batch);
+      powervr_variant_unref(ctx, pending->variant);
+      ctx->screen->base.fence_reference(&ctx->screen->base,
+                                        &pending->fence, NULL);
+      free(pending);
+   }
+}
+
+bool
+powervr_compute_ctx_wait_oldest(struct powervr_context *ctx)
+{
+   struct powervr_compute_ctx *compute = &ctx->compute;
+   struct powervr_compute_pending **link = &compute->pending;
+   struct powervr_compute_pending *pending;
+
+   if (!compute->pending)
+      return true;
+
+   /* The retained list is LIFO, so the oldest owner is its tail. */
+   while ((*link)->next)
+      link = &(*link)->next;
+
+   pending = *link;
+
+   if (!powervr_fence_wait(ctx->screen, pending->fence,
+                          OS_TIMEOUT_INFINITE)) {
+      mesa_loge("powervr: retained compute completion wait failed");
+      powervr_context_mark_sync_failed(ctx);
+      return false;
+   }
+
+   *link = pending->next;
+   powervr_compute_batch_fini(&pending->batch);
+   powervr_variant_unref(ctx, pending->variant);
+   ctx->screen->base.fence_reference(&ctx->screen->base,
+                                     &pending->fence, NULL);
+   free(pending);
+
+   return true;
+}
+
 bool
 powervr_compute_ctx_accesses_bo(struct powervr_context *ctx,
                                 struct pvr_drm_bo *bo,
@@ -1475,7 +1530,7 @@ powervr_launch_grid(struct pipe_context *pctx,
    bool prevent_overlap = false;
    uint32_t fw_stream[20] = { 0 };
    uint32_t fw_len;
-   uint32_t cdm_bytes;
+   uint64_t cdm_bytes;
    int ret;
 
    if (!ctx->cs || !compute->ctx)
@@ -1616,6 +1671,10 @@ powervr_launch_grid(struct pipe_context *pctx,
       if (!cdm_map)
          goto err_cs_pds;
 
+      /* The whole reservation stays zeroed: the terminate block must not sit
+       * in the guard tail and a reused arena span carries stale bytes.
+       */
+      memset(cdm_map, 0, POWERVR_CDM_STREAM_SIZE);
       dw = cdm_map;
 
       /* PCO may lower shared accesses to global memory. Allocate the backing
@@ -1749,8 +1808,9 @@ powervr_launch_grid(struct pipe_context *pctx,
        * stream. A checked error, not an assert: the guard rule is a hardware
        * requirement and release builds must enforce it too.
        */
-      if (cdm_bytes > POWERVR_CDM_STREAM_SIZE - POWERVR_CDM_GUARD_SIZE) {
-         mesa_loge("powervr: CDM stream uses %u bytes, past the guard",
+      if (cdm_bytes >
+          (uint64_t)POWERVR_CDM_STREAM_SIZE - POWERVR_CDM_GUARD_SIZE) {
+         mesa_loge("powervr: CDM stream uses %" PRIu64 " bytes, past the guard",
                    cdm_bytes);
          goto err_cs_pds;
       }

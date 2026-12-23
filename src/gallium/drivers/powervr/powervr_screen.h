@@ -11,6 +11,7 @@
 #include "pipe/p_screen.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 
 #include "pco/pco.h"
 
@@ -18,6 +19,7 @@
 
 struct hash_table;
 struct powervr_batch;
+struct powervr_context;
 struct powervr_dataset;
 struct pvr_drm;
 struct pvr_drm_bo;
@@ -120,12 +122,27 @@ struct powervr_screen {
    struct pvr_drm_vma *global_fl_vma;
    uint32_t global_fl_max_pages;
 
-   /* Upload pools. Allocations are immutable until their last batch user
+   /* Upload pools for long-lived allocations (code cache, variants, static
+    * context programs). Allocations are immutable until their last user
     * completes.
     */
    struct powervr_pool general_pool;
    struct powervr_pool pds_pool;
    struct powervr_pool usc_pool;
+
+   /* Fixed-size bump chunks leased to batches and returned when they retire. */
+   struct powervr_arena_cache arena_cache;
+
+   /* Soft accounted-GEM waterline for proactive recovery. A debug setting,
+    * not a measured hardware capacity; zero disables proactive pressure.
+    */
+   uint64_t resident_waterline_B;
+
+   /* Set when teardown could not prove that GPU ownership ended. The
+    * context and this screen are then retained instead of freeing storage the
+    * GPU may still access. Accessed with p_atomic_*.
+    */
+   uint32_t retain_on_teardown;
 
    /* Compiled shader variant cache. */
    simple_mtx_t program_lock;
@@ -188,6 +205,19 @@ void powervr_writer_records_prune(struct powervr_screen *screen);
 
 /* Checked teardown: wait for every record, keep unprovable ones pinned. */
 void powervr_writer_records_fini(struct powervr_screen *screen);
+
+/* Bounded resident-pressure recovery: reap completed owners without blocking,
+ * trim idle storage, wait at most the oldest excess render (or one oldest
+ * owner after a real allocation failure), then retry once. request_B is the
+ * page-rounded allocation being attempted; alloc_failed distinguishes a
+ * failed allocation from a proactive check above the waterline.
+ */
+bool powervr_resident_recover(struct powervr_context *ctx,
+                              uint64_t request_B,
+                              bool alloc_failed);
+
+/* Whether request_B would push accounted GEM bytes past the soft waterline. */
+bool powervr_resident_above(struct powervr_screen *screen, uint64_t request_B);
 
 static inline struct powervr_screen *
 powervr_screen(struct pipe_screen *pscreen)

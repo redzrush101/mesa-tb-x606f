@@ -229,6 +229,13 @@ void pvr_drm_bo_ref(struct pvr_drm_bo *bo);
 void pvr_drm_bo_unref(struct pvr_drm_bo *bo);
 uint64_t pvr_drm_bo_size(const struct pvr_drm_bo *bo);
 
+/* Accounted GEM bytes of this DRM instance: canonical BO creation plus first
+ * imports, minus real GEM closes. This is a conservative byte count, not a
+ * measure of physical residency.
+ */
+uint64_t pvr_drm_resident_bytes(const struct pvr_drm *drm);
+uint64_t pvr_drm_resident_peak_bytes(const struct pvr_drm *drm);
+
 /* BOs that may be observed outside this process (imports, scanout/display
  * and exported handles) are shared: CPU cache maintenance can no longer be
  * assumed coherent just because the exporter does not implement it.

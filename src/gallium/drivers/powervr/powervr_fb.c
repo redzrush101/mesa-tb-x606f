@@ -119,15 +119,22 @@ bool powervr_global_fl_init(struct powervr_screen *screen)
 }
 
 static struct pvr_drm_vma *
-powervr_bo_vma_alloc(struct powervr_screen *screen,
+powervr_bo_vma_alloc(struct powervr_context *ctx,
                      uint64_t size,
                      uint64_t alignment,
-                     struct pvr_drm_bo **bo_out)
+                     struct pvr_drm_bo **bo_out,
+                     bool *recover_budget)
 {
+   struct powervr_screen *screen = ctx->screen;
    struct pvr_drm_heap *heap =
       pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
    struct pvr_drm_vma *vma;
    int ret;
+
+   if (!*recover_budget && powervr_resident_above(screen, size)) {
+      powervr_resident_recover(ctx, size, false);
+      *recover_budget = true;
+   }
 
    ret = pvr_drm_bo_create(screen->drm, size, alignment,
                            DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, bo_out);
@@ -166,12 +173,14 @@ powervr_dataset_vma_destroy(struct pvr_drm_vma *vma, struct pvr_drm_bo *bo)
 static void powervr_dataset_destroy(struct powervr_dataset *rt);
 
 struct powervr_dataset *
-powervr_dataset_create(struct powervr_screen *screen,
+powervr_dataset_create(struct powervr_context *ctx,
                        uint32_t width,
                        uint32_t height,
                        uint32_t samples,
-                       uint32_t layers)
+                       uint32_t layers,
+                       bool *recover_budget)
 {
+   struct powervr_screen *screen = ctx->screen;
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    const struct pvr_device_runtime_info *runtime = pvr_drm_runtime(screen->drm);
    struct pvr_drm_heap *general =
@@ -218,10 +227,11 @@ powervr_dataset_create(struct powervr_screen *screen,
 
    /* Vheap and RTC share one allocation. RTC is zero for one layer. */
    pvr_rogue_rt_vheap_rtc_info_init(dev_info, rt->layers, &vheap_rtc);
-   rt->vheap_vma = powervr_bo_vma_alloc(screen,
+   rt->vheap_vma = powervr_bo_vma_alloc(ctx,
                                        vheap_rtc.vheap_size + vheap_rtc.rtc_size,
                                        vheap_rtc.alignment,
-                                       &rt->vheap_bo);
+                                       &rt->vheap_bo,
+                                       recover_budget);
    if (!rt->vheap_vma)
       goto err_local_fl;
 
@@ -243,7 +253,8 @@ powervr_dataset_create(struct powervr_screen *screen,
        */
       uint64_t tpc_alloc = ALIGN_POT(rt->tpc_size, 64);
 
-      rt->tpc_vma = powervr_bo_vma_alloc(screen, tpc_alloc, 64, &rt->tpc_bo);
+      rt->tpc_vma = powervr_bo_vma_alloc(ctx, tpc_alloc, 64, &rt->tpc_bo,
+                                         recover_budget);
       if (!rt->tpc_vma)
          goto err_vheap;
 
@@ -254,10 +265,11 @@ powervr_dataset_create(struct powervr_screen *screen,
       pvr_rogue_rt_get_mlist_size((uint64_t)screen->global_fl_max_pages *
                                      page_size,
                                   (uint64_t)local_pages * page_size);
-   rt->mlist_vma = powervr_bo_vma_alloc(screen,
+   rt->mlist_vma = powervr_bo_vma_alloc(ctx,
                                        2 * rt->mlist_size,
-                                        page_size,
-                                        &rt->mlist_bo);
+                                       page_size,
+                                       &rt->mlist_bo,
+                                       recover_budget);
    if (!rt->mlist_vma)
       goto err_tpc;
 
@@ -269,10 +281,11 @@ powervr_dataset_create(struct powervr_screen *screen,
                                                rt->layers,
                                                &rt->rgn_stride,
                                                &rgn_size);
-   rt->rgn_vma = powervr_bo_vma_alloc(screen,
+   rt->rgn_vma = powervr_bo_vma_alloc(ctx,
                                      2 * rgn_size + page_size,
                                       page_size,
-                                      &rt->rgn_bo);
+                                      &rt->rgn_bo,
+                                     recover_budget);
    if (!rt->rgn_vma)
       goto err_mlist;
 
@@ -591,10 +604,11 @@ powervr_attachment_init(struct powervr_attachment *att,
 }
 
 struct powervr_framebuffer_state *
-powervr_framebuffer_state_create(struct powervr_screen *screen,
+powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb)
 {
    struct powervr_framebuffer_state *state;
+   bool recover_budget = false;
 
    state = CALLOC_STRUCT(powervr_framebuffer_state);
    if (!state)
@@ -633,11 +647,25 @@ powervr_framebuffer_state_create(struct powervr_screen *screen,
       const unsigned layers =
          state->nr_present || state->has_zs ? 1 : MAX2(fb->layers, 1);
 
-      state->rt = powervr_dataset_create(screen,
+      state->rt = powervr_dataset_create(ctx,
                                          fb->width,
                                          fb->height,
                                          MAX2(fb->samples, 1),
-                                         layers);
+                                         layers,
+                                         &recover_budget);
+      if (!state->rt && !recover_budget) {
+         /* A real allocation failure gets one bounded recovery and one
+          * retry. A proactive recovery already spent this attempt's budget.
+          */
+         powervr_resident_recover(ctx, 0, true);
+         recover_budget = true;
+         state->rt = powervr_dataset_create(ctx,
+                                            fb->width,
+                                            fb->height,
+                                            MAX2(fb->samples, 1),
+                                            layers,
+                                            &recover_budget);
+      }
       if (!state->rt) {
          util_unreference_framebuffer_state(&state->base);
          FREE(state);
@@ -651,6 +679,34 @@ err_free:
    util_unreference_framebuffer_state(&state->base);
    FREE(state);
    return NULL;
+}
+
+/* Drop idle framebuffer states whose only owner is the idle list. A state
+ * still referenced by a batch or its dataset is busy and stays untouched.
+ */
+void powervr_framebuffer_trim_idle(struct powervr_context *ctx)
+{
+   bool removed;
+
+   do {
+      removed = false;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
+         struct powervr_idle_fb *idle = &ctx->idle_fb[i];
+         struct powervr_framebuffer_state *fb = idle->fb;
+
+         if (!fb)
+            continue;
+
+         if (fb->refcount != 1 || (fb->rt && fb->rt->refcount != 1))
+            continue;
+
+         ctx->idle_fb_bytes -= idle->bytes;
+         memset(idle, 0, sizeof(*idle));
+         powervr_framebuffer_state_unref(fb);
+         removed = true;
+      }
+   } while (removed);
 }
 
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb)
@@ -693,7 +749,7 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
       powervr_context_reap_completed(ctx);
       state = powervr_framebuffer_idle_lookup(ctx, fb);
       if (!state)
-         state = powervr_framebuffer_state_create(ctx->screen, fb);
+         state = powervr_framebuffer_state_create(ctx, fb);
       if (!state)
          return;
    }

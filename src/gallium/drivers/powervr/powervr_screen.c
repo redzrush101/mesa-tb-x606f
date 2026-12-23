@@ -728,6 +728,90 @@ powervr_writer_records_fini(struct powervr_screen *screen)
    simple_mtx_destroy(&screen->writer_lock);
 }
 
+/* Accounted GEM bytes would cross the soft waterline for this request. */
+bool
+powervr_resident_above(struct powervr_screen *screen, uint64_t request_B)
+{
+   uint64_t resident, projected;
+
+   if (!screen->resident_waterline_B)
+      return false;
+
+   resident = pvr_drm_resident_bytes(screen->drm);
+   projected = request_B > UINT64_MAX - resident ? UINT64_MAX
+                                                 : resident + request_B;
+
+   return projected > screen->resident_waterline_B;
+}
+
+bool
+powervr_resident_recover(struct powervr_context *ctx,
+                         uint64_t request_B,
+                         bool alloc_failed)
+{
+   struct powervr_screen *screen = ctx->screen;
+   const bool over = powervr_resident_above(screen, request_B);
+   bool waited = false;
+
+   if (!over && !alloc_failed)
+      return false;
+
+   simple_mtx_lock(&screen->arena_cache.lock);
+   screen->arena_cache.pressure_count++;
+   simple_mtx_unlock(&screen->arena_cache.lock);
+
+   /* (1) Reap signalled render and CDM owners without blocking. */
+   powervr_context_reap_completed(ctx);
+   powervr_compute_ctx_reap(ctx);
+
+   /* (2) Trim idle arena chunks and unreferenced long-lived pool blocks, then
+    * this context's idle framebuffer states.
+    */
+   powervr_arena_trim(screen);
+   powervr_pool_trim(&screen->general_pool);
+   powervr_pool_trim(&screen->pds_pool);
+   powervr_pool_trim(&screen->usc_pool);
+   powervr_framebuffer_trim_idle(ctx);
+
+   /* (3) Above the line, wait only the oldest excess render: two accepted
+    * submissions may stay in flight. A real failure may wait one oldest
+    * owner even below the line, but only when something is actually pending.
+    */
+   const unsigned renders = powervr_context_submitted_count(ctx);
+
+   if ((over && renders > 2) || (alloc_failed && renders > 0)) {
+      simple_mtx_lock(&screen->arena_cache.lock);
+      screen->arena_cache.pressure_wait_count++;
+      simple_mtx_unlock(&screen->arena_cache.lock);
+
+      waited = powervr_context_wait_oldest(ctx);
+      if (!waited)
+         return false;
+   } else if (!renders && alloc_failed && ctx->compute.pending) {
+      simple_mtx_lock(&screen->arena_cache.lock);
+      screen->arena_cache.pressure_wait_count++;
+      simple_mtx_unlock(&screen->arena_cache.lock);
+
+      /* Only a known accepted CDM owner, never fictional free space. */
+      waited = powervr_compute_ctx_wait_oldest(ctx);
+      if (!waited)
+         return false;
+   }
+
+   /* (4) One more non-blocking reap/trim after the oldest retired. */
+   if (waited) {
+      powervr_context_reap_completed(ctx);
+      powervr_compute_ctx_reap(ctx);
+      powervr_arena_trim(screen);
+      powervr_pool_trim(&screen->general_pool);
+      powervr_pool_trim(&screen->pds_pool);
+      powervr_pool_trim(&screen->usc_pool);
+      powervr_framebuffer_trim_idle(ctx);
+   }
+
+   return true;
+}
+
 static bool
 powervr_variant_key_equal(const void *a, const void *b)
 {
@@ -777,6 +861,7 @@ powervr_screen_pools_fini(struct powervr_screen *screen)
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
    powervr_pool_fini(&screen->usc_pool);
+   powervr_arena_cache_fini(screen);
 
    pvr_drm_fl_destroy(screen->global_fl);
    pvr_drm_vma_unmap(screen->global_fl_vma);
@@ -787,6 +872,16 @@ static void
 powervr_screen_destroy(struct pipe_screen *pscreen)
 {
    struct powervr_screen *screen = powervr_screen(pscreen);
+
+   /* Some owner could not prove GPU completion at teardown. Keep the screen
+    * (and the DRM instance behind it) rather than releasing storage that may
+    * still be in use. This is terminal retention, not a successful free.
+    */
+   if (p_atomic_read(&screen->retain_on_teardown)) {
+      mesa_loge("powervr: retaining the screen: in-flight ownership was "
+                "never proven complete");
+      return;
+   }
 
    powervr_screen_pools_fini(screen);
 
@@ -861,6 +956,24 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
                      POWERVR_PDS_POOL_SIZE, 64);
    powervr_pool_init(&screen->usc_pool, screen, DRM_PVR_HEAP_USC_CODE,
                      POWERVR_USC_POOL_SIZE, 64);
+
+   powervr_arena_cache_init(&screen->arena_cache);
+
+   /* Soft policy line, not a measured hardware capacity. An explicit
+    * setting, including zero (proactive pressure off), overrides the
+    * default; a negative value is invalid and keeps it.
+    */
+   screen->resident_waterline_B = 128ULL * 1024 * 1024;
+   {
+      const int64_t mib =
+         debug_get_num_option("POWERVR_RESIDENT_WATERLINE_MIB", -1);
+
+      /* Negative keeps the default; a value that cannot be expressed in
+       * bytes is rejected rather than wrapped.
+      */
+      if (mib >= 0 && (uint64_t)mib <= UINT64_MAX / (1024 * 1024))
+         screen->resident_waterline_B = (uint64_t)mib * 1024 * 1024;
+   }
 
    powervr_usc_cache_init(screen);
 

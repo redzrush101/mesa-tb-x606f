@@ -1377,6 +1377,111 @@ test_bg_load_plan(void)
             1);
 }
 
+/* Bump arena reservation, chunk sizing and the shared PDS layout. */
+static void
+test_arena_bump(void)
+{
+   uint64_t offset = 0, next = 0;
+   uint64_t size, va_alignment;
+   bool oversize;
+
+   /* First request starts at zero; the cursor then advances by the exact
+    * payload, not by the alignment padding.
+    */
+   CHECK(powervr_arena_reserve(0, 65536, 16, 64, &offset, &next));
+   CHECK_EQ(offset, 0);
+   CHECK_EQ(next, 16);
+
+   CHECK(powervr_arena_reserve(next, 65536, 1, 256, &offset, &next));
+   CHECK_EQ(offset, 256);
+   CHECK_EQ(next, 257);
+
+   /* Exact fit and first spill. */
+   CHECK(powervr_arena_reserve(65520, 65536, 16, 16, &offset, &next));
+   CHECK_EQ(offset, 65520);
+   CHECK_EQ(next, 65536);
+   CHECK(!powervr_arena_reserve(65536, 65536, 1, 64, &offset, &next));
+
+   /* A failed reserve changes nothing the caller can observe. */
+   offset = 0xdead;
+   next = 0xbeef;
+   CHECK(!powervr_arena_reserve(0, 65536, 65537, 64, &offset, &next));
+   CHECK_EQ(offset, 0xdead);
+   CHECK_EQ(next, 0xbeef);
+
+   /* Align wrap, zero size, non-power-of-two alignment. */
+   CHECK(!powervr_arena_reserve(UINT64_MAX - 1, UINT64_MAX, 1, 64,
+                                &offset, &next));
+   CHECK(!powervr_arena_reserve(0, 65536, 0, 64, &offset, &next));
+   CHECK(!powervr_arena_reserve(0, 65536, 16, 48, &offset, &next));
+   CHECK(!powervr_arena_reserve(0, 65536, 16, 0, &offset, &next));
+
+   /* Fixed chunk for a small request; oversize is exactly page rounded and
+    * never rounded to the VA alignment.
+    */
+   CHECK(powervr_arena_chunk_size(POWERVR_ARENA_GENERAL, 16, 64, 4096,
+                                  &size, &va_alignment, &oversize));
+   CHECK_EQ(size, 65536);
+   CHECK_EQ(va_alignment, 4096);
+   CHECK(!oversize);
+
+   CHECK(powervr_arena_chunk_size(POWERVR_ARENA_GENERAL, 65537, 64, 4096,
+                                  &size, &va_alignment, &oversize));
+   CHECK_EQ(size, 69632);
+   CHECK(oversize);
+
+   /* A VA alignment beyond the page is separate from the payload size. */
+   CHECK(powervr_arena_chunk_size(POWERVR_ARENA_GENERAL, 16, 65536, 4096,
+                                  &size, &va_alignment, &oversize));
+   CHECK_EQ(size, 4096);
+   CHECK_EQ(va_alignment, 65536);
+   CHECK(oversize);
+
+   CHECK(powervr_arena_chunk_size(POWERVR_ARENA_PDS, 80, 64, 4096,
+                                  &size, &va_alignment, &oversize));
+   CHECK_EQ(size, 16384);
+   CHECK(!oversize);
+
+   CHECK(!powervr_arena_chunk_size(POWERVR_ARENA_GENERAL, 0, 64, 4096,
+                                   &size, &va_alignment, &oversize));
+   CHECK(!powervr_arena_chunk_size(POWERVR_ARENA_GENERAL, 16, 0, 4096,
+                                   &size, &va_alignment, &oversize));
+   CHECK(!powervr_arena_chunk_size(POWERVR_ARENA_COUNT, 16, 64, 4096,
+                                   &size, &va_alignment, &oversize));
+   CHECK(!powervr_arena_chunk_size(POWERVR_ARENA_GENERAL,
+                                   UINT64_MAX, 64, 4096,
+                                   &size, &va_alignment, &oversize));
+
+   /* Shared PDS section placement: 16-byte sections and an optional hint. */
+   struct powervr_pds_raw_layout layout;
+
+   CHECK(powervr_pds_upload_layout(20, 12, 64, &layout));
+   CHECK_EQ(layout.code_start, 64);
+   CHECK_EQ(layout.total_bytes, 80);
+   CHECK_EQ(layout.data_dwords, 8);
+   CHECK_EQ(layout.code_dwords, 3);
+
+   CHECK(powervr_pds_upload_layout(20, 12, 0, &layout));
+   CHECK_EQ(layout.code_start, 32);
+   CHECK_EQ(layout.total_bytes, 48);
+   CHECK_EQ(layout.data_dwords, 8);
+
+   /* No code section: the data rounding is the whole allocation. */
+   CHECK(powervr_pds_upload_layout(20, 0, 0, &layout));
+   CHECK_EQ(layout.code_start, 32);
+   CHECK_EQ(layout.total_bytes, 32);
+   CHECK_EQ(layout.code_dwords, 0);
+
+   /* A hint below the data section is ignored, but must stay aligned. */
+   CHECK(powervr_pds_upload_layout(40, 8, 16, &layout));
+   CHECK_EQ(layout.code_start, 48);
+
+   CHECK(!powervr_pds_upload_layout(20, 13, 0, &layout));
+   CHECK(!powervr_pds_upload_layout(20, 12, 8, &layout));
+   CHECK(!powervr_pds_upload_layout(0, 0, 0, &layout));
+   CHECK(!powervr_pds_upload_layout(UINT32_MAX - 15, 16, 0, &layout));
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -1414,6 +1519,7 @@ int main(void)
    test_vs_pds_cache();
    test_vs_pds_patch();
    test_dirty_groups();
+   test_arena_bump();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

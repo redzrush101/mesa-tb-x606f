@@ -33,18 +33,31 @@ static void
 powervr_context_destroy(struct pipe_context *pctx)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   bool retain = false;
 
-   /* If completion cannot be proven, the batches stay allocated: freeing
-    * storage the GPU may still read is worse than leaking it at teardown.
+   /* If completion cannot be proven, freeing storage the GPU may still read
+    * is worse than retaining it at teardown.
     */
-   if (!powervr_context_wait_idle(ctx))
-      mesa_loge("powervr: teardown could not prove the GPU is idle; leaking "
-                "in-flight batches");
+   if (!powervr_context_wait_idle(ctx)) {
+      mesa_loge("powervr: teardown could not prove the GPU is idle; "
+                "retaining in-flight ownership");
+      retain = true;
+   }
 
    /* A compute submission whose completion wait failed is only released
     * once a later wait can prove the GPU is done with it.
     */
    powervr_compute_ctx_drain(ctx);
+   if (ctx->compute.pending) {
+      mesa_loge("powervr: teardown could not prove retained compute "
+                "completion; retaining in-flight ownership");
+      retain = true;
+   }
+
+   if (retain) {
+      p_atomic_set(&ctx->screen->retain_on_teardown, 1);
+      return;
+   }
 
    powervr_batch_destroy(ctx->recording);
 
@@ -456,6 +469,40 @@ void powervr_context_reap_completed(struct powervr_context *ctx)
 bool powervr_context_wait_idle(struct powervr_context *ctx)
 {
    return powervr_context_retire(ctx, NULL);
+}
+
+unsigned powervr_context_submitted_count(const struct powervr_context *ctx)
+{
+   unsigned count = 0;
+
+   list_for_each_entry (struct powervr_batch, batch, &ctx->submitted, link)
+      count++;
+
+   return count;
+}
+
+bool powervr_context_wait_oldest(struct powervr_context *ctx)
+{
+   struct powervr_batch *batch;
+
+   if (list_is_empty(&ctx->submitted))
+      return true;
+
+   batch = list_first_entry(&ctx->submitted, struct powervr_batch, link);
+
+   if (!powervr_fence_wait(ctx->screen, batch->fence, OS_TIMEOUT_INFINITE)) {
+      mesa_loge("powervr: oldest submission completion wait failed; "
+                "keeping it pinned");
+      powervr_context_mark_sync_failed(ctx);
+      return false;
+   }
+
+   list_del(&batch->link);
+   powervr_batch_destroy(batch);
+
+   powervr_writer_records_prune(ctx->screen);
+
+   return true;
 }
 
 static void

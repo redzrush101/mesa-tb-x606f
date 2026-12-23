@@ -66,8 +66,10 @@ struct powervr_batch {
 
    /* VDM control stream words. */
    struct util_dynarray vdm;
-   /* Pool allocations kept alive until completion. */
-   struct util_dynarray uploads;
+   /* Bump-allocated transient upload spans, leased for this batch. */
+   struct powervr_batch_arena arena;
+   /* Long-lived pool spans referenced by this batch (pinned USC code). */
+   struct util_dynarray pool_refs;
    /* Resources kept alive until completion. */
    struct util_dynarray resources;
    /* Shader variants referenced by the recorded geometry, held until the
@@ -129,10 +131,14 @@ struct powervr_batch {
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
 void powervr_batch_destroy(struct powervr_batch *batch);
 
-bool powervr_batch_add_upload(struct powervr_batch *batch,
-                              const struct powervr_pool_alloc *alloc);
-/* Init/release the upload, resource and BO reference lists. Shared with the
- * transient CDM batch so descriptor emitters use the same ownership rules.
+/* Keep a long-lived pool allocation alive until the batch completes. Arena
+ * spans are owned by batch->arena and must never be added here.
+ */
+void powervr_batch_add_pool_ref(struct powervr_batch *batch,
+                                const struct powervr_pool_alloc *alloc);
+/* Init/release the upload arenas, pool reference list, resource and BO
+ * reference lists. Shared with the transient CDM batch so descriptor emitters
+ * use the same ownership rules.
  */
 void powervr_batch_refs_init(struct powervr_batch *batch);
 void powervr_batch_refs_fini(struct powervr_batch *batch);
@@ -220,6 +226,13 @@ struct powervr_pds_raw_layout {
 
 bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
                             struct powervr_pds_raw_layout *layout);
+
+/* Shared section placement for pooled long-lived and leased transient PDS
+ * uploads: 16-byte sections, optional code placement hint.
+ */
+bool powervr_pds_upload_layout(uint32_t data_bytes, uint32_t code_bytes,
+                               uint32_t code_hint,
+                               struct powervr_pds_raw_layout *layout);
 
 /* Dwords of accumulated color stored by the background clear program. */
 uint32_t powervr_clear_color_dwords(enum pipe_format format);
