@@ -104,6 +104,12 @@ bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);
+/* Returns false when register allocation cannot finish. Do not encode on failure.
+ * If nonzero, spill_shared_limit allows RA to append the spill ABI to the
+ * existing shared register layout, up to that limit (in dwords).
+ */
+bool pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader,
+                            unsigned spill_shared_limit);
 void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 

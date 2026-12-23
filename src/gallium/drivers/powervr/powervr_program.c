@@ -831,10 +831,11 @@ powervr_compile_artifact(struct powervr_screen *screen,
    for (unsigned i = 0; i < 3; i++) {
       if (!nir[i])
          continue;
-      pco_shader *pco = pco_trans_nir(screen->pco, nir[i], &a->data[i], a);
-      if (!pco)
+      if (a->data[i].common.scratch)
          goto fail;
-      pco_process_ir(screen->pco, pco);
+      pco_shader *pco = pco_trans_nir(screen->pco, nir[i], &a->data[i], a);
+      if (!pco || !pco_process_ir_checked(screen->pco, pco, 0))
+         goto fail;
       pco_encode_ir(screen->pco, pco);
       /* RA changes register counts. Keep PCO alive for the binary span. */
       a->data[i] = *pco_shader_data(pco);

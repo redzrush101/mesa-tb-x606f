@@ -92,6 +92,35 @@ test_pressure(pco_ctx *ctx, unsigned narrow_count, bool expire_wide)
    return temps;
 }
 
+static void
+test_spill_info(pco_ctx *ctx, unsigned free_shared)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_shader *shader = b.func->parent_shader;
+   const unsigned live = rogue_get_temps(ctx->dev_info) + 1;
+   pco_ref *values = ralloc_array(shader, pco_ref, live);
+   shader->data.common.shareds = 11;
+   shader->spill_shared_limit = shader->data.common.shareds + free_shared;
+
+   for (unsigned i = 0; i < live; i++) {
+      values[i] = pco_ref_new_ssa32(b.func);
+      pco_mbyp(&b, values[i], pco_zero);
+   }
+   for (unsigned i = 0; i < live; i++)
+      pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), values[i]);
+
+   CHECK(pco_ra(shader) == (free_shared >= 3));
+   CHECK(shader->ra_failed == (free_shared < 3));
+   const pco_common_data *common = &shader->data.common;
+   if (free_shared >= 3) {
+      CHECK(common->shareds == 14 && common->spill_info.start == 11);
+      CHECK(common->spill_info.count == 3 && common->spilled_temps);
+   } else {
+      CHECK(common->shareds == 11 && !common->spill_info.count);
+   }
+   ralloc_free(shader);
+}
+
 int
 main(void)
 {
@@ -109,6 +138,10 @@ main(void)
    CHECK(test_pressure(ctx, 8, false) == 24);
    CHECK(test_pressure(ctx, 9, false) == 25);
    CHECK(test_pressure(ctx, 9, true) < 24);
+
+   test_case = "spill shared-register capacity";
+   test_spill_info(ctx, 2);
+   test_spill_info(ctx, 3);
 
    ralloc_free(ctx);
    return EXIT_SUCCESS;

@@ -51,11 +51,11 @@ pvr_dev_addr_t __wrap_pvr_drm_vma_addr(const struct pvr_drm_vma *vma)
    return PVR_DEV_ADDR(base);
 }
 
-WRAP(pco_process_ir);
-void __wrap_pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+WRAP(pco_process_ir_checked);
+bool __wrap_pco_process_ir_checked(pco_ctx *ctx, pco_shader *shader, unsigned limit)
 {
    processes++;
-   __real_pco_process_ir(ctx, shader);
+   return __real_pco_process_ir_checked(ctx, shader, limit);
 }
 
 WRAP(powervr_compile_artifact);

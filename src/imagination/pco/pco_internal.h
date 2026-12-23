@@ -406,6 +406,8 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
+   unsigned spill_shared_limit; /** Limit for a lazily appended spill record. */
+   bool ra_failed; /** Register allocation could not finish. */
 } pco_shader;
 
 /** Op info. */

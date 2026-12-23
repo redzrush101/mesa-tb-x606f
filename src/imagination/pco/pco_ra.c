@@ -400,6 +400,26 @@ static void emit_copies(pco_builder *b,
    ralloc_free(temp_use_counts);
 }
 
+/* Vulkan can supply this ABI up front. Other frontends may let us append it
+ * only when allocation first needs a spill, leaving non-spilling code and
+ * shared-register allocation unchanged.
+ */
+static bool
+ensure_spill_info(pco_shader *shader)
+{
+   pco_common_data *common = &shader->data.common;
+   if (common->spill_info.count)
+      return common->spill_info.count == 3;
+
+   if (common->shareds > shader->spill_shared_limit ||
+       shader->spill_shared_limit - common->shareds < 3)
+      return false;
+
+   common->spill_info = (pco_range){ .start = common->shareds, .count = 3 };
+   common->shareds += 3;
+   return true;
+}
+
 static void setup_spill_base(pco_shader *shader,
                              pco_ref spill_inst_addr_comps[2])
 {
@@ -919,7 +939,21 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       return false;
    }
    if (!allocated || force_spill) {
+      /* The base is initialized at the entrypoint, not in other phases. */
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT ||
+          !ensure_spill_info(func->parent_shader)) {
+         func->parent_shader->ra_failed = true;
+         ralloc_free(ra_regs);
+         return false;
+      }
+
       if (ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
+         if (ctx->allocable_temps <= 5) {
+            func->parent_shader->ra_failed = true;
+            ralloc_free(ra_regs);
+            return false;
+         }
+
          ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
 
@@ -953,8 +987,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       unsigned spill_index = ra_get_best_spill_node(ra_graph);
       if (spill_index == ~0) {
-         fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-         abort();
+         func->parent_shader->ra_failed = true;
+         ralloc_free(ra_regs);
+         return false;
       }
 
       spill(spill_index, func, ctx);
@@ -1304,6 +1339,8 @@ bool pco_ra(pco_shader *shader)
       };
 
       progress |= pco_ra_func(preamble, &preamble_ctx);
+      if (shader->ra_failed)
+         return false;
       assert(preamble_ctx.state == PCO_RA_CTX_STATE_DONE);
 
       shader->data.common.preamble_temps = preamble->temps;
@@ -1325,6 +1362,8 @@ bool pco_ra(pco_shader *shader)
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
+         if (shader->ra_failed)
+            return false;
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails

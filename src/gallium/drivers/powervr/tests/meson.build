@@ -69,7 +69,7 @@ powervr_linked_cache = executable(
   c_args : [no_override_init_args],
   link_args : [ld_args_build_id,
     '-Wl,--wrap=pvr_drm_info,--wrap=pvr_drm_runtime,--wrap=pvr_drm_vma_addr',
-    '-Wl,--wrap=pco_process_ir,--wrap=powervr_compile_artifact',
+    '-Wl,--wrap=pco_process_ir_checked,--wrap=powervr_compile_artifact',
     '-Wl,--wrap=powervr_disk_load,--wrap=powervr_install_artifact,--wrap=powervr_pool_upload_usc',
     '-Wl,--wrap=disk_cache_put_nocopy',
   ],
