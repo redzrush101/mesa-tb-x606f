@@ -187,7 +187,14 @@ int pvr_drm_bo_create(struct pvr_drm *const drm,
    uint32_t handle = 0;
    int ret;
 
-   assert(util_is_power_of_two_nonzero64(alignment));
+   if (!size || !util_is_power_of_two_nonzero64(alignment))
+      return -EINVAL;
+
+   /* Checked rounding: both steps can overflow a 64-bit size. */
+   if (size > UINT64_MAX - (alignment - 1) ||
+       ALIGN_POT(size, alignment) > UINT64_MAX - (drm->page_size - 1))
+      return -EOVERFLOW;
+
    size = ALIGN_POT(size, alignment);
    size = ALIGN_POT(size, drm->page_size);
 
@@ -279,6 +286,7 @@ int pvr_drm_bo_map(struct pvr_drm_bo *const bo,
 {
    struct pvr_drm *const drm = bo->drm;
    uint64_t offset = 0;
+   uint64_t host_page_size = 0;
    void *map = NULL;
    int ret;
 
@@ -288,9 +296,25 @@ int pvr_drm_bo_map(struct pvr_drm_bo *const bo,
     */
    u_rwlock_wrlock(&drm->bo_lock);
 
+   if (bo->map_unmap_failed) {
+      /* The previous kernel unmap failed: the old mapping may still be live,
+       * so a new one must not be placed over it.
+       */
+      ret = -EBUSY;
+      goto err_unlock;
+   }
+
    if (bo->map) {
-      if (addr || bo->map_refs == 0) {
+      /* A placed mapping rejects both ordinary aliases and a second placed
+       * map; an ordinary mapping rejects a placed request.
+       */
+      if (addr || bo->map_placed) {
          ret = -EBUSY;
+         goto err_unlock;
+      }
+
+      if (bo->map_refs == UINT32_MAX) {
+         ret = -EOVERFLOW;
          goto err_unlock;
       }
 
@@ -301,25 +325,59 @@ int pvr_drm_bo_map(struct pvr_drm_bo *const bo,
       return 0;
    }
 
+   /* mmap length is size_t; a BO larger than the CPU address space cannot be
+    * mapped, whatever its GPU VA width is.
+    */
+   if (bo->size > SIZE_MAX) {
+      ret = -EOVERFLOW;
+      goto err_unlock;
+   }
+
+   if (addr) {
+      const uintptr_t base = (uintptr_t)addr;
+
+      if (!os_get_page_size(&host_page_size) || !host_page_size ||
+          base % host_page_size || base > UINTPTR_MAX - bo->size) {
+         ret = -EINVAL;
+         goto err_unlock;
+      }
+   }
+
    ret = pvr_drm_get_bo_mmap_offset(drm, bo->handle, &offset);
    if (ret)
       goto err_unlock;
 
+   /* mmap takes a nonnegative off_t. */
+   if (offset > (uint64_t)INT64_MAX) {
+      ret = -EOVERFLOW;
+      goto err_unlock;
+   }
+
    ret = pvr_mmap(addr,
-                  bo->size,
+                  (size_t)bo->size,
                   PROT_READ | PROT_WRITE,
                   MAP_SHARED,
                   drm->render_fd,
-                  offset,
+                  (off_t)offset,
                   &map);
    if (ret)
       goto err_unlock;
+
+   /* MAP_FIXED can still return another address on a broken request; never
+    * commit a placed mapping that is not at the requested address.
+    */
+   if (addr && map != addr) {
+      munmap(map, (size_t)bo->size);
+      ret = -EINVAL;
+      goto err_unlock;
+   }
 
    PVR_DRM_VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, true));
 
    pvr_drm_bo_acquire(bo);
    bo->map = map;
    bo->map_refs = 1;
+   bo->map_placed = addr != NULL;
 
    *map_out = map;
 
@@ -338,13 +396,18 @@ int pvr_drm_bo_unmap(struct pvr_drm_bo *const bo, bool reserve)
 
    u_rwlock_wrlock(&drm->bo_lock);
 
-   assert(bo->map);
-   assert(bo->map_refs > 0);
+   if (!bo->map || !bo->map_refs) {
+      ret = -EINVAL;
+      goto err_unlock;
+   }
 
    /* A reserve unmap replaces the mapping with a PROT_NONE reservation, so
     * it is only valid for the exclusive placed mapping that owns it.
     */
-   assert(!reserve || bo->map_refs == 1);
+   if (reserve && (!bo->map_placed || bo->map_refs != 1)) {
+      ret = -EINVAL;
+      goto err_unlock;
+   }
 
    if (bo->map_refs > 1) {
       bo->map_refs--;
@@ -352,18 +415,34 @@ int pvr_drm_bo_unmap(struct pvr_drm_bo *const bo, bool reserve)
       return 0;
    }
 
-   ret = pvr_munmap(bo->map, bo->size, reserve);
+   ret = pvr_munmap(bo->map, (size_t)bo->size, reserve);
+
+   if (ret) {
+      /* Retain the owner and reject new maps: a later retry from the owner
+       * may still succeed, but an alias over an unproven unmap would be a
+       * use-after-free.
+       */
+      bo->map_unmap_failed = true;
+      u_rwlock_wrunlock(&drm->bo_lock);
+      return ret;
+   }
 
    PVR_DRM_VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
 
    bo->map = NULL;
    bo->map_refs = 0;
+   bo->map_placed = false;
+   bo->map_unmap_failed = false;
 
    u_rwlock_wrunlock(&drm->bo_lock);
 
    /* Outside bo_lock: unref takes the lock itself. */
    pvr_drm_bo_unref(bo);
 
+   return 0;
+
+err_unlock:
+   u_rwlock_wrunlock(&drm->bo_lock);
    return ret;
 }
 
@@ -412,26 +491,42 @@ static int pvr_drm_heap_alloc(struct pvr_drm_heap *const heap,
                               uint64_t alignment,
                               struct pvr_drm_vma *const vma)
 {
-   assert(util_is_power_of_two_nonzero64(alignment));
+   uint64_t effective_alignment, rounded_size, addr;
 
-   /* pvr_srv_winsys_buffer_create() page aligns the size. We must do the same
-    * here to ensure enough heap space is allocated to be able to map the
-    * buffer to the GPU.
-    * We have to do this for the powervr kernel mode driver as well, as it
-    * returns a page aligned size when allocating buffers.
+   if (!size)
+      return -EINVAL;
+
+   if (!util_is_power_of_two_nonzero64(alignment))
+      return -EINVAL;
+
+   effective_alignment = MAX2(alignment, heap->page_size);
+
+   /* The reserved span is page rounded; the VA alignment only affects where
+    * it is placed. A larger alignment must not inflate the reservation.
     */
-   alignment = MAX2(alignment, heap->page_size);
+   if (size > UINT64_MAX - (heap->page_size - 1))
+      return -EOVERFLOW;
 
-   size = ALIGN_POT(size, alignment);
-   vma->size = size;
+   rounded_size = ALIGN_POT(size, heap->page_size);
 
    pthread_mutex_lock(&heap->lock);
-   vma->dev_addr =
-      PVR_DEV_ADDR(util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size));
+   addr = util_vma_heap_alloc(&heap->vma_heap, rounded_size,
+                              effective_alignment);
    pthread_mutex_unlock(&heap->lock);
 
-   if (!vma->dev_addr.addr)
+   if (!addr)
       return -ENOSPC;
+
+   /* Publishing the address must not wrap the heap's address range. */
+   if (addr > UINT64_MAX - rounded_size) {
+      pthread_mutex_lock(&heap->lock);
+      util_vma_heap_free(&heap->vma_heap, addr, rounded_size);
+      pthread_mutex_unlock(&heap->lock);
+      return -EOVERFLOW;
+   }
+
+   vma->dev_addr = PVR_DEV_ADDR(addr);
+   vma->size = rounded_size;
 
    p_atomic_inc(&heap->ref_count);
 
@@ -479,48 +574,68 @@ int pvr_drm_vma_alloc_carveout(struct pvr_drm_heap *const heap,
                                struct pvr_drm_vma **const vma_out)
 {
    struct pvr_drm_vma *vma;
-   int ret = 0;
+   uint64_t effective_alignment, rounded_size;
+   const uint64_t carveout_base = heap->static_data_carveout_addr.addr;
+   const uint64_t carveout_size = heap->static_data_carveout_size;
+   const uint64_t base = carveout_dev_addr.addr;
 
-   assert(util_is_power_of_two_nonzero64(alignment));
+   if (!size || !util_is_power_of_two_nonzero64(alignment))
+      return -EINVAL;
+
+   effective_alignment = MAX2(alignment, heap->page_size);
+
+   if (size > UINT64_MAX - (heap->page_size - 1))
+      return -EOVERFLOW;
+
+   rounded_size = ALIGN_POT(size, heap->page_size);
+
+   /* Validate the carveout range by subtraction, alignment and page size
+    * before marking the VMA as carveout-backed.
+    */
+   if (!carveout_size || base < carveout_base ||
+       base - carveout_base > carveout_size ||
+       rounded_size > carveout_size - (base - carveout_base) ||
+       base % effective_alignment || rounded_size % heap->page_size)
+      return -EINVAL;
 
    vma = pvr_drm_zalloc(heap->drm, sizeof(*vma), heap->drm->alloc_scope);
    if (!vma)
       return -ENOMEM;
 
-   /* The powervr kernel mode driver returns a page aligned size when
-    * allocating buffers.
-    */
-   alignment = MAX2(alignment, heap->page_size);
-   size = ALIGN_POT(size, alignment);
-
-   /* TODO: Should we keep track of the allocations in the carveout? */
-
    vma->heap = heap;
    vma->dev_addr = carveout_dev_addr;
-   vma->size = size;
+   vma->size = rounded_size;
+   /* Explicit marker: the free path must never insert this into the heap. */
+   vma->carveout = true;
 
    p_atomic_inc(&heap->ref_count);
 
    *vma_out = vma;
 
-   return ret;
+   return 0;
 }
 
 void pvr_drm_vma_free(struct pvr_drm_vma *const vma)
 {
    struct pvr_drm_heap *const heap = vma->heap;
-   const uint64_t carveout_addr = heap->static_data_carveout_addr.addr;
 
-   /* A vma with an existing device mapping should not be freed. */
-   assert(!vma->bo);
+   if (vma->bo) {
+      /* Still mapped after a failed unmap: keep the BO reference, heap
+       * reference and reserved VA. The record itself becomes the owner.
+       */
+      struct pvr_drm *const drm = heap->drm;
 
-   /* Check if we are dealing with carveout address range. */
-   if (vma->dev_addr.addr >= carveout_addr &&
-       vma->dev_addr.addr < (carveout_addr + heap->static_data_carveout_size)) {
-      /* For the carveout addresses just decrement the reference count. */
+      simple_mtx_lock(&drm->vma_quarantine_lock);
+      vma->quarantined = true;
+      list_addtail(&vma->quarantine_link, &drm->quarantined_vmas);
+      simple_mtx_unlock(&drm->vma_quarantine_lock);
+      return;
+   }
+
+   if (vma->carveout) {
+      /* Carveout addresses are not part of the heap free space. */
       p_atomic_dec(&heap->ref_count);
    } else {
-      /* Free allocated virtual space. */
       pthread_mutex_lock(&heap->lock);
       util_vma_heap_free(&heap->vma_heap, vma->dev_addr.addr, vma->size);
       pthread_mutex_unlock(&heap->lock);
@@ -537,29 +652,50 @@ int pvr_drm_vma_map(struct pvr_drm_vma *const vma,
                     uint64_t size,
                     pvr_dev_addr_t *const dev_addr_out)
 {
-   const uint32_t virt_offset = offset & (vma->heap->page_size - 1);
-   const uint64_t aligned_virt_size =
-      ALIGN_POT(virt_offset + size, vma->heap->page_size);
-   const uint32_t phys_page_offset = offset - virt_offset;
+   const uint32_t page_size = vma->heap->page_size;
+   uint64_t in_page, page_offset, bytes;
+   int ret;
+
+   if (!vma || !bo || !size)
+      return -EINVAL;
+
+   if (vma->heap->drm != bo->drm)
+      return -EINVAL;
+
+   if (!util_is_power_of_two_nonzero64(page_size) ||
+       vma->dev_addr.addr % page_size)
+      return -EINVAL;
+
+   /* Reject an already-mapped VMA, even after an unsuccessful unmap: its
+    * previous mapping is still owned. */
+   if (vma->bo)
+      return -EBUSY;
+
+   if (offset > bo->size || size > bo->size - offset)
+      return -EINVAL;
+
+   in_page = offset & (page_size - 1);
+   page_offset = offset - in_page;
+
+   if (in_page > UINT64_MAX - size)
+      return -EOVERFLOW;
+
+   bytes = ALIGN_POT(in_page + size, page_size);
+   if (bytes > bo->size - page_offset || bytes > vma->size)
+      return -EINVAL;
+
+   if (vma->dev_addr.addr > UINT64_MAX - bytes ||
+       vma->dev_addr.addr + in_page > UINT64_MAX - (bytes - in_page))
+      return -EOVERFLOW;
 
    struct drm_pvr_ioctl_vm_map_args args = {
       .device_addr = vma->dev_addr.addr,
       .flags = 0U,
       .handle = bo->handle,
-      .offset = phys_page_offset,
-      .size = aligned_virt_size,
+      .offset = page_offset,
+      .size = bytes,
       .vm_context_handle = vma->heap->drm->vm_context,
    };
-   int ret;
-
-   /* Address should not be mapped already. */
-   assert(!vma->bo);
-
-   /* Check if bo and vma can accommodate the given size and offset. */
-   if (ALIGN_POT(offset + size, vma->heap->page_size) > bo->size ||
-       aligned_virt_size > vma->size) {
-      return -EINVAL;
-   }
 
    ret = pvr_drm_ioctl(vma->heap->drm->render_fd,
                        DRM_IOCTL_PVR_VM_MAP,
@@ -567,41 +703,62 @@ int pvr_drm_vma_map(struct pvr_drm_vma *const vma,
    if (ret)
       return ret;
 
+   /* Get the BO reference only after the kernel accepted the mapping. */
    pvr_drm_bo_acquire(bo);
 
    vma->bo = bo;
    vma->bo_offset = offset;
-   vma->mapped_size = aligned_virt_size;
+   vma->mapped_size = bytes;
 
    if (dev_addr_out)
-      *dev_addr_out = PVR_DEV_ADDR_OFFSET(vma->dev_addr, virt_offset);
+      *dev_addr_out = PVR_DEV_ADDR_OFFSET(vma->dev_addr, in_page);
 
    return 0;
 }
 
 int pvr_drm_vma_unmap(struct pvr_drm_vma *const vma)
 {
-   struct drm_pvr_ioctl_vm_unmap_args args = {
+   struct pvr_drm_bo *bo;
+   struct drm_pvr_ioctl_vm_unmap_args args;
+   int ret;
+
+   if (!vma || !vma->bo || !vma->mapped_size)
+      return -EINVAL;
+
+   args = (struct drm_pvr_ioctl_vm_unmap_args){
       .vm_context_handle = vma->heap->drm->vm_context,
       .device_addr = vma->dev_addr.addr,
       .size = vma->mapped_size,
    };
-   int ret;
 
-   /* Address should be mapped. */
-   assert(vma->bo);
+   do {
+      ret = pvr_drm_ioctl(vma->heap->drm->render_fd,
+                          DRM_IOCTL_PVR_VM_UNMAP,
+                          &args);
+   } while (ret == -EINTR);
 
-   ret = pvr_drm_ioctl(vma->heap->drm->render_fd,
-                       DRM_IOCTL_PVR_VM_UNMAP,
-                       &args);
-   if (ret)
-      mesa_loge("Unmap failed (errno %d: %s)", -ret, strerror(-ret));
+   if (ret) {
+      /* Keep .bo, .bo_offset, .mapped_size and the heap reference intact:
+       * the caller can retry, and the VA is never recycled on failure.
+       */
+      mesa_loge("Failed to unmap VA 0x%" PRIx64 " size 0x%" PRIx64
+                " (errno %d)",
+                vma->dev_addr.addr, vma->mapped_size, -ret);
+      return ret;
+   }
 
-   pvr_drm_bo_unref(vma->bo);
-
+   bo = vma->bo;
    vma->bo = NULL;
+   vma->bo_offset = 0;
+   vma->mapped_size = 0;
+   pvr_drm_bo_unref(bo);
 
-   return ret;
+   return 0;
+}
+
+uint64_t pvr_drm_vma_mapped_size(const struct pvr_drm_vma *const vma)
+{
+   return vma->mapped_size;
 }
 
 pvr_dev_addr_t pvr_drm_vma_addr(const struct pvr_drm_vma *const vma)

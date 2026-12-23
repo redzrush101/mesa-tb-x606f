@@ -847,6 +847,9 @@ static int pvr_drm_create(int render_fd,
       goto err_free_drm;
    }
 
+   simple_mtx_init(&drm->vma_quarantine_lock, mtx_plain);
+   list_inithead(&drm->quarantined_vmas);
+
    util_sparse_array_init(&drm->bo_map, sizeof(struct pvr_drm_bo), 512);
 
    ret = pvr_drm_get_gpu_info(drm, &gpu_info);
@@ -882,7 +885,17 @@ static int pvr_drm_create(int render_fd,
    return 0;
 
 err_pvr_finish_heaps:
+   /* The VM must be destroyed before the heaps and BO storage that back it.
+    * On init failure nothing has been handed out, so a failed destroy is
+    * only logged in addition to the existing unwind.
+    */
+   destroy_vm_context_args.handle = drm->vm_context;
+   if (pvr_drm_ioctl(render_fd,
+                     DRM_IOCTL_PVR_DESTROY_VM_CONTEXT,
+                     &destroy_vm_context_args))
+      mesa_loge("Failed to destroy VM context during init unwind");
    pvr_drm_finish_heaps(drm);
+   goto err_util_sparse_array_finish_bo_map;
 
 err_pvr_destroy_vm_context:
    destroy_vm_context_args.handle = drm->vm_context;
@@ -892,6 +905,7 @@ err_pvr_destroy_vm_context:
 
 err_util_sparse_array_finish_bo_map:
    util_sparse_array_finish(&drm->bo_map);
+   simple_mtx_destroy(&drm->vma_quarantine_lock);
    u_rwlock_destroy(&drm->bo_lock);
 
 err_free_drm:
@@ -931,6 +945,69 @@ int pvr_drm_open_borrowed_fd(int render_fd,
    return pvr_drm_create(render_fd, false, alloc_scope, alloc, drm_out);
 }
 
+/* Retry the kernel unmap of every quarantined VMA once. Successes are drained
+ * as normal frees; failures stay owned. No bo_lock or heap lock is held
+ * across the retry.
+ */
+static void
+pvr_drm_quarantine_retry(struct pvr_drm *const drm)
+{
+   struct list_head retry;
+
+   list_inithead(&retry);
+
+   simple_mtx_lock(&drm->vma_quarantine_lock);
+   list_splice(&drm->quarantined_vmas, &retry);
+   simple_mtx_unlock(&drm->vma_quarantine_lock);
+
+   list_for_each_entry_safe (struct pvr_drm_vma, vma, &retry,
+                             quarantine_link) {
+      if (pvr_drm_vma_unmap(vma)) {
+         /* Still unproven: keep the ownership.
+          */
+         simple_mtx_lock(&drm->vma_quarantine_lock);
+         list_addtail(&vma->quarantine_link, &drm->quarantined_vmas);
+         simple_mtx_unlock(&drm->vma_quarantine_lock);
+         continue;
+      }
+
+      list_del(&vma->quarantine_link);
+      vma->quarantined = false;
+      pvr_drm_vma_free(vma);
+   }
+}
+
+/* The VM context is confirmed destroyed: residual quarantined records are no
+ * longer mappings, so their BO references and reservations are released
+ * exactly once even if an unmap never succeeded.
+ */
+static void
+pvr_drm_quarantine_discard(struct pvr_drm *const drm)
+{
+   struct list_head dead;
+
+   list_inithead(&dead);
+
+   simple_mtx_lock(&drm->vma_quarantine_lock);
+   list_splice(&drm->quarantined_vmas, &dead);
+   simple_mtx_unlock(&drm->vma_quarantine_lock);
+
+   list_for_each_entry_safe (struct pvr_drm_vma, vma, &dead, quarantine_link) {
+      struct pvr_drm_bo *bo = vma->bo;
+
+      list_del(&vma->quarantine_link);
+      vma->quarantined = false;
+      vma->bo = NULL;
+      vma->bo_offset = 0;
+      vma->mapped_size = 0;
+
+      if (bo)
+         pvr_drm_bo_unref(bo);
+
+      pvr_drm_vma_free(vma);
+   }
+}
+
 void pvr_drm_close(struct pvr_drm *const drm)
 {
    struct drm_pvr_ioctl_destroy_vm_context_args destroy_vm_context_args = {
@@ -938,18 +1015,34 @@ void pvr_drm_close(struct pvr_drm *const drm)
    };
    int ret;
 
+   /* Static frees can enqueue a failed unmap into the quarantine. */
    pvr_drm_static_memory_free(drm);
 
-   pvr_drm_finish_heaps(drm);
+   /* One retry before the VM goes away. */
+   pvr_drm_quarantine_retry(drm);
 
+   /* Attempt VM destruction before the heaps and BO sparse array are torn
+    * down: residual quarantined VMAs are only safe to release afterwards.
+    */
    ret = pvr_drm_ioctl(drm->render_fd,
                        DRM_IOCTL_PVR_DESTROY_VM_CONTEXT,
                        &destroy_vm_context_args);
-   if (ret)
-      mesa_loge("Failed to destroy VM context (errno %d)", -ret);
+   if (ret) {
+      /* The VM may still be alive and can still touch quarantined mappings.
+       * Retain the whole state: a dup fd close would not prove destruction.
+       */
+      mesa_loge("Failed to destroy VM context (errno %d); retaining "
+                "quarantined VMAs and BO handles", -ret);
+      return;
+   }
+
+   pvr_drm_quarantine_discard(drm);
+
+   pvr_drm_finish_heaps(drm);
 
    util_sparse_array_finish(&drm->bo_map);
    u_rwlock_destroy(&drm->bo_lock);
+   simple_mtx_destroy(&drm->vma_quarantine_lock);
 
    if (drm->owns_fd)
       close(drm->render_fd);

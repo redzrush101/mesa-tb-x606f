@@ -221,11 +221,6 @@ powervr_resource_adopt_linear_handle(struct powervr_resource *res,
    if (rounded > bo_size - page_offset)
       return false;
 
-   /* Until the winsys stops truncating the physical page offset, reject a
-    * resource whose VM map would not fit its 32-bit UAPI field. */
-   if (page_offset > UINT32_MAX)
-      return false;
-
    return true;
 }
 

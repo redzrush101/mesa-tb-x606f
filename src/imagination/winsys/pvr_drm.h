@@ -262,6 +262,7 @@ int pvr_drm_vma_map(struct pvr_drm_vma *vma,
                     pvr_dev_addr_t *dev_addr_out);
 int pvr_drm_vma_unmap(struct pvr_drm_vma *vma);
 void pvr_drm_vma_free(struct pvr_drm_vma *vma);
+uint64_t pvr_drm_vma_mapped_size(const struct pvr_drm_vma *vma);
 pvr_dev_addr_t pvr_drm_vma_addr(const struct pvr_drm_vma *vma);
 uint64_t pvr_drm_vma_size(const struct pvr_drm_vma *vma);
 struct pvr_drm_heap *pvr_drm_vma_heap(const struct pvr_drm_vma *vma);

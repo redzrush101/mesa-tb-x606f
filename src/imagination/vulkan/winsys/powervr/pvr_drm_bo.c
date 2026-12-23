@@ -241,7 +241,11 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
    void *map;
    int ret;
 
-   assert(!bo->map);
+   /* The frontend serializes mapping per memory object; a live mapping is a
+    * caller error, reported instead of asserted away in release builds.
+    */
+   if (bo->map)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
 
    ret = pvr_drm_bo_map(drm_bo->drm, addr, &map);
    if (ret)
@@ -257,19 +261,24 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
-   VkResult result;
    int ret;
 
-   assert(bo->map);
+   if (!bo->map)
+      return VK_SUCCESS;
 
    ret = pvr_drm_bo_unmap(drm_bo->drm, reserve);
-   result = ret ? vk_error(NULL, VK_ERROR_UNKNOWN) : VK_SUCCESS;
+   if (ret) {
+      /* Keep bo->map and the frontend mapping reference: the kernel mapping
+       * is still owned and may be retried.
+       */
+      return vk_error(NULL, VK_ERROR_UNKNOWN);
+   }
 
    bo->map = NULL;
 
    pvr_drm_buffer_release(drm_bo, false);
 
-   return result;
+   return VK_SUCCESS;
 }
 
 VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
@@ -315,7 +324,23 @@ void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma)
    struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
    struct pvr_winsys *ws = vma->heap->ws;
 
-   pvr_drm_vma_free(drm_vma->drm);
+   if (vma->bo) {
+      struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(vma->bo);
+
+      /* A failed unmap kept the frontend BO reference and wrapper metadata.
+       * Consuming the VMA moves the shared mapping into the quarantine, then
+       * releases exactly that retained reference and frees only the VK
+       * wrapper.
+       */
+      pvr_drm_vma_free(drm_vma->drm);
+      pvr_drm_buffer_release(drm_bo, false);
+
+      vma->bo = NULL;
+      vma->bo_offset = 0;
+      vma->mapped_size = 0;
+   } else {
+      pvr_drm_vma_free(drm_vma->drm);
+   }
 
    vk_free(ws->alloc, drm_vma);
 }
@@ -343,9 +368,8 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
 
    vma->bo = bo;
    vma->bo_offset = offset;
-   vma->mapped_size =
-      ALIGN_POT((offset & (vma->heap->page_size - 1)) + size,
-                vma->heap->page_size);
+   /* The shared helper owns the page rounding; do not duplicate it here. */
+   vma->mapped_size = pvr_drm_vma_mapped_size(drm_vma->drm);
 
    if (dev_addr_out)
       *dev_addr_out = dev_addr;
@@ -358,9 +382,16 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
    struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(vma->bo);
 
-   pvr_drm_vma_unmap(drm_vma->drm);
+   if (pvr_drm_vma_unmap(drm_vma->drm)) {
+      /* Retain the wrapper BO/ref and map metadata for a retry or for
+       * heap_free to consume into the quarantine.
+       */
+      return;
+   }
 
    pvr_drm_buffer_release(drm_bo, false);
 
    vma->bo = NULL;
+   vma->bo_offset = 0;
+   vma->mapped_size = 0;
 }

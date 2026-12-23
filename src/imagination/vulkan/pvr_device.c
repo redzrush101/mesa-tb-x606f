@@ -429,8 +429,9 @@ void pvr_FreeMemory(VkDevice _device,
     *   If a memory object is mapped at the time it is freed, it is implicitly
     *   unmapped.
     */
-   if (mem->bo->map)
-      device->ws->ops->buffer_unmap(mem->bo, false);
+   if (mem->bo->map &&
+       device->ws->ops->buffer_unmap(mem->bo, false) != VK_SUCCESS)
+      mesa_loge("pvr: implicit unmap on FreeMemory failed; retaining the mapping");
 
    vk_memory_budget_sub(device->pdevice->heaps_budget,
                         mem_type->heapIndex,
@@ -464,7 +465,20 @@ VkResult pvr_MapMemory2(VkDevice _device,
       const VkMemoryMapPlacedInfoEXT *placed_info =
          vk_find_struct_const(pMemoryMapInfo->pNext,
                               MEMORY_MAP_PLACED_INFO_EXT);
+
+      if (!placed_info || !placed_info->pPlacedAddress)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Placed map without an address.");
+
       addr = placed_info->pPlacedAddress;
+
+      /* This driver does not advertise memoryMapRangePlaced: a placed map
+       * covers the whole BO at offset zero, and the requested address is the
+       * mapping base, never a range inside it.
+       */
+      if (offset != 0 || size != mem->bo->size)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Placed map must cover the whole BO.");
    }
 
    /* From the Vulkan spec version 1.0.32 docs for MapMemory:

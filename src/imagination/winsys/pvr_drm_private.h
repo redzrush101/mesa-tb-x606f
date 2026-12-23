@@ -41,7 +41,9 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/list.h"
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/sparse_array.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
@@ -116,6 +118,12 @@ struct pvr_drm_bo {
     * reserve mappings are exclusive and always have a count of one.
     */
    uint32_t map_refs;
+   /* map is a fixed-address (placed) mapping. */
+   bool map_placed;
+   /* The last kernel unmap failed: the mapping owner is retained and no new
+    * map may be created until a retry succeeds.
+    */
+   bool map_unmap_failed;
    void *frontend;
 
    uint64_t size;
@@ -141,6 +149,15 @@ struct pvr_drm_vma {
    pvr_dev_addr_t dev_addr;
    uint64_t size;
    uint64_t mapped_size;
+
+   /* Carveout VMAs are not part of the normal VMA heap free space. */
+   bool carveout;
+
+   /* A VMA whose kernel unmap failed stays owned (BO reference, heap
+    * reference and reserved VA) on this list until a retry or VM teardown.
+    */
+   struct list_head quarantine_link;
+   bool quarantined;
 };
 
 struct pvr_drm_fl {
@@ -213,6 +230,12 @@ struct pvr_drm {
 
    struct pvr_drm_heap heaps[DRM_PVR_HEAP_COUNT];
    bool rgn_hdr_heap_present;
+
+   /* VMAs whose unmap failed: ownership is retained, never recycled.
+    * Serialized by vma_quarantine_lock.
+    */
+   simple_mtx_t vma_quarantine_lock;
+   struct list_head quarantined_vmas;
 
    /* VMA's for carveout memory regions. */
    struct pvr_drm_vma *general_vma;
