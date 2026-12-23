@@ -537,6 +537,55 @@ test_ppp_terminate_edges(void)
    CHECK(!memcmp(clipped, full, sizeof(clipped)));
 }
 
+/* The two background triplets in the fragment stream are independent:
+ * the second one is the partial-render restore program, not a copy of the
+ * initial tag.
+ */
+static void
+test_pr_background_words(const struct pvr_device_info *info)
+{
+   uint8_t stream[1024] = { 0 };
+   struct powervr_frag_params params = { 0 };
+   const uint64_t bgnd[3] = { 0x1111111122222222ull, 0x3333333344444444ull,
+                              0x5555555566666666ull };
+   const uint64_t pr[3] = { 0x7777777788888888ull, 0x99999999aaaaaaaaull,
+                            0xbbbbbbbbccccccccull };
+
+   memcpy(params.bgnd_words, bgnd, sizeof(bgnd));
+   memcpy(params.pr_bgnd_words, pr, sizeof(pr));
+   const uint32_t len = powervr_vdm_pack_frag_stream(stream, &params, info);
+   CHECK(len && len <= sizeof(stream));
+
+   const uint64_t *words = (const uint64_t *)stream;
+   const unsigned count = len / sizeof(uint64_t);
+   unsigned bgnd_at = UINT32_MAX, pr_at = UINT32_MAX, repeats = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      if (words[i] == bgnd[0])
+         bgnd_at = i;
+      else if (words[i] == pr[0])
+         pr_at = i;
+      else if (words[i] == bgnd[0] || words[i] == pr[0])
+         repeats++;
+   }
+   CHECK(bgnd_at != UINT32_MAX && pr_at != UINT32_MAX);
+   CHECK_EQ(repeats, 0);
+   CHECK(bgnd_at < pr_at);
+   for (unsigned w = 0; w < 3; ++w) {
+      CHECK_EQ(words[bgnd_at + w], bgnd[w]);
+      CHECK_EQ(words[pr_at + w], pr[w]);
+   }
+
+   /* Without a separate PR restore the second triplet repeats the first,
+    * which is what the stream looked like before the split.
+    */
+   memcpy(params.pr_bgnd_words, bgnd, sizeof(bgnd));
+   powervr_vdm_pack_frag_stream(stream, &params, info);
+   unsigned seen = 0;
+   for (unsigned i = 0; i < count; ++i)
+      seen += words[i] == bgnd[0];
+   CHECK_EQ(seen, 2);
+}
+
 static void
 test_raster_bounds(void)
 {
@@ -2749,6 +2798,7 @@ int main(void)
    test_ppp_depth_bias();
    test_ppp_terminate();
    test_ppp_terminate_edges();
+   test_pr_background_words(&info);
    test_raster_bounds();
    test_mrt_load_masks();
    test_scissor();

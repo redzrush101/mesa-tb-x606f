@@ -366,14 +366,10 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    }
    stream_ptr += ROGUE_CR_TPU_BORDER_COLOUR_TABLE_PDM_length;
 
-   for (unsigned set = 0; set < 2; set++) {
-      for (unsigned w = 0; w < 3; w++) {
-         uint64_t word = params->bgnd_words[w];
-
-         memcpy(stream_ptr, &word, sizeof(word));
-         stream_ptr += 2;
-      }
-   }
+   memcpy(stream_ptr, params->bgnd_words, sizeof(params->bgnd_words));
+   stream_ptr += ARRAY_SIZE(params->bgnd_words) * 2;
+   memcpy(stream_ptr, params->pr_bgnd_words, sizeof(params->pr_bgnd_words));
+   stream_ptr += ARRAY_SIZE(params->pr_bgnd_words) * 2;
 
    for (unsigned i = 0; i < ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT; i++) {
       POWERVR_PACK (stream_ptr, CR_USC_CLEAR_REGISTER, value) {

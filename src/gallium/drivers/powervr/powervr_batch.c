@@ -992,15 +992,12 @@ powervr_bg_load_plan(const struct powervr_attachment *atts,
 
 static bool
 powervr_batch_setup_background(struct powervr_batch *batch,
-                               uint64_t bgnd_words[3],
-                               struct powervr_pds_upload *kick_out,
-                               struct powervr_pds_upload *tex_out,
-                               uint32_t *shareds_out,
-                               uint32_t *temps_out)
+                               uint32_t load_mask,
+                               uint64_t bgnd_words[3])
 {
    struct powervr_screen *screen = batch->ctx->screen;
    struct powervr_framebuffer_state *fb = batch->fb;
-   const bool load = !batch->has_clear;
+   const bool load = load_mask != 0;
    struct pvr_rogue_bg_load_rt rts[PVR_MAX_COLOR_ATTACHMENTS];
    struct powervr_usc_info bg;
    struct powervr_pds_upload kick, tex;
@@ -1034,7 +1031,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
 
       /* Dense list of the sparse load mask, in attachment order. */
       {
-         uint32_t mask = batch->rt_load_mask;
+         uint32_t mask = load_mask;
 
          for (unsigned i = 0; i < fb->nr_atts; i++) {
             if (!fb->base.cbufs[i].texture)
@@ -1070,7 +1067,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
          if (!att->present)
             continue;
 
-         if (!(batch->rt_load_mask & BITFIELD_BIT(i)) ||
+         if (!(load_mask & BITFIELD_BIT(i)) ||
              !fb->base.cbufs[i].texture) {
             continue;
          }
@@ -1166,7 +1163,10 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       color = map;
       memcpy(color, batch->clear_color, sizeof(batch->clear_color));
       constants_addr = color_alloc.dev_addr.addr;
-      dwords = batch->clear_dwords;
+      /* Also supplies a valid initial tag when an explicit first MRT
+       * clear defines every stored target. This placeholder is overwritten.
+       */
+      dwords = MAX2(batch->clear_dwords, 1);
       min_shareds = dwords;
       /* Bit 63 separates clear programs from load programs. */
       key = BITFIELD64_BIT(63) | dwords;
@@ -1245,11 +1245,6 @@ powervr_batch_setup_background(struct powervr_batch *batch,
          MAX2(bg.temps, 1),
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
    }
-
-   *kick_out = kick;
-   *tex_out = tex;
-   *shareds_out = shareds;
-   *temps_out = bg.temps;
 
    return true;
 }
@@ -1605,7 +1600,7 @@ powervr_zls_eligible(const struct powervr_batch *batch)
 }
 
 /* Temporary A/B switch for the tablet: restore full-target processing. */
-static bool
+bool
 powervr_full_target(void)
 {
    return debug_get_bool_option("POWERVR_FULL_TARGET", false);
@@ -1637,9 +1632,6 @@ powervr_batch_submit(struct powervr_batch *batch)
    struct powervr_framebuffer_state *fb = batch->fb;
    struct pvr_drm_render_submit submit = { 0 };
    struct powervr_frag_params frag = { 0 };
-   struct powervr_pds_upload kick = { 0 }, tex = { 0 };
-   uint64_t bgnd_words[3] = { 0 };
-   uint32_t shareds = 0, temps = 0;
    uint32_t pbe_state_words[PVR_MAX_COLOR_ATTACHMENTS *
                             ROGUE_NUM_PBESTATE_STATE_WORDS] = { 0 };
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS *
@@ -1836,18 +1828,23 @@ powervr_batch_submit(struct powervr_batch *batch)
    memcpy(frag.pbe_reg_words[0], pbe_reg_words,
           nr_pbe * ROGUE_NUM_PBESTATE_REG_WORDS * sizeof(uint64_t));
 
-   if (batch->has_clear || batch->rt_load_mask) {
-      if (!powervr_batch_setup_background(batch, bgnd_words, &kick, &tex,
-                                          &shareds, &temps))
+   const uint32_t initial_load = batch->has_clear ? 0 : batch->rt_load_mask;
+   const bool mrt_restore = fb->nr_present > 1 &&
+      (batch->rt_store_mask & ~initial_load);
+   if (batch->has_clear || initial_load || mrt_restore) {
+      if (!powervr_batch_setup_background(batch, initial_load, frag.bgnd_words))
          return false;
 
       frag.enable_bg_tag = true;
       frag.process_empty_tiles = !clipped;
    }
-
-   frag.bgnd_words[0] = bgnd_words[0];
-   frag.bgnd_words[1] = bgnd_words[1];
-   frag.bgnd_words[2] = bgnd_words[2];
+   if (mrt_restore) {
+      if (!powervr_batch_setup_background(batch, batch->rt_store_mask,
+                                          frag.pr_bgnd_words))
+         return false;
+   } else {
+      memcpy(frag.pr_bgnd_words, frag.bgnd_words, sizeof(frag.pr_bgnd_words));
+   }
    frag.z_only_render = !batch->has_color_writes;
 
    pvr_rogue_calc_tiles_in_flight(dev_info,

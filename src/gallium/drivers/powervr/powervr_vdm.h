@@ -123,6 +123,7 @@ struct powervr_frag_params {
    uint64_t pbe_reg_words[8][3];
 
    uint64_t bgnd_words[3];
+   uint64_t pr_bgnd_words[3];
 
    uint32_t pixel_ctl;
    uint32_t isp_ctl_bits;

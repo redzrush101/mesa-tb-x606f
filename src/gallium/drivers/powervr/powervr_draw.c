@@ -2852,6 +2852,10 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    };
    powervr_vdm_emit_index(&batch->vdm, &index);
 
+   const bool first_full_mrt_clear = !powervr_full_target() &&
+      !batch->has_draws && !batch->has_clear &&
+      fb->nr_present > 1 && !fb->has_zs && fb->base.samples <= 1 &&
+      x0 == 0 && y0 == 0 && x1 == fb->base.width && y1 == fb->base.height;
    batch->has_draws = true;
    const struct pipe_scissor_state rect = { x0, y0, x1, y1 };
    powervr_batch_note_raster(batch, &rect);
@@ -2863,22 +2867,22 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    if (has_stencil && stencil_mask)
       batch->zs_usage.write |= PIPE_CLEAR_STENCIL;
    if (has_color && color_mask) {
-      uint32_t present = 0;
+      uint32_t present = 0, overwrite = 0;
 
       for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
          if (!batch->fb->att[i].present)
             continue;
          present |= BITFIELD_BIT(i);
-         if ((color_rt_mask & BITFIELD_BIT(i)) &&
-             ((color_mask >> (4 * i)) & 0xf) != 0xf)
+         if (!(color_rt_mask & BITFIELD_BIT(i)))
+            continue;
+         if (((color_mask >> (4 * i)) & 0xf) != 0xf)
             batch->has_blend = true;
+         else if (first_full_mrt_clear)
+            overwrite |= BITFIELD_BIT(i);
       }
 
       batch->has_color_writes = true;
-      /* Geometry clears keep the load for any contents spilled during a
-       * partial render. The batch shares one background with PR/resume.
-       */
-      powervr_batch_note_color(batch, color_rt_mask & present, 0);
+      powervr_batch_note_color(batch, color_rt_mask & present, overwrite);
    }
 
    return true;

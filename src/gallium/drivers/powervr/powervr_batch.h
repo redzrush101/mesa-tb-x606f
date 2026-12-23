@@ -203,6 +203,8 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res);
 void powervr_batch_note_raster(struct powervr_batch *batch,
                                const struct pipe_scissor_state *rect);
+/* Temporary tablet A/B switch, removes both clipping and MRT load elision. */
+bool powervr_full_target(void);
 bool powervr_batch_add_variant(struct powervr_batch *batch,
                                struct powervr_variant *variant);
 bool powervr_batch_add_bo(struct powervr_batch *batch,
