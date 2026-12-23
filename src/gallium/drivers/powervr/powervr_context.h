@@ -119,6 +119,8 @@ struct powervr_context {
    struct pipe_context base;
 
    struct powervr_screen *screen;
+   struct primconvert_context *primconvert;
+   bool converting_prim;
 
    struct powervr_job_ctx job;
 

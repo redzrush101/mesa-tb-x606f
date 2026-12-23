@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "indices/u_primconvert.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/os_time.h"
@@ -112,6 +113,8 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_job_ctx_fini(&ctx->job);
 
    powervr_compute_ctx_fini(&ctx->compute);
+
+   util_primconvert_destroy(ctx->primconvert);
 
    if (pctx->stream_uploader)
       u_upload_destroy(pctx->stream_uploader);
@@ -589,6 +592,13 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       u_upload_clone(&ctx->base, ctx->base.stream_uploader);
    if (!ctx->base.const_uploader)
       goto err_destroy_stream_uploader;
+
+   ctx->primconvert = util_primconvert_create(
+      &ctx->base, BITFIELD_MASK(MESA_PRIM_TRIANGLE_FAN + 1));
+   if (!ctx->primconvert) {
+      u_upload_destroy(ctx->base.const_uploader);
+      goto err_destroy_stream_uploader;
+   }
 
    ctx->base.set_framebuffer_state = powervr_framebuffer_state_set;
 

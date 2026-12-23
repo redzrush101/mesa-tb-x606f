@@ -118,7 +118,7 @@ primconvert_init_draw(struct primconvert_context *pc,
    const void *src = NULL;
    void *dst;
    unsigned ib_offset;
-   unsigned total_index_count = draws->count;
+   unsigned total_index_count;
    void *rewrite_buffer = NULL;
    bool ret = false;
 
@@ -131,6 +131,7 @@ primconvert_init_draw(struct primconvert_context *pc,
        !u_trim_pipe_prim(info->mode, (unsigned*)&draw.count))
       return false;
 
+   total_index_count = draw.count;
    util_draw_init_info(new_info);
 
    /* Because we've changed the index buffer, the original min_index/max_index
@@ -159,6 +160,8 @@ primconvert_init_draw(struct primconvert_context *pc,
                                      offset,
                                      draw.count * info->index_size,
                                      PIPE_MAP_READ, &src_transfer);
+         if (!src)
+            goto cleanup;
          offset = 0;
          draw.start = 0;
       }
@@ -176,6 +179,8 @@ primconvert_init_draw(struct primconvert_context *pc,
           */
          direct_draws = util_prim_restart_convert_to_direct(restart_src, info, &draw, &num_direct_draws,
                                                             &new_info->min_index, &new_info->max_index, &total_index_count);
+         if (!direct_draws)
+            goto cleanup;
          new_info->primitive_restart = false;
          /* step 2: get a translator function which does nothing but handle any index size conversions
           * which may or may not occur (8bit -> 16bit)

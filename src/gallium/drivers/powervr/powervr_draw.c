@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "indices/u_primconvert.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/u_framebuffer.h"
@@ -2192,6 +2193,49 @@ powervr_draw_direct(struct pipe_context *pctx,
    const uint32_t topology = powervr_vdm_primitive_topology(info->mode);
 
    if (topology == UINT32_MAX) {
+      if (info->mode == MESA_PRIM_QUADS ||
+          info->mode == MESA_PRIM_QUAD_STRIP ||
+          info->mode == MESA_PRIM_POLYGON) {
+         struct pipe_draw_info local = *info;
+         const unsigned size = info->index_size;
+
+         if (!size)
+            local.primitive_restart = false;
+         else if ((size != 1 && size != 2 && size != 4) ||
+                  (info->has_user_indices ? !info->index.user
+                                          : !info->index.resource))
+            return;
+
+         /* Converted draws have no index bounds. User VBs need u_vbuf. */
+         for (unsigned i = 0; i < ctx->num_vbufs; i++) {
+            if (ctx->vbufs[i].is_user_buffer)
+               return;
+         }
+
+         if (ctx->rasterizer)
+            util_primconvert_save_rasterizer_state(ctx->primconvert,
+                                                   &ctx->rasterizer->base);
+         else
+            util_primconvert_save_flatshade_first(ctx->primconvert, false);
+
+         ctx->converting_prim = true;
+         for (unsigned i = 0; i < num_draws && !ctx->sync_failed; i++) {
+            uint64_t end = (uint64_t)draws[i].start + draws[i].count;
+            /* At most three 32-bit output indices per input vertex. */
+            if (draws[i].count > INT32_MAX / 12 || end > UINT32_MAX ||
+                (size && (end * size > INT32_MAX ||
+                          (!info->has_user_indices &&
+                           end * size > info->index.resource->width0))))
+               continue;
+
+            util_primconvert_draw_vbo(ctx->primconvert, &local,
+                                      drawid_offset + (info->increment_draw_id ? i : 0),
+                                      NULL, &draws[i], 1);
+         }
+         ctx->converting_prim = false;
+         return;
+      }
+
       mesa_logw("powervr: unsupported primitive mode %u", info->mode);
       return;
    }
@@ -2456,6 +2500,13 @@ powervr_draw_vbo(struct pipe_context *pctx,
 
    if (!ctx->fb || !ctx->fb->rt || !ctx->vs || !ctx->fs)
       return;
+
+   /* Synchronous primconvert callback: already predicated, never recurse. */
+   if (ctx->converting_prim) {
+      if (!indirect && info->mode == MESA_PRIM_TRIANGLES)
+         powervr_draw_direct(pctx, info, drawid_offset, draws, num_draws, false);
+      return;
+   }
 
    /* Evaluate the predicate once per GL draw command: replaying several
     * indirect records is still one command.
