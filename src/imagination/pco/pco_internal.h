@@ -1835,7 +1835,7 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool gallium);
@@ -1854,7 +1854,7 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx,
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool isp_feedback);
 bool pco_nir_point_size(nir_shader *shader);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);

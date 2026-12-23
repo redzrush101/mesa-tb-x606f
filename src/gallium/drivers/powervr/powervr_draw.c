@@ -1606,14 +1606,7 @@ powervr_prepare_ppp(struct powervr_batch *batch,
       .varying_f32_linear = variant->vs_data.vs.f32_smooth,
       .varying_f32_flat = variant->vs_data.vs.f32_flat,
       .varying_f32_npc = variant->vs_data.vs.f32_npc,
-      .fs_passtype =
-         variant->fs_data.fs.uses.depth_feedback
-            ? ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK
-            : variant->fs_data.fs.uses.discard
-                 ? ROGUE_TA_PASSTYPE_PUNCH_THROUGH
-                 : variant->fs_data.fs.uses.fbfetch
-                      ? ROGUE_TA_PASSTYPE_TRANSLUCENT
-                      : ROGUE_TA_PASSTYPE_OPAQUE,
+      .fs_passtype = powervr_ppp_fs_passtype(&variant->fs_data.fs),
       .fs_uses_z = variant->fs_data.fs.uses.z,
       .fs_uses_w = variant->fs_data.fs.uses.w,
       .has_psiz = variant->vs_data.vs.varyings[VARYING_SLOT_PSIZ].count > 0,

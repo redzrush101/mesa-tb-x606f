@@ -11,6 +11,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 
+#include "pco/pco_data.h"
 #include "pvr_types.h"
 
 #define __pvr_address_type pvr_dev_addr_t
@@ -57,6 +58,17 @@ uint32_t powervr_ppp_primitive_objtype(enum mesa_prim prim)
    default:
       return ROGUE_TA_OBJTYPE_TRIANGLE;
    }
+}
+
+uint32_t powervr_ppp_fs_passtype(const struct _pco_fs_data *fs)
+{
+   if (fs->uses.depth_feedback)
+      return ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
+   if (fs->uses.discard)
+      return ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
+   if (fs->uses.fbfetch)
+      return ROGUE_TA_PASSTYPE_TRANSLUCENT;
+   return ROGUE_TA_PASSTYPE_OPAQUE;
 }
 
 static uint32_t

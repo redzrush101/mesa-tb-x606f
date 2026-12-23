@@ -1012,6 +1012,47 @@ clamp_gallium_frag_depth(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Run after blend lowering (which can introduce destination reads), but
+ * before synthetic sample-mask discards obscure real coverage changes.
+ */
+static bool can_skip_isp_feedback(nir_shader *nir, const pco_fs_data *fs)
+{
+   if (nir->info.writes_memory || nir->info.fs.early_fragment_tests ||
+       fs->z_replicate != ~0u || fs->uses.depth_clamp ||
+       fs->meta_present.color_write_enable)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_demote_samples:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+            case nir_intrinsic_load_output:
+               return false;
+            case nir_intrinsic_store_output: {
+               unsigned loc = nir_intrinsic_io_semantics(intr).location;
+               if (loc == FRAG_RESULT_DEPTH || loc == FRAG_RESULT_SAMPLE_MASK)
+                  return false;
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
                             const struct pco_lower_nir_opts *opts)
 {
@@ -1161,8 +1202,9 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
             opts->fixup_data);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      const bool fs_1x_no_a2c = gallium && opts->fs_1x_no_a2c;
       if (!internal)
-         NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+         NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, fs_1x_no_a2c);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
 
@@ -1172,12 +1214,19 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
       };
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
-      if (!internal)
+
+      /* Without a coverage change, the opaque ISP tag already carries the
+       * raster coverage. Keep the shader's own helper/derivative handling;
+       * only the synthetic sample check and ISP feedback are unnecessary.
+       */
+      const bool isp_feedback = !internal &&
+         !(fs_1x_no_a2c && can_skip_isp_feedback(nir, &data->fs));
+      if (isp_feedback)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       if (gallium)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, clamp_gallium_frag_depth,
                   nir_metadata_control_flow, NULL);
-      NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+      NIR_PASS(_, nir, pco_nir_pfo, &data->fs, isp_feedback);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {

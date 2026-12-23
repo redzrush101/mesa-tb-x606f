@@ -146,6 +146,10 @@ uint32_t powervr_ppp_pack_clear(uint32_t *dst,
 /* Map a Gallium primitive to the ISP object type. */
 uint32_t powervr_ppp_primitive_objtype(enum mesa_prim prim);
 
+/* Match the ISP pass type to the fragment shader's feedback protocol. */
+struct _pco_fs_data;
+uint32_t powervr_ppp_fs_passtype(const struct _pco_fs_data *fs);
+
 /* Three-word PPP terminate record: header + terminate0 + terminate1. */
 uint32_t powervr_ppp_pack_terminate(uint32_t *dst, uint32_t tx, uint32_t ty);
 

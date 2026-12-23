@@ -236,6 +236,8 @@ powervr_variant_key_init(struct powervr_context *ctx,
    key->clip_halfz = clip_halfz;
    key->perf_options = pco_ctx_perf_options(ctx->screen->pco);
    key->fs_skip_filtered = fs && powervr_can_skip_filtered(ctx, fs->filtered_units);
+   key->fs_1x_no_a2c = fs && ctx->fb && ctx->fb->base.samples <= 1 &&
+                       (!ctx->blend || !ctx->blend->base.alpha_to_coverage);
 
    /* Match the Gallium color buffer span, holes included: the variant's
     * outputs and blend state are indexed by Gallium slot.

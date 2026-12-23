@@ -721,27 +721,25 @@ static bool lower_demote_samples(nir_builder *b,
    return true;
 }
 
-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
+bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, bool disabled)
 {
-   nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
-   b.cursor =
-      nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader)));
-   nir_def *a2c_enabled = nir_ine_imm(
-      &b,
-      nir_ubitfield_extract_imm(&b,
-                                nir_load_fs_meta_pco(&b),
-                                PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
-                                PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
-      0);
+   bool progress = false;
+   if (!disabled) {
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(shader)));
+      nir_def *a2c_enabled = nir_ine_imm(
+         &b,
+         nir_ubitfield_extract_imm(&b,
+                                   nir_load_fs_meta_pco(&b),
+                                   PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
+                                   PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
+         0);
 
-   nir_lower_alpha_to_coverage(shader, true, a2c_enabled);
+      progress = nir_lower_alpha_to_coverage(shader, true, a2c_enabled);
+   }
 
-   nir_shader_intrinsics_pass(shader,
-                              lower_demote_samples,
-                              nir_metadata_control_flow,
-                              NULL);
-
-   return true;
+   return nir_shader_intrinsics_pass(shader, lower_demote_samples,
+                                     nir_metadata_control_flow, NULL) ||
+          progress || !disabled;
 }
 
 static bool lower_alpha_to_one(nir_builder *b,
@@ -818,9 +816,10 @@ static bool lower_color_write_enable(nir_builder *b,
  *
  * \param[in,out] shader NIR shader.
  * \param[in,out] fs Fragment shader-specific data.
+ * \param[in] isp_feedback Emit ISP feedback for the fragment shader.
  * \return True if the pass made progress.
  */
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool isp_feedback)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -859,10 +858,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
                                           nir_metadata_control_flow,
                                           &state);
 
-   /* TODO: Move this check and others to outside the pass to align with
-    * rest of the codebase.
-    */
-   if (!shader->info.internal)
+   if (isp_feedback)
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)

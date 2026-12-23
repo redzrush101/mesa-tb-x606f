@@ -38,6 +38,7 @@
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_compute.h"
+#include "powervr_disk_cache.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
@@ -317,6 +318,119 @@ test_integer_clear_shader(const struct pvr_device_info *info)
    ralloc_free(ref.shader);
    ralloc_free(clear.shader);
    ralloc_free(black.shader);
+   ralloc_free(pco);
+}
+
+static bool
+use_gallium_abi(nir_shader *nir, pco_data *data, void *unused)
+{
+   return true; /* These fixtures have no descriptors to lower. */
+}
+
+static void
+test_fragment_feedback(const struct pvr_device_info *info)
+{
+   enum { OPAQUE, DISCARD, A2C, SAMPLE_MASK, DEPTH, BLEND, MSAA, VK };
+   const struct {
+      unsigned kind;
+      uint32_t passtype;
+   } cases[] = {
+      { OPAQUE, ROGUE_TA_PASSTYPE_OPAQUE },
+      { DISCARD, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { A2C, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { SAMPLE_MASK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { DEPTH, ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK },
+      { BLEND, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { MSAA, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+      { VK, ROGUE_TA_PASSTYPE_PUNCH_THROUGH },
+   };
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      unsigned kind = cases[i].kind;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_nir_options(),
+                                                      "PPP feedback %u", kind);
+      b.shader->info.internal = false;
+      nir_def *front = nir_load_front_face(&b, 1);
+      nir_def *alpha = nir_bcsel(&b, front, nir_imm_float(&b, 0.25),
+                                          nir_imm_float(&b, 0.75));
+      nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      color->data.location = FRAG_RESULT_DATA0;
+      if (kind == DISCARD)
+         nir_discard_if(&b, front);
+      if (kind == SAMPLE_MASK || kind == DEPTH) {
+         nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out,
+            kind == DEPTH ? glsl_float_type() : glsl_int_type(), "depth or mask");
+         var->data.location = kind == DEPTH ? FRAG_RESULT_DEPTH
+                                            : FRAG_RESULT_SAMPLE_MASK;
+         nir_store_var(&b, var, kind == DEPTH ? alpha : nir_b2i32(&b, front), 1);
+      }
+      nir_store_var(&b, color, nir_vec4(&b, alpha, alpha, alpha, alpha), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      const struct powervr_variant_key key = {
+         .fs_output_format = { PIPE_FORMAT_R8G8B8A8_UNORM },
+         .blend_rt = {{
+            .colormask = 0xf,
+            .blend_enable = kind == BLEND,
+            .rgb_func = PIPE_BLEND_ADD,
+            .alpha_func = PIPE_BLEND_ADD,
+            .rgb_src = PIPE_BLENDFACTOR_ONE,
+            .alpha_src = PIPE_BLENDFACTOR_ONE,
+            .rgb_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+            .alpha_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+         }},
+      };
+      data.fs.output_formats[FRAG_RESULT_DATA0] = key.fs_output_format[0];
+      powervr_blend_options(&data.fs, &key);
+      const struct pco_lower_nir_opts opts = {
+         .is_vulkan = kind == VK,
+         .fs_1x_no_a2c = kind != A2C && kind != MSAA,
+         .lower_resources = kind == VK ? NULL : use_gallium_abi,
+      };
+      pco_preprocess_nir(pco, b.shader, &data);
+      CHECK(pco_lower_nir_with_abi(pco, b.shader, &data, &opts));
+      CHECK(pco_postprocess_nir(pco, b.shader, &data));
+
+      unsigned feedback = 0, vm = 0, a2c = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            vm += intr->intrinsic == nir_intrinsic_load_savmsk_vm_pco;
+            a2c += intr->intrinsic == nir_intrinsic_alpha_to_coverage;
+            if (intr->intrinsic == nir_intrinsic_isp_feedback_pco) {
+               CHECK(!nir_src_is_undef(intr->src[0]));
+               CHECK_EQ(!nir_src_is_undef(intr->src[1]), kind == DEPTH);
+               feedback++;
+            }
+         }
+      }
+      CHECK_EQ(feedback, kind != OPAQUE);
+      CHECK_EQ(!!vm, kind != OPAQUE);
+      CHECK_EQ(!!a2c, kind == A2C || kind == MSAA || kind == VK);
+      CHECK_EQ(data.fs.uses.fbfetch, kind == BLEND);
+      CHECK_EQ(data.fs.uses.discard, kind != OPAQUE);
+      CHECK_EQ(data.fs.uses.depth_feedback, kind == DEPTH);
+
+      const struct powervr_ppp_params params = {
+         .objtype = ROGUE_TA_OBJTYPE_TRIANGLE,
+         .fs_passtype = powervr_ppp_fs_passtype(&data.fs),
+         .vtxsize = 4,
+      };
+      uint32_t words[48];
+      struct ROGUE_TA_STATE_ISPA ispa;
+      powervr_ppp_pack_draw(words, &params);
+      ROGUE_TA_STATE_ISPA_unpack(&words[2], &ispa);
+      CHECK_EQ(ispa.objtype, ROGUE_TA_OBJTYPE_TRIANGLE);
+      CHECK_EQ(ispa.passtype, cases[i].passtype);
+      ralloc_free(b.shader);
+   }
    ralloc_free(pco);
 }
 
@@ -2458,6 +2572,7 @@ int main(void)
    test_pbe(&info);
    test_clear_color();
    test_integer_clear_shader(&info);
+   test_fragment_feedback(&info);
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
    test_ppp_terminate();
