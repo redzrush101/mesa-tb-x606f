@@ -84,7 +84,6 @@ bool powervr_pool_alloc(struct powervr_pool *pool,
                         uint64_t size,
                         uint64_t alignment,
                         struct powervr_pool_alloc *alloc_out);
-void powervr_pool_alloc_ref(struct powervr_pool_alloc *alloc);
 void powervr_pool_alloc_unref(struct powervr_pool_alloc *alloc);
 
 /* Destroy every block that currently has no reference. Used by bounded

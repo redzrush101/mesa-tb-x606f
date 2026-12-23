@@ -25,7 +25,6 @@ struct powervr_screen;
  */
 struct powervr_dataset {
    struct powervr_screen *screen;
-   unsigned refcount;
 
    uint32_t width;
    uint32_t height;
@@ -115,8 +114,6 @@ powervr_dataset_create(struct powervr_context *ctx,
                        uint32_t samples,
                        uint32_t layers,
                        bool *recover_budget);
-void powervr_dataset_ref(struct powervr_dataset *rt);
-void powervr_dataset_unref(struct powervr_dataset *rt);
 
 void powervr_framebuffer_state_set(struct pipe_context *pctx,
                                    const struct pipe_framebuffer_state *fb);

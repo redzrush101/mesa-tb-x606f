@@ -176,12 +176,6 @@ void powervr_get_hw_clear_color(enum pipe_format format,
    memcpy(packed_out, packed.u32, 4 * sizeof(packed.u32[0]));
 }
 
-void powervr_batch_add_pool_ref(struct powervr_batch *batch,
-                                const struct powervr_pool_alloc *alloc)
-{
-   util_dynarray_append(&batch->pool_refs, *alloc);
-}
-
 /* The reference lists are shared with the transient CDM batch, which is not a
  * full render batch but still runs the common descriptor emitters.
  */
@@ -192,7 +186,6 @@ powervr_batch_refs_init(struct powervr_batch *batch)
    batch->bo_set = (struct powervr_batch_ref_set){ 0 };
    batch->arena = (struct powervr_batch_arena){ 0 };
 
-   util_dynarray_init(&batch->pool_refs, NULL);
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->bos, NULL);
 }
@@ -201,10 +194,6 @@ void
 powervr_batch_refs_fini(struct powervr_batch *batch)
 {
    powervr_batch_arena_release(batch);
-
-   util_dynarray_foreach (&batch->pool_refs, struct powervr_pool_alloc, alloc)
-      powervr_pool_alloc_unref(alloc);
-   util_dynarray_fini(&batch->pool_refs);
 
    util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
       pipe_resource_reference(res, NULL);
@@ -622,8 +611,8 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    batch->vis_slot = UINT32_MAX;
    batch->fb = ctx->fb;
    powervr_framebuffer_state_ref(batch->fb);
+   /* The retained framebuffer owns the dataset for the batch lifetime. */
    batch->rt = ctx->fb->rt;
-   powervr_dataset_ref(batch->rt);
    batch->rt_data_index = batch->rt->rt_data_index;
 
    util_dynarray_init(&batch->vdm, NULL);
@@ -685,7 +674,6 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    util_dynarray_fini(&batch->scissor_rows);
    util_dynarray_fini(&batch->depth_bias_rows);
 
-   powervr_dataset_unref(batch->rt);
    powervr_framebuffer_state_unref(batch->fb);
 
    if (batch->fence) {
@@ -1279,6 +1267,7 @@ powervr_usc_cache_fini(struct powervr_screen *screen)
       if (!entry->valid)
          continue;
 
+      assert(!entry->pins);
       powervr_pool_alloc_unref(&entry->code);
       entry->valid = false;
    }
@@ -1331,9 +1320,8 @@ powervr_usc_cache_victim(const struct powervr_usc_cache *cache)
 
 /* One pin per batch and slot: the batch's PDS may reference the program until
  * the batch completes, and a second draw in the same batch does not add a
- * second reason to keep it. The appended upload reference keeps the code
- * alive; the returned allocation is a long-lived pool reference held by the
- * batch until completion.
+ * second reason to keep it. The pin alone keeps the entry, and the screen
+ * owns the cache, so the code cannot go away under a queued batch.
  */
 static void
 powervr_usc_cache_pin(struct powervr_batch *batch,
@@ -1345,9 +1333,6 @@ powervr_usc_cache_pin(struct powervr_batch *batch,
       batch->usc_cache_slots |= BITFIELD_BIT(slot);
       entry->pins++;
    }
-
-   powervr_pool_alloc_ref(&entry->code);
-   powervr_batch_add_pool_ref(batch, &entry->code);
 
    *info = (struct powervr_usc_info){
       .code = entry->code,

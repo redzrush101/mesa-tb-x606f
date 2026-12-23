@@ -165,7 +165,6 @@ powervr_dataset_create(struct powervr_context *ctx,
       return NULL;
 
    rt->screen = screen;
-   rt->refcount = 1;
    rt->width = width;
    rt->height = height;
    rt->samples = MAX2(samples, 1);
@@ -291,19 +290,6 @@ powervr_dataset_create(struct powervr_context *ctx,
 err:
    powervr_dataset_destroy(rt);
    return NULL;
-}
-
-void powervr_dataset_ref(struct powervr_dataset *rt)
-{
-   rt->refcount++;
-}
-
-void powervr_dataset_unref(struct powervr_dataset *rt)
-{
-   if (!rt || --rt->refcount)
-      return;
-
-   powervr_dataset_destroy(rt);
 }
 
 static void
@@ -463,8 +449,7 @@ powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
       /* Only an entry whose sole remaining reference is ours may be reused:
        * a batch still running on the dataset may write its rotating slots.
        */
-      if (idle->fb->refcount != 1 ||
-          (idle->fb->rt && idle->fb->rt->refcount != 1))
+      if (idle->fb->refcount != 1)
          continue;
 
       hit = idle->fb;
@@ -637,7 +622,7 @@ void powervr_framebuffer_trim_idle(struct powervr_context *ctx)
          if (!fb)
             continue;
 
-         if (fb->refcount != 1 || (fb->rt && fb->rt->refcount != 1))
+         if (fb->refcount != 1)
             continue;
 
          ctx->idle_fb_bytes -= idle->bytes;
@@ -658,7 +643,8 @@ void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb)
    if (!fb || --fb->refcount)
       return;
 
-   powervr_dataset_unref(fb->rt);
+   if (fb->rt)
+      powervr_dataset_destroy(fb->rt);
    util_unreference_framebuffer_state(&fb->base);
    FREE(fb);
 }

@@ -224,13 +224,6 @@ out:
    return ok;
 }
 
-void powervr_pool_alloc_ref(struct powervr_pool_alloc *alloc)
-{
-   simple_mtx_lock(&alloc->block->pool->lock);
-   alloc->block->refs++;
-   simple_mtx_unlock(&alloc->block->pool->lock);
-}
-
 void powervr_pool_alloc_unref(struct powervr_pool_alloc *alloc)
 {
    struct powervr_pool_block *block = alloc->block;

@@ -120,8 +120,6 @@ struct powervr_batch {
    struct util_dynarray vdm;
    /* Bump-allocated transient upload spans, leased for this batch. */
    struct powervr_batch_arena arena;
-   /* Long-lived pool spans referenced by this batch (pinned USC code). */
-   struct util_dynarray pool_refs;
    /* Resources kept alive until completion. */
    struct util_dynarray resources;
    /* Shader variants referenced by the recorded geometry, held until the
@@ -221,14 +219,8 @@ powervr_submit_batch(struct powervr_context *ctx,
                      struct powervr_writer_record *writer,
                      const struct powervr_submit_payload *payload);
 
-/* Keep a long-lived pool allocation alive until the batch completes. Arena
- * spans are owned by batch->arena and must never be added here.
- */
-void powervr_batch_add_pool_ref(struct powervr_batch *batch,
-                                const struct powervr_pool_alloc *alloc);
-/* Init/release the upload arenas, pool reference list, resource and BO
- * reference lists. Shared with the transient CDM batch so descriptor emitters
- * use the same ownership rules.
+/* Init/release the upload arenas, resource and BO reference lists. Shared with
+ * the transient CDM batch so descriptor emitters use the same ownership rules.
  */
 void powervr_batch_refs_init(struct powervr_batch *batch);
 void powervr_batch_refs_fini(struct powervr_batch *batch);

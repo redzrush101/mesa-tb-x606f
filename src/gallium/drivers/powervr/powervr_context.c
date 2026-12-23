@@ -422,28 +422,6 @@ powervr_batch_accesses_bo(const struct powervr_batch *batch,
    return false;
 }
 
-/* A bound framebuffer's attachments are written by the recording batch even
- * before its submit adds them to the BO list.
- */
-static bool
-powervr_context_fb_accesses_bo(const struct powervr_context *ctx,
-                               const struct pvr_drm_bo *bo)
-{
-   const struct powervr_framebuffer_state *fb = ctx->fb;
-
-   if (!fb)
-      return false;
-
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present && fb->base.cbufs[i].texture &&
-          powervr_resource(fb->base.cbufs[i].texture)->bo == bo)
-         return true;
-   }
-
-   return fb->has_zs && fb->base.zsbuf.texture &&
-          powervr_resource(fb->base.zsbuf.texture)->bo == bo;
-}
-
 bool powervr_context_sync_bo(struct powervr_context *ctx,
                              struct pvr_drm_bo *bo,
                              bool cpu_write,
@@ -454,11 +432,11 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
       return false;
 
    /* Flush a conflicting recording batch first: its queued work is not on
-    * the submitted list yet.
+    * the submitted list yet. Its BO list already pins every framebuffer
+    * attachment writable from creation.
     */
    if (ctx->recording &&
-       (powervr_batch_accesses_bo(ctx->recording, bo, cpu_write) ||
-        powervr_context_fb_accesses_bo(ctx, bo))) {
+       powervr_batch_accesses_bo(ctx->recording, bo, cpu_write)) {
       if (dontblock)
          return false;
 
