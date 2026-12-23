@@ -288,7 +288,7 @@ int main(int argc, char **argv)
    const bool truncate = !strcmp(mode, "truncate");
    const bool badslot = !strcmp(mode, "badslot");
    const bool tex = !strncmp(mode, "tex-", 4);
-   const bool prove = tex && !strstr(mode, "-off");
+   const bool prove = tex;
    const bool image_bit = tex && (strstr(mode, "-10") || strstr(mode, "-11"));
    const bool sampler_bit = tex && (strstr(mode, "-01") || strstr(mode, "-11"));
    const bool warm = !strcmp(mode, "warm") || !strcmp(mode, "alias") ||

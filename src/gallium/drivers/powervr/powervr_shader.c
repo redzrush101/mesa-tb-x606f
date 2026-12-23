@@ -30,12 +30,13 @@
  */
 static uint_least64_t powervr_shader_serial;
 
-DEBUG_GET_ONCE_BOOL_OPTION(fs_tex_proof, "POWERVR_FS_TEX_PROOF", false)
-
 static uint32_t
 powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
 {
-   if (nir->info.internal || !debug_get_option_fs_tex_proof())
+   /* Internal shaders and non-GE8320 parts, or any texture that the proof
+    * below cannot cover, keep the full correction path.
+    */
+   if (nir->info.internal)
       return 0;
 
    const struct pvr_device_info *dev = pvr_drm_info(ctx->screen->drm);
