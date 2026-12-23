@@ -405,6 +405,9 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_render_targets = 4;
    caps->max_viewports = 1;
 
+   /* Preserve the original gl_Position for XFB before lowering clip Z. */
+   caps->viewport_transform_lowered = true;
+
    /* Every attachment is addressed with its own extent and stride, so a
     * framebuffer may mix sizes. */
    caps->mixed_framebuffer_sizes = true;
