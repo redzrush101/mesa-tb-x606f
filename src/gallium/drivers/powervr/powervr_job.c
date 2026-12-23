@@ -1493,7 +1493,6 @@ powervr_launch_grid(struct pipe_context *pctx,
     * consumer domains are proven, only CDM with no external writes may
     * return before completion (its private scratch is batch-owned).
     */
-   const bool async = screen->async_cdm && ctx->timeline && !writer;
    const struct powervr_submit_payload payload = {
       .engine = POWERVR_SUBMIT_CDM,
       .cdm = &stream,
@@ -1510,10 +1509,7 @@ powervr_launch_grid(struct pipe_context *pctx,
 
    ctx->barrier_needs_wait = true;
    powervr_context_accept(ctx, batch);
-   if (!async)
-      powervr_context_wait_through(ctx, batch, false, POWERVR_WAIT_CDM_COMPLETE);
-   else
-      powervr_context_reap_completed(ctx);
+   powervr_context_wait_through(ctx, batch, false, POWERVR_WAIT_CDM_COMPLETE);
    batch = NULL;
 
 err_cs_pds:
