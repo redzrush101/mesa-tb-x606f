@@ -15,6 +15,7 @@
 #include "drm-uapi/drm_fourcc.h"
 
 #include "renderonly/renderonly.h"
+#include "util/format/u_format.h"
 #include "util/hash_table.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -134,11 +135,15 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       if (bind & PIPE_BIND_DEPTH_STENCIL)
          return false;
 
-      /* The vertex DMA fetches raw 32-bit words, so a GL_FIXED array would
-       * reach the shader unscaled. Reject it here and let u_vbuf convert it
-       * to the matching float format.
+      /* PVI passes 32-bit channels through as raw words. Let u_vbuf
+       * convert scaled integers and GL_FIXED to floats, but keep pure
+       * integer shader inputs bit-exact.
        */
       if (bind & PIPE_BIND_VERTEX_BUFFER) {
+         if (util_format_get_max_channel_size(format) == 32 &&
+             util_format_is_scaled(format))
+            return false;
+
          switch (format) {
          case PIPE_FORMAT_R32_FIXED:
          case PIPE_FORMAT_R32G32_FIXED:
