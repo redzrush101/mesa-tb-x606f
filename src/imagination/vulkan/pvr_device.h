@@ -29,7 +29,6 @@
 #include "pdsc/pdsc.h"
 #include "pvr_bo.h"
 #include "pvr_common.h"
-#include "pvr_eot_cache.h"
 #include "pvr_macros.h"
 #include "pvr_spm.h"
 #include "pvr_usc.h"
@@ -208,18 +207,9 @@ struct pvr_device {
       struct pvr_suballoc_bo *usc;
       struct pvr_pds_upload pds;
    } empty_eot;
-   struct pvr_eot_cache eot_cache;
 
    simple_mtx_t rs_mtx;
    struct list_head render_states;
-   bool dynamic_rt_reuse;
-   bool rt_cache_stats_enabled;
-   /* Exclusive, retired dynamic-render datasets, oldest first under rs_mtx. */
-   unsigned retired_rt_count;
-   uint32_t retired_rt_pixels;
-   struct pvr_rt_dataset *retired_rt_datasets[16];
-   /* Stats count eligible lookups and budget/slot evictions, under rs_mtx. */
-   uint64_t rt_cache_hits, rt_cache_misses, rt_cache_evictions;
 
    simple_mtx_t load_op_cache_mtx;
    struct list_head load_op_cache;

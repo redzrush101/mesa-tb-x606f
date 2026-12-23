@@ -40,7 +40,6 @@ pvr_files = files(
   'pvr_csb.c',
   'pvr_descriptor_set.c',
   'pvr_device.c',
-  'pvr_eot_cache.c',
   'pvr_dump_bo.c',
   'pvr_free_list.c',
   'pvr_formats.c',

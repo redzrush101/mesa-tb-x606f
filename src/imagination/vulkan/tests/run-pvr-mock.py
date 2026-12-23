@@ -14,10 +14,7 @@ import tempfile
 TARGETS = {
     "queue": ("pvr_arch_queue.c", "pvr_queue_mock_test.c",
               ("src/vulkan/runtime/vk_sync.c", "src/vulkan/util/vk_alloc.c")),
-    "rt-dataset-cache": ("pvr_rt_dataset.c", "pvr_rt_dataset_cache_test.c",
-                         ("src/util/futex.c",)),
     "dynamic-render-info": ("pvr_arch_cmd_buffer.c", "pvr_dynamic_render_info_test.c", ()),
-    "eot-cache": ("pvr_eot_cache.c", "pvr_eot_cache_test.c", ("src/util/futex.c",)),
 }
 
 

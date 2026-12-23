@@ -196,21 +196,6 @@ void pvr_rstate_entry_release(struct pvr_device *device,
    list_delinit(&rstate->link);
    simple_mtx_unlock(&device->rs_mtx);
 
-   if (rstate->rt_dataset_reusable) {
-      /* Every graphics sub-command reference is gone. For ordinary dynamic
-       * rendering the dataset is private to this render instance, and the
-       * application cannot reset/free pending command buffers. Suspended or
-       * resumed instances, which can borrow a dataset at submit, opt out.
-       */
-      for (uint32_t i = 0; i < rstate->render_targets_count; i++) {
-         struct pvr_render_target *target = &rstate->render_targets[i];
-         if (target->valid_mask == 1 &&
-             pvr_rt_dataset_cache_put(device, target->rt_dataset[0])) {
-            target->rt_dataset[0] = NULL;
-            target->valid_mask = 0;
-         }
-      }
-   }
    pvr_render_state_cleanup(device, &device->vk.alloc, rstate);
    vk_free(&device->vk.alloc, rstate);
 }

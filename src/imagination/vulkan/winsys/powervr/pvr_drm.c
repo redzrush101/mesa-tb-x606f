@@ -270,8 +270,6 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    dev_info = pvr_drm_info(drm_ws->drm);
    drm_ws->base.features.supports_async_submit_boundary =
       pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
-   drm_ws->base.features.supports_dynamic_rt_reuse =
-      pvr_get_packed_bvnc(dev_info) == PVR_BVNC_PACK(22, 87, 104, 18);
 
    pvr_drm_winsys_heaps_init(drm_ws);
 

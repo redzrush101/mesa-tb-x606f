@@ -668,8 +668,6 @@ struct pvr_cmd_buffer {
 
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
-   /* One pin per EOT cache slot referenced by this recording's PDS data. */
-   uint32_t eot_cache_slots;
 
    struct list_head sub_cmds;
 

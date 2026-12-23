@@ -30,9 +30,6 @@
 #include "util/os_time.h"
 #include "util/xmlconfig.h"
 #include "vk_device.h"
-#ifdef HAVE_LIBDRM
-#include "vk_drm_syncobj.h"
-#endif
 #include "vk_fence.h"
 #include "vk_format.h"
 #include "vk_image.h"
@@ -546,9 +543,6 @@ wsi_swapchain_init(const struct wsi_device *wsi,
 
    vk_object_base_init(device, &chain->base, VK_OBJECT_TYPE_SWAPCHAIN_KHR);
 
-   ICD_FROM_HANDLE(VkIcdSurfaceBase, surface, pCreateInfo->surface);
-   chain->platform = wsi->force_headless_swapchain ?
-                     VK_ICD_WSI_PLATFORM_HEADLESS : surface->platform;
    chain->create_flags = pCreateInfo->flags;
    chain->wsi = wsi;
    chain->device = _device;
@@ -628,6 +622,7 @@ wsi_swapchain_init(const struct wsi_device *wsi,
 
    if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
        device->enabled_extensions.GOOGLE_display_timing) {
+      ICD_FROM_HANDLE(VkIcdSurfaceBase, surface, pCreateInfo->surface);
       struct wsi_interface *iface = wsi->wsi[surface->platform];
 
       VkPresentTimingSurfaceCapabilitiesEXT timing_caps = {
@@ -2447,34 +2442,31 @@ handle_trace(struct vk_queue *queue, struct vk_device *device,
    return result;
 }
 
-static bool
-wsi_can_submit_unordered(const struct wsi_device *wsi,
-                         const struct vk_queue *queue,
-                         const VkSubmitInfo2 *info)
-{
-   return !wsi->disable_unordered_submits &&
-          info->commandBufferInfoCount == 0 &&
-          queue->base.device->copy_sync_payloads != NULL;
-}
-
-/* When allowed, submits with no commands may forward their explicit waits
- * without participating in implicit queue ordering.
+/* You can treat this like vkQueueSubmit2() except that it doesn't obey the
+ * implicit ordering of submits to queues.  Instead, each submit needs
+ * explicit semaphores to ensure ordering.
  */
 static VkResult
 wsi_queue_submit2_unordered(const struct wsi_device *wsi,
                             struct vk_queue *queue,
                             const VkSubmitInfo2 *info,
                             uint32_t fence_count,
-                            const VkFence *fences,
-                            bool unordered)
+                            const VkFence *fences)
 {
-   if (unordered)
+   if (!wsi->disable_unordered_submits &&
+       info->commandBufferInfoCount == 0 &&
+       queue->base.device->copy_sync_payloads != NULL) {
+      /* This helper is unordered so if there are no command buffers, we can
+       * just signal the signal semaphores and fences with the wait semaphores
+       * and skip the queue entirely.
+       */
       return vk_device_copy_semaphore_payloads(queue->base.device,
                                                info->waitSemaphoreInfoCount,
                                                info->pWaitSemaphoreInfos,
                                                info->signalSemaphoreInfoCount,
                                                info->pSignalSemaphoreInfos,
                                                fence_count, fences);
+   }
 
    VkResult result = wsi->QueueSubmit2(vk_queue_to_handle(queue), 1, info,
                                        fence_count > 0 ? fences[0]
@@ -2504,6 +2496,12 @@ struct wsi_image_signal_info {
 };
 
 static void
+wsi_image_signal_info_init(struct wsi_image_signal_info *info)
+{
+   memset(info, 0, sizeof(*info));
+}
+
+static void
 wsi_image_signal_info_add_semaphore(struct wsi_image_signal_info *info,
                                     VkSemaphoreSubmitInfo sem_info)
 {
@@ -2511,80 +2509,20 @@ wsi_image_signal_info_add_semaphore(struct wsi_image_signal_info *info,
    info->semaphore_infos[info->semaphore_count++] = sem_info;
 }
 
-#ifdef HAVE_LIBDRM
-static bool
-wsi_can_forward_present_fence(struct vk_device *dev,
-                               const VkPresentInfoKHR *present,
-                               const VkSubmitInfo2 *submit,
-                               uint32_t fence_count,
-                               const VkFence *fences)
+static void
+wsi_image_signal_info_add_fence(struct wsi_image_signal_info *info,
+                                VkFence fence)
 {
-   assert(present->swapchainCount == 1);
-   VK_FROM_HANDLE(wsi_swapchain, chain, present->pSwapchains[0]);
-   if (chain->platform != VK_ICD_WSI_PLATFORM_WAYLAND &&
-       chain->platform != VK_ICD_WSI_PLATFORM_XCB &&
-       chain->platform != VK_ICD_WSI_PLATFORM_XLIB)
-      return false;
-
-   if (chain->wsi->sw || chain->image_info.image_type != WSI_IMAGE_TYPE_DRM ||
-       (chain->create_flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) ||
-       chain->blit.type != WSI_SWAPCHAIN_NO_BLIT || chain->blit.queue)
-      return false;
-
-   const struct wsi_image *image =
-      chain->get_wsi_image(chain, present->pImageIndices[0]);
-   if (!chain->image_info.explicit_sync &&
-       (!chain->dma_buf_semaphore || image->dma_buf_fd < 0))
-      return false;
-
-   if (submit->waitSemaphoreInfoCount != 1)
-      return false;
-
-   /* An imported or shared payload can come from an independent producer
-    * and need not be covered by the driver's queue tail.
-    */
-   VK_FROM_HANDLE(vk_semaphore, wait, submit->pWaitSemaphoreInfos[0].semaphore);
-   if (wait->base.device != dev || wait->type != VK_SEMAPHORE_TYPE_BINARY ||
-       wait->temporary || !vk_sync_type_is_drm_syncobj(wait->permanent.type) ||
-       (wait->permanent.flags & (VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED |
-                                 VK_SYNC_IS_SHAREABLE)))
-      return false;
-
-   for (uint32_t i = 0; i < submit->signalSemaphoreInfoCount; i++) {
-      VK_FROM_HANDLE(vk_semaphore, sem, submit->pSignalSemaphoreInfos[i].semaphore);
-      if (!vk_sync_type_is_drm_syncobj(vk_semaphore_get_active_sync(sem)->type))
-         return false;
-   }
-
-   for (uint32_t i = 0; i < fence_count; i++) {
-      VK_FROM_HANDLE(vk_fence, fence, fences[i]);
-      if (!vk_sync_type_is_drm_syncobj(vk_fence_get_active_sync(fence)->type))
-         return false;
-   }
-
-   return !vk_device_is_lost(dev);
+   assert(info->fence_count < ARRAY_SIZE(info->fences));
+   info->fences[info->fence_count++] = fence;
 }
-#endif
 
 VkResult
-wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
-                                     struct vk_queue *queue,
-                                     const VkPresentInfoKHR *pPresentInfo,
-                                     enum wsi_present_submit_policy policy)
+wsi_common_queue_present(const struct wsi_device *wsi,
+                         struct vk_queue *queue,
+                         const VkPresentInfoKHR *pPresentInfo)
 {
    struct vk_device *dev = queue->base.device;
-
-   /* A failed fence forward may have left a reset throttle fence without a
-    * payload. Don't wait for it on a later present, even on the queue path.
-    */
-   if (policy != WSI_PRESENT_SUBMIT_DEFAULT && vk_device_is_lost(dev)) {
-      if (pPresentInfo->pResults) {
-         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++)
-            pPresentInfo->pResults[i] = VK_ERROR_DEVICE_LOST;
-      }
-      return VK_ERROR_DEVICE_LOST;
-   }
-
    uint32_t current_frame = p_atomic_fetch_add(&dev->current_frame, 1);
    VkResult final_result = handle_trace(queue, dev, current_frame);
 
@@ -2763,30 +2701,31 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
       struct wsi_image *image =
          swapchain->get_wsi_image(swapchain, image_index);
 
-      struct wsi_image_signal_info *signals = &image_signal_infos[i];
-      *signals = (struct wsi_image_signal_info){
-         .fence_count = 1,
-         .fences = { swapchain->fences[image_index] },
-      };
+      wsi_image_signal_info_init(&image_signal_infos[i]);
 
-      const bool explicit_sync = swapchain->image_info.explicit_sync;
-      VkSemaphore acquire = swapchain->dma_buf_semaphore;
-      uint64_t acquire_value = 0;
-      if (explicit_sync) {
-         /* We signal acquire when GPU work is done; the compositor signals
-          * release when it is done with the image.
-          */
-         acquire = image->explicit_sync[WSI_ES_ACQUIRE].semaphore;
-         acquire_value = ++image->explicit_sync[WSI_ES_ACQUIRE].timeline;
+      wsi_image_signal_info_add_fence(&image_signal_infos[i],
+                                      swapchain->fences[image_index]);
+
+      if (swapchain->image_info.explicit_sync) {
+         /* We will signal this acquire value ourselves when GPU work is done. */
+         image->explicit_sync[WSI_ES_ACQUIRE].timeline++;
+         /* The compositor will signal this value when it is done with the image. */
          image->explicit_sync[WSI_ES_RELEASE].timeline++;
-      }
-      if (explicit_sync || acquire != VK_NULL_HANDLE) {
-         wsi_image_signal_info_add_semaphore(signals, (VkSemaphoreSubmitInfo){
+
+         const VkSemaphoreSubmitInfo sem_info = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .semaphore = acquire,
-            .value = acquire_value,
-         });
+            .semaphore = image->explicit_sync[WSI_ES_ACQUIRE].semaphore,
+            .value = image->explicit_sync[WSI_ES_ACQUIRE].timeline,
+         };
+         wsi_image_signal_info_add_semaphore(&image_signal_infos[i], sem_info);
+      } else if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {
+         const VkSemaphoreSubmitInfo sem_info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .semaphore = swapchain->dma_buf_semaphore,
+         };
+         wsi_image_signal_info_add_semaphore(&image_signal_infos[i], sem_info);
       }
 
       uint64_t present_id = 0;
@@ -2797,7 +2736,7 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
          present_id = present_ids2->pPresentIds[i];
       }
       if (present_id > 0) {
-         signals->present_id = present_id;
+         image_signal_infos[i].present_id = present_id;
 
          if (swapchain->present_wait_enabled) {
             const VkSemaphoreSubmitInfo sem_info = {
@@ -2806,7 +2745,8 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
                .value = present_id,
                .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             };
-            wsi_image_signal_info_add_semaphore(signals, sem_info);
+            wsi_image_signal_info_add_semaphore(&image_signal_infos[i],
+                                                sem_info);
          }
       }
 
@@ -2819,12 +2759,10 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
        */
       if (present_fence_info && present_fence_info->pFences &&
           present_fence_info->pFences[i] != VK_NULL_HANDLE) {
-         signals->fences[1] = present_fence_info->pFences[i];
-         signals->fence_count = 2;
+         wsi_image_signal_info_add_fence(&image_signal_infos[i],
+                                         present_fence_info->pFences[i]);
       }
    }
-
-   bool forward_present_fence = false;
 
    /* Wait on the semaphores from the client, do any blits on this queue, and
     * signal the per-image semaphores/fences.  If a swapchain uses a separate
@@ -2918,29 +2856,9 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
          .signalSemaphoreInfoCount = signal_semaphore_count,
          .pSignalSemaphoreInfos = signal_semaphore_infos,
       };
-      bool unordered = policy == WSI_PRESENT_SUBMIT_DEFAULT &&
-                       wsi_can_submit_unordered(wsi, queue, &submit_info);
-#ifdef HAVE_LIBDRM
-      if (policy == WSI_PRESENT_SUBMIT_WINDOWED_FENCE_FORWARD &&
-          final_result == VK_SUCCESS &&
-          pPresentInfo->swapchainCount == 1 && results[0] == VK_SUCCESS &&
-          wsi_can_submit_unordered(wsi, queue, &submit_info)) {
-         unordered = forward_present_fence =
-            wsi_can_forward_present_fence(dev, pPresentInfo, &submit_info,
-                                          fence_count, fences);
-      }
-#endif
       VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
-                                                    fence_count, fences, unordered);
+                                                    fence_count, fences);
       if (result != VK_SUCCESS) {
-         /* Copy/reset may fail after some destinations have been published.
-          * Never replay as a submit or try to roll back the timeline points.
-          */
-         if (forward_present_fence)
-            result = vk_queue_set_lost(queue,
-                                       "WSI present fence forwarding failed (%d)",
-                                       result);
-
          /* If this failed, everything failed */
          for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
             if (results[i] == VK_SUCCESS)
@@ -2999,13 +2917,10 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
          .signalSemaphoreInfoCount = image_signal_infos[i].semaphore_count,
          .pSignalSemaphoreInfos = image_signal_infos[i].semaphore_infos,
       };
-      struct vk_queue *blit_queue = swapchain->blit.queue;
-      const bool unordered = policy == WSI_PRESENT_SUBMIT_DEFAULT &&
-                            wsi_can_submit_unordered(wsi, blit_queue, &submit_info);
-      results[i] = wsi_queue_submit2_unordered(wsi, blit_queue, &submit_info,
+      results[i] = wsi_queue_submit2_unordered(wsi, swapchain->blit.queue,
+                                               &submit_info,
                                                image_signal_infos[i].fence_count,
-                                               image_signal_infos[i].fences,
-                                               unordered);
+                                               image_signal_infos[i].fences);
    }
 
    /* Finally, we can present */
@@ -3045,13 +2960,8 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
 #ifdef HAVE_LIBDRM
          assert(!swapchain->image_info.explicit_sync);
          results[i] = wsi_signal_dma_buf_from_semaphore(swapchain, image);
-         if (results[i] != VK_SUCCESS) {
-            if (forward_present_fence)
-               results[i] = vk_queue_set_lost(queue,
-                                              "WSI present DMA-BUF handoff failed (%d)",
-                                              results[i]);
+         if (results[i] != VK_SUCCESS)
             continue;
-         }
 #else
          UNREACHABLE("We shouldn't have a dma-buf semaphore without libdrm");
 #endif
@@ -3092,15 +3002,6 @@ wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
    STACK_ARRAY_FINISH(results);
 
    return final_result;
-}
-
-VkResult
-wsi_common_queue_present(const struct wsi_device *wsi,
-                         struct vk_queue *queue,
-                         const VkPresentInfoKHR *pPresentInfo)
-{
-   return wsi_common_queue_present_with_policy(wsi, queue, pPresentInfo,
-                                               WSI_PRESENT_SUBMIT_DEFAULT);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

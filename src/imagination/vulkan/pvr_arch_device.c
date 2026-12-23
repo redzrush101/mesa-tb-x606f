@@ -45,7 +45,6 @@
 #include "pvr_usc.h"
 #include "util/os_misc.h"
 #include "util/u_debug.h"
-#include "vk_drm_syncobj.h"
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
@@ -892,24 +891,6 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_finish_tile_buffer_state;
 
-#if !defined(__ANDROID__) && !defined(VK_USE_PLATFORM_ANDROID_KHR)
-   const struct vk_sync_type *const *sync_types = pdevice->vk.supported_sync_types;
-   const enum vk_sync_features present_features = VK_SYNC_FEATURE_TIMELINE |
-      VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_WAIT_PENDING;
-
-   /* Install the DRM transfer hook only for the opt-in WSI policy. The
-    * single-queue render chain must cover the work behind the present wait.
-    */
-   if (debug_get_bool_option("PVR_ASYNC_PRESENT", false) &&
-       device->queue_count == 1 &&
-       device->queues[0].async_submit_boundary_enabled &&
-       !device->queues[0].vk.internally_synchronized &&
-       device->queues[0].vk.submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
-       sync_types && sync_types[0] && !sync_types[1] &&
-       vk_sync_type_is_drm_syncobj(sync_types[0]) &&
-       (sync_types[0]->features & present_features) == present_features)
-      device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
-#endif
 
    pvr_device_init_default_sampler_state(device);
 
@@ -936,17 +917,6 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
-   device->dynamic_rt_reuse =
-      device->ws->features.supports_dynamic_rt_reuse &&
-      device->queue_count == 1 &&
-      debug_get_bool_option("PVR_DYNAMIC_RT_REUSE", false);
-   device->rt_cache_stats_enabled = device->dynamic_rt_reuse &&
-                                    debug_get_bool_option("PVR_SUBMIT_STATS", false);
-
-   simple_mtx_init(&device->eot_cache.mtx, mtx_plain);
-   device->eot_cache.enabled = debug_get_bool_option("PVR_EOT_CACHE", false);
-   device->eot_cache.stats_enabled = device->eot_cache.enabled &&
-                                     debug_get_bool_option("PVR_SUBMIT_STATS", false);
 
    simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
    list_inithead(&device->load_op_cache);
@@ -1040,7 +1010,6 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       vk_free(&device->vk.alloc, rstate);
    }
    simple_mtx_unlock(&device->rs_mtx);
-   pvr_rt_dataset_cache_finish(device);
    simple_mtx_destroy(&device->rs_mtx);
 
    pvr_arch_mrt_load_op_cache_fini(device);
@@ -1051,8 +1020,6 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_robustness_buffer_finish(device);
    pvr_spm_finish_scratch_buffer_store(device);
    pvr_arch_queues_destroy(device);
-   pvr_arch_dump_submit_stats(device);
-   pvr_eot_cache_finish(&device->eot_cache);
    pvr_device_finish_tile_buffer_state(device);
    pvr_arch_device_finish_spm_load_state(device);
    pvr_device_finish_graphics_static_clear_state(device);

@@ -70,13 +70,6 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
 
 void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
 
-struct pvr_rt_dataset *pvr_rt_dataset_cache_take(struct pvr_device *device,
-                                                 uint32_t width,
-                                                 uint32_t height);
-bool pvr_rt_dataset_cache_put(struct pvr_device *device,
-                              struct pvr_rt_dataset *rt_dataset);
-void pvr_rt_dataset_cache_finish(struct pvr_device *device);
-
 static inline void
 pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
 {

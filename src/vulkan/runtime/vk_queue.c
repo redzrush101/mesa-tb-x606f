@@ -1227,7 +1227,7 @@ vk_queue_merge_submit(struct vk_queue *queue,
 static VkResult
 vk_queue_signal_sync(struct vk_queue *queue,
                      struct vk_sync *sync,
-                     bool for_idle)
+                     uint32_t signal_payload)
 {
    struct vk_queue_submit *submit =
       vk_queue_submit_alloc(queue, 0, 0, 0, 0, 0, 0, 0, 1, false,
@@ -1235,8 +1235,7 @@ vk_queue_signal_sync(struct vk_queue *queue,
    if (unlikely(submit == NULL))
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   submit->is_for_idle = for_idle;
-   vk_queue_submit_add_sync_signal(queue, submit, sync, 0);
+   vk_queue_submit_add_sync_signal(queue, submit, sync, signal_payload);
 
    VkResult result;
    switch (queue->submit.mode) {
@@ -1329,7 +1328,7 @@ vk_common_QueueSubmit2(VkQueue _queue,
       if (fence == NULL) {
          return VK_SUCCESS;
       } else {
-         return vk_queue_signal_sync(queue, vk_fence_get_active_sync(fence), false);
+         return vk_queue_signal_sync(queue, vk_fence_get_active_sync(fence), 0);
       }
    }
 
@@ -1383,7 +1382,7 @@ vk_common_QueueBindSparse(VkQueue _queue,
       if (fence == NULL) {
          return VK_SUCCESS;
       } else {
-         return vk_queue_signal_sync(queue, vk_fence_get_active_sync(fence), false);
+         return vk_queue_signal_sync(queue, vk_fence_get_active_sync(fence), 0);
       }
    }
 
@@ -1520,7 +1519,7 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    if (unlikely(result != VK_SUCCESS))
       return result;
 
-   result = vk_queue_signal_sync(queue, sync, true);
+   result = vk_queue_signal_sync(queue, sync, 0);
    if (unlikely(result != VK_SUCCESS))
       return result;
 

@@ -291,11 +291,6 @@ struct vk_queue_submit {
 
    uint32_t perf_pass_index;
 
-   /* This internal signal marks an explicit QueueWaitIdle, not an API
-    * signal-only submit. Drivers may use it to drain retained queue state.
-    */
-   bool is_for_idle;
-
    /* Used internally; should be ignored by drivers */
    uint32_t _bind_entry_count;
    uint32_t _image_bind_entry_count;

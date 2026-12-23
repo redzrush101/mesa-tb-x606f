@@ -324,21 +324,6 @@ wsi_common_acquire_next_image2(const struct wsi_device *wsi,
                                const VkAcquireNextImageInfoKHR *pAcquireInfo,
                                uint32_t *pImageIndex);
 
-enum wsi_present_submit_policy {
-   WSI_PRESENT_SUBMIT_DEFAULT,
-   WSI_PRESENT_SUBMIT_FORCE_QUEUE,
-   /* The driver guarantees that a private binary wait from this queue is
-    * already covered by its tracked GPU work, even without a queue submit.
-    */
-   WSI_PRESENT_SUBMIT_WINDOWED_FENCE_FORWARD,
-};
-
-VkResult
-wsi_common_queue_present_with_policy(const struct wsi_device *wsi,
-                                     struct vk_queue *queue,
-                                     const VkPresentInfoKHR *pPresentInfo,
-                                     enum wsi_present_submit_policy policy);
-
 VkResult
 wsi_common_queue_present(const struct wsi_device *wsi,
                          struct vk_queue *queue,
