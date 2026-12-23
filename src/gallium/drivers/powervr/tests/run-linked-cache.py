@@ -55,6 +55,13 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     if run('warm', MESA_SHADER_CACHE_DIR=str(restart))['USC'] != exit_cold['USC']:
         sys.exit('Expected all native entries to hit immediately after restart')
 
+    scratch = Path(tmp) / 'scratch'
+    scratch.mkdir()
+    scratch_env = dict(MESA_SHADER_CACHE_DIR=str(scratch))
+    with_scratch = run('scratch-cold', **scratch_env)
+    if run('scratch-warm', **scratch_env)['USC'] != with_scratch['USC']:
+        sys.exit('Expected byte-identical scratch shaders after restart')
+
     gl = Path(tmp) / 'gl'
     gl.mkdir()
     gl_env = dict(MESA_SHADER_CACHE_DIR=str(gl), MESA_GLES_VERSION_OVERRIDE='2.0')

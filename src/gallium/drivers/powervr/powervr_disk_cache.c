@@ -647,7 +647,15 @@ bindings_valid(const pco_data *data, unsigned slot, unsigned next,
       REQUIRE(mask <= 15 && span(data->fs.blend_consts, next, util_bitcount(mask)));
       next += util_bitcount(mask);
    }
-   return next == c->shareds;
+
+   /* Same tail order as the native compiler: scratch before translation,
+    * then (only if needed) spill during RA. No GPU addresses are cached.
+    */
+   const unsigned scratch = c->scratch ? 3 : 0;
+   const unsigned spill = c->spilled_temps ? 3 : 0;
+   REQUIRE(span(c->scratch_info, next, scratch) &&
+           span(c->spill_info, next + scratch, spill));
+   return next + scratch + spill == c->shareds;
 }
 
 static bool
@@ -657,13 +665,13 @@ common_valid(struct powervr_screen *screen, const pco_data *data, unsigned slot,
    const pco_common_data *c = &data->common;
    const bool images = !!c->native_image_mask;
    REQUIRE(c->temps <= rogue_get_temps(pvr_drm_info(screen->drm)) &&
-           c->interns <= 8 && c->vtxins <= 128 && !c->spilled_temps &&
-           !c->scratch && !c->preamble_temps && !c->preamble_offset &&
+           c->interns <= 8 && c->vtxins <= 128 &&
+           c->spilled_temps <= UINT32_MAX / sizeof(uint32_t) &&
+           !c->preamble_temps && !c->preamble_offset &&
            !c->uses.ia_sampler && !c->uses.preamble && !c->push_consts.used &&
            !c->robust_buffer_access && !c->null_descriptor && !c->multiview &&
            !c->image_sliced_view_of_3d && !c->sampler_2d_view_of_3d &&
            span(c->push_consts.range, 0, 0) && span(c->ia_sampler, 0, 0) &&
-           span(c->spill_info, 0, 0) && span(c->scratch_info, 0, 0) &&
            span(c->preamble, 0, 0));
    REQUIRE(c->native_image_slots == (images ? POWERVR_MAX_SHADER_IMAGES : 0) &&
            c->native_image_mask <= BITFIELD_MASK(POWERVR_MAX_SHADER_IMAGES) &&

@@ -149,7 +149,7 @@ scratch_roundtrip(nir_builder *b, nir_def *value)
 {
    b->shader->scratch_size = 16;
    nir_def *offset = nir_imm_int(b, 12);
-   nir_store_scratch(b, value, offset, .align_mul = 4);
+   nir_store_scratch(b, value, offset, .align_mul = 4, .write_mask = 1);
    return nir_load_scratch(b, 1, 32, offset, .align_mul = 4);
 }
 
@@ -306,8 +306,8 @@ link_glsl(struct powervr_context *ctx, bool warm)
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "off";
-   const bool scratch = !strcmp(mode, "scratch");
-   const bool disabled = scratch || !strcmp(mode, "off");
+   const bool scratch = !strncmp(mode, "scratch", 7);
+   const bool disabled = !strcmp(mode, "scratch") || !strcmp(mode, "off");
    const bool changed = !strcmp(mode, "changed");
    const bool new_format = !strcmp(mode, "format");
    const bool address = !strcmp(mode, "address");
@@ -326,7 +326,7 @@ int main(int argc, char **argv)
    const bool sampler_bit = tex && (strstr(mode, "-01") || strstr(mode, "-11"));
    const bool disabled_ops = !strcmp(mode, "disabled-ops");
    const bool warm = !strcmp(mode, "warm") || !strcmp(mode, "alias") || disabled_ops ||
-                     truncate || badslot || (tex && strstr(mode, "-warm"));
+                     truncate || badslot || ((tex || scratch) && strstr(mode, "-warm"));
    const bool corrupt = !strcmp(mode, "corrupt");
    unsigned seed = getpid();
    base = UINT64_C(0x100000000) + ((uint64_t)seed << 16);
