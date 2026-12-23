@@ -1144,8 +1144,101 @@ test_tiles_in_flight(const struct pvr_device_info *info)
 }
 
 static void
+test_large_array(const struct pvr_device_info *info)
+{
+   const unsigned layers[] = { 63, 64, 65, 127, 128, 255 };
+   struct powervr_resource res = {
+      .base = {
+         .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
+         .width0 = 33, .height0 = 9, .depth0 = 1, .array_size = 256,
+         .last_level = 1,
+      },
+      .dev_addr = PVR_DEV_ADDR(UINT64_C(0x1fffff000)),
+   };
+   struct pipe_sampler_view templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
+      .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      .u.tex = { .first_level = 1, .last_level = 1, .last_layer = 255 },
+   };
+   struct powervr_sampler_view view = { 0 };
+   struct ROGUE_TEXSTATE_IMAGE_WORD1 w;
+   uint32_t words[2];
+   if (!powervr_layout_init(&res.layout, res.base.format, 33, 9, 1, 256, 1,
+                            true, 4096, 1) ||
+       !powervr_pack_image_view(&view, &res.base, &templ, info)) {
+      CHECK(false);
+      return;
+   }
+   memcpy(words, &view.words[1], sizeof(words));
+   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(words, &w);
+   CHECK_EQ(w.depth, 255);
+
+   uint8_t *map = calloc(1, res.layout.total_size);
+   uint32_t payload[256];
+   CHECK(map);
+   if (!map)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(payload); i++)
+      payload[i] = 0xb000 + i;
+   powervr_layout_copy_in(&res.layout, map, 1, 0, 3, 2, 0, 1, 1, 256,
+                          payload, 4, 4);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(layers); i++) {
+      const unsigned layer = layers[i];
+      const uint64_t delta = (uint64_t)layer * res.layout.layer_stride;
+      uint32_t actual = 0;
+      powervr_layout_copy_out(&res.layout, map, 1, layer, 3, 2, 0, 1, 1, 1,
+                               &actual, 4, 4);
+      CHECK_EQ(actual, payload[layer]);
+      memcpy(&actual, map + delta +
+             powervr_layout_element_offset(&res.layout, 1, 0, 0, 3, 2), 4);
+      CHECK_EQ(actual, payload[layer]);
+
+      templ.u.tex.first_layer = layer;
+      CHECK(powervr_pack_image_view(&view, &res.base, &templ, info));
+      memcpy(words, &view.words[1], sizeof(words));
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(words, &w);
+      CHECK_EQ(w.texaddr.addr, res.dev_addr.addr + delta);
+      CHECK_EQ(w.depth, 255 - layer);
+      CHECK_EQ(w.baselevel, 1);
+      CHECK_EQ(view.meta[PCO_IMAGE_META_LAYER_SIZE], res.layout.layer_stride);
+
+      struct pipe_image_view iv = {
+         .resource = &res.base, .format = res.base.format,
+         .u.tex = { .level = 1, .first_layer = layer, .last_layer = layer,
+                    .single_layer_view = true },
+      };
+      uint32_t record[12];
+      CHECK(powervr_pack_image_record(record, &iv, info));
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(record + 2, &w);
+      CHECK_EQ(w.texaddr.addr, res.dev_addr.addr + delta);
+      CHECK_EQ(w.depth, 0);
+   }
+   free(map);
+   templ.u.tex.last_layer = 256;
+   CHECK(!powervr_pack_image_view(&view, &res.base, &templ, info));
+
+   /* The 4-GiB boundary is exclusive. No physical backing is needed. */
+   res.base.width0 = res.base.height0 = 4096;
+   res.base.array_size = 64;
+   res.base.last_level = 0;
+   templ.u.tex.first_level = templ.u.tex.last_level = 0;
+   templ.u.tex.first_layer = templ.u.tex.last_layer = 63;
+   CHECK(powervr_layout_init(&res.layout, res.base.format, 4096, 4096, 1, 64,
+                             0, true, 4096, 1));
+   CHECK_EQ(res.layout.total_size, UINT64_C(1) << 32);
+   CHECK(powervr_pack_image_view(&view, &res.base, &templ, info));
+   CHECK_EQ(powervr_layout_element_offset(&res.layout, 0, 63, 0, 4095, 4095),
+            UINT64_C(0xfffffffc));
+   res.layout.total_size++;
+   CHECK(!powervr_pack_image_view(&view, &res.base, &templ, info));
+}
+
+static void
 test_image_records(const struct pvr_device_info *info)
 {
+   test_large_array(info);
    struct powervr_resource res = {
       .base = {
          .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,

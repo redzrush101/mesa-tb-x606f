@@ -55,6 +55,16 @@ struct powervr_layout {
    struct powervr_mip_level level[PIPE_MAX_TEXTURE_LEVELS];
 };
 
+/* Descriptor stride and shader byte offsets are 32-bit. total_size is
+ * exclusive, so a four-GiB span still has a representable last byte.
+ */
+static inline bool
+powervr_layout_array_offsets_fit(const struct powervr_layout *layout)
+{
+   return layout->layer_stride && layout->layer_stride <= UINT32_MAX &&
+          layout->total_size && layout->total_size - 1 <= UINT32_MAX;
+}
+
 /* Validate and build the layout. Returns false for an unsupported mip count,
  * format or extent, an invalid layer alignment or an overflowing span; never
  * clamps an invalid level to the last one.

@@ -18,11 +18,17 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 
+#include "common/pvr_limits.h"
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
 #include "powervr_screen.h"
 #include "powervr_resource.h"
+
+#define __pvr_address_type pvr_dev_addr_t
+#define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
+#define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
+#include "csbgen/rogue/texstate.h"
 
 static bool
 powervr_resource_layout(struct pipe_screen *pscreen,
@@ -39,6 +45,7 @@ powervr_resource_layout(struct pipe_screen *pscreen,
     * The PBE needs the linear layout, so a texture that is both rendered to
     * and sampled keeps using the linear layout until it needs twiddling.
     */
+   const bool array = templat->target == PIPE_TEXTURE_2D_ARRAY;
    const bool needs_twiddle =
       sampled && (templat->target != PIPE_TEXTURE_2D ||
                   templat->last_level > 0 || templat->depth0 > 1 ||
@@ -74,7 +81,8 @@ powervr_resource_layout(struct pipe_screen *pscreen,
       return true;
    }
 
-   if (templat->width0 == 0 || templat->height0 == 0)
+   if (templat->width0 == 0 || templat->height0 == 0 ||
+       (array && (!templat->array_size || templat->array_size > PVR_MAX_ARRAY_LAYERS)))
       return false;
 
    /* Multisampled storage is a single-level 2D or 2D-array allocation
@@ -110,6 +118,12 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                                    templat->last_level, twiddled, page_size,
                                    templat->nr_samples,
                                    templat->target == PIPE_TEXTURE_3D))
+      return false;
+
+   /* PCO's software array index adds a 32-bit byte offset to the 64-bit
+    * descriptor VA. Keep the whole image within that offset domain.
+    */
+   if (array && !powervr_layout_array_offsets_fit(&res->layout))
       return false;
 
    /* ZLS works on 32x32 pixel tiles, so depth/stencil storage must cover a

@@ -1081,6 +1081,8 @@ powervr_batch_setup_background(struct powervr_batch *batch,
                .u.tex = {
                   .first_level = att->level,
                   .last_level = att->level,
+                  .first_layer = att->first_layer,
+                  .last_layer = att->first_layer,
                },
             };
 
@@ -1096,7 +1098,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
          /* Keep the mip-chain base for a 3D sample; select Z in the USC. */
          if (att->phys_depth) {
             view.meta[PCO_IMAGE_META_Z_SLICE] = fui((float)att->first_layer);
-         } else if (att->first_layer) {
+         } else if (att->first_layer && texture->target != PIPE_TEXTURE_2D_ARRAY) {
             const uint64_t layer_offset =
                (uint64_t)att->first_layer * att->layer_size;
             uint32_t w1[2];

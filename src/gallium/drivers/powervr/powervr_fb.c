@@ -480,6 +480,15 @@ powervr_attachment_init(struct powervr_attachment *att,
                         const struct pipe_surface *surf)
 {
    struct powervr_resource *res = powervr_resource(surf->texture);
+   if (surf->level > surf->texture->last_level ||
+       surf->level >= res->layout.levels)
+      return false;
+
+   const unsigned layers = res->layout.volume
+      ? u_minify(surf->texture->depth0, surf->level) : res->layout.array_size;
+   if (surf->first_layer > surf->last_layer || surf->last_layer >= layers)
+      return false;
+
    const uint64_t pitch = powervr_layout_pitch(&res->layout, surf->level);
 
    /* The PBE/TPU attachment pitch field is 32 bits. */

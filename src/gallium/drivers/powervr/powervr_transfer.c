@@ -1207,6 +1207,10 @@ powervr_generate_mipmap(struct pipe_context *pctx,
                         unsigned first_layer,
                         unsigned last_layer)
 {
+   if (base_level > last_level || last_level > pres->last_level ||
+       first_layer > last_layer || last_layer >= pres->array_size)
+      return false;
+
    unsigned gpu_last = base_level;
 
    for (unsigned level = base_level + 1; level <= last_level; level++) {
@@ -1608,6 +1612,7 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (info->src.format != info->dst.format ||
        src_box.width != info->dst.box.width || src_box.width <= 0 ||
        src_box.height != info->dst.box.height || src_box.height <= 0 ||
+       src_box.depth != info->dst.box.depth ||
        info->mask != PIPE_MASK_RGBA || info->num_window_rectangles ||
        info->alpha_blend || info->swizzle_enable ||
        info->dst.level > info->dst.resource->last_level ||

@@ -383,6 +383,10 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_varyings = 16;
    caps->max_texture_cube_levels = 13;
    caps->max_texture_3d_levels = 12;
+   /* TEXSTATE can describe more layers, but the array cap also covers
+    * renderable depth/stencil. Qualify twiddled ZLS on small nonzero mips
+    * and high slices before advertising the ES 3.0 minimum of 256.
+    */
    caps->max_texture_array_layers = 64;
 
    /* PIPE_TEXTURE_RECT is unsupported. */

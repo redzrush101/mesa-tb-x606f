@@ -374,7 +374,9 @@ powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format forma
    }
 
    if (layout->array_size > 1) {
-      layout->layer_stride = align(offset, layer_alignment);
+      if (offset > UINT64_MAX - (layer_alignment - 1))
+         return false;
+      layout->layer_stride = align64(offset, layer_alignment);
       if (!powervr_mul64(layout->layer_stride, layout->array_size,
                         &layout->total_size))
          return false;
