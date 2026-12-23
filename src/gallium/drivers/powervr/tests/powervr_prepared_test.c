@@ -208,6 +208,10 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    CHECK(target);
    ctx->recording = NULL;
    ctx->base.set_stream_output_targets(&ctx->base, 1, &target, &offset, info.mode);
+   powervr_query_init(&ctx->base);
+   struct pipe_query *a = ctx->base.create_query(&ctx->base, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
+   struct pipe_query *b = ctx->base.create_query(&ctx->base, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
+   CHECK(a && b && ctx->base.begin_query(&ctx->base, a));
    ctx->recording = batch;
    ctx->base.set_vertex_buffers(&ctx->base, 1, &vb);
    CHECK(powervr_xfb_active(ctx));
@@ -256,6 +260,18 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
       pdsc_stm_src2_unpack(decode, &src2, (uint32_t)data[0]);
       CHECK(src2.vioff == 4 && src2.dmasize == 1 && src2.vooff == 0);
    }
+
+   ctx->recording = NULL;
+   CHECK(ctx->base.end_query(&ctx->base, a));
+   CHECK(ctx->base.begin_query(&ctx->base, b));
+   CHECK(ctx->base.end_query(&ctx->base, b));
+   union pipe_query_result result;
+   CHECK(ctx->base.get_query_result(&ctx->base, b, true, &result) && result.u64 == 0);
+   CHECK(ctx->base.get_query_result(&ctx->base, a, true, &result) && result.u64 == 4);
+   ctx->base.destroy_query(&ctx->base, b);
+   ctx->base.destroy_query(&ctx->base, a);
+   powervr_query_fini(&ctx->base);
+   ctx->recording = batch;
 
    ralloc_free(decode);
    ctx->base.bind_rasterizer_state(&ctx->base, NULL);

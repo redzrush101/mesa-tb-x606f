@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "pipe/p_defines.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
 
@@ -49,6 +50,7 @@ struct powervr_query {
    unsigned type;
 
    bool active;
+   union pipe_query_result xfb_result;
 
    /* One generation per begin/end pair. A new begin before the previous
     * result was fetched keeps the old generation alive until its fences

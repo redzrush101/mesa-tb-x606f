@@ -374,7 +374,7 @@ powervr_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
    powervr_query_flush(ctx);
 
    if (powervr_query_is_xfb(q->type)) {
-      if (!powervr_xfb_query_begin(ctx, q->type, 0))
+      if (!powervr_xfb_query_begin(ctx))
          return false;
    } else {
       /* A new begin before the previous result was fetched keeps the old
@@ -400,13 +400,11 @@ powervr_end_query(struct pipe_context *pctx, struct pipe_query *pq)
 
    powervr_query_flush(ctx);
 
-   if (powervr_query_is_xfb(q->type))
-      powervr_xfb_query_end(ctx);
-   else
-      ctx->query.active = NULL;
-
    q->active = false;
+   if (powervr_query_is_xfb(q->type))
+      return powervr_xfb_query_end(ctx, q->type, &q->xfb_result);
 
+   ctx->query.active = NULL;
    return true;
 }
 
@@ -423,8 +421,10 @@ powervr_get_query_result(struct pipe_context *pctx,
    if (q->active)
       return false;
 
-   if (powervr_query_is_xfb(q->type))
-      return powervr_xfb_query_result(ctx, q->type, result);
+   if (powervr_query_is_xfb(q->type)) {
+      *result = q->xfb_result;
+      return true;
+   }
 
    gen = powervr_query_current_generation(q);
    if (!gen)

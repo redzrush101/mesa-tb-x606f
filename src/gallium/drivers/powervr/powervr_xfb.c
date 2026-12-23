@@ -87,8 +87,6 @@ struct powervr_xfb_state {
     * queries. The GPU counters stay authoritative for buffer offsets.
     */
    bool query_active;
-   unsigned query_type;
-   unsigned query_index;
    uint64_t query_generated;
    uint64_t query_written;
    bool query_overflow;
@@ -780,9 +778,7 @@ powervr_xfb_prepare_draw(struct powervr_batch *batch,
 /* ---------------------------------------------------------------------- */
 
 bool
-powervr_xfb_query_begin(struct powervr_context *ctx,
-                        unsigned type,
-                        unsigned index)
+powervr_xfb_query_begin(struct powervr_context *ctx)
 {
    struct powervr_xfb_state *xfb = powervr_xfb(ctx);
 
@@ -793,9 +789,7 @@ powervr_xfb_query_begin(struct powervr_context *ctx,
       return false;
 
    xfb->query_active = true;
-   xfb->query_type = type;
    powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC | POWERVR_DIRTY_PPP_MISC);
-   xfb->query_index = index;
    xfb->query_generated = 0;
    xfb->query_written = 0;
    xfb->query_overflow = false;
@@ -803,33 +797,27 @@ powervr_xfb_query_begin(struct powervr_context *ctx,
    return true;
 }
 
-void
-powervr_xfb_query_end(struct powervr_context *ctx)
-{
-   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
-
-   if (!xfb)
-      return;
-
-   /* Geometry recorded so far must be submitted before the counters can
-    * be considered final.
-    */
-   if (!powervr_xfb_sync(ctx))
-      powervr_context_mark_sync_failed(ctx);
-
-   xfb->query_active = false;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC | POWERVR_DIRTY_PPP_MISC);
-}
-
 bool
-powervr_xfb_query_result(struct powervr_context *ctx,
-                         unsigned type,
-                         union pipe_query_result *result)
+powervr_xfb_query_end(struct powervr_context *ctx,
+                      unsigned type,
+                      union pipe_query_result *result)
 {
    struct powervr_xfb_state *xfb = powervr_xfb(ctx);
 
    if (!xfb)
       return false;
+
+   /* Submit all geometry and snapshot the result before the next query
+    * resets the recording counters.
+    */
+   const bool ok = powervr_xfb_sync(ctx);
+   xfb->query_active = false;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC | POWERVR_DIRTY_PPP_MISC);
+   *result = (union pipe_query_result){0};
+   if (!ok) {
+      powervr_context_mark_sync_failed(ctx);
+      return false;
+   }
 
    switch (type) {
    case PIPE_QUERY_PRIMITIVES_GENERATED:

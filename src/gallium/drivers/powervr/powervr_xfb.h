@@ -80,12 +80,9 @@ void powervr_xfb_commit_draw(struct powervr_context *ctx,
                             const struct powervr_xfb_draw *plan);
 
 /* Transform feedback query delegation. */
-bool powervr_xfb_query_begin(struct powervr_context *ctx,
-                            unsigned type,
-                            unsigned index);
-void powervr_xfb_query_end(struct powervr_context *ctx);
-bool powervr_xfb_query_result(struct powervr_context *ctx,
-                             unsigned type,
-                             union pipe_query_result *result);
+bool powervr_xfb_query_begin(struct powervr_context *ctx);
+bool powervr_xfb_query_end(struct powervr_context *ctx,
+                           unsigned type,
+                           union pipe_query_result *result);
 
 #endif /* POWERVR_XFB_H */
