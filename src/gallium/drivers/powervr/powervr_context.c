@@ -233,12 +233,56 @@ powervr_fence_server_sync(struct pipe_context *pctx,
    ctx->num_pending_waits++;
 }
 
+static bool
+powervr_batch_accesses_bo(const struct powervr_batch *batch,
+                          const struct pvr_drm_bo *bo,
+                          bool write);
+
+static bool
+powervr_overlap_bos_ok(const struct powervr_batch *a, const struct powervr_batch *b)
+{
+   util_dynarray_foreach (&a->bos, struct powervr_batch_bo_ref, ref) {
+      if (pvr_drm_bo_is_shared(ref->bo) ||
+          (ref->write && powervr_batch_accesses_bo(b, ref->bo, true)))
+         return false;
+   }
+   return true;
+}
+
+/* The PR and final jobs retain their existing FIFO order on the fragment
+ * queue. Only exempt GEOM from the newest final, never any older final.
+ */
+static const struct powervr_fence *
+powervr_geom_tail(const struct powervr_context *ctx,
+                   const struct powervr_batch *render)
+{
+   const struct powervr_fence *tail = (const struct powervr_fence *)ctx->last_submit;
+   if (!render || !render->geom_overlap_safe || ctx->num_pending_waits ||
+       ctx->barrier_needs_wait || list_is_empty(&ctx->submitted))
+      return tail;
+
+   const struct powervr_batch *prev =
+      list_last_entry(&ctx->submitted, struct powervr_batch, link);
+   if (prev->fence != ctx->last_submit || !prev->geom_overlap_safe ||
+       prev->rt == render->rt || !powervr_overlap_bos_ok(render, prev) ||
+       !powervr_overlap_bos_ok(prev, render))
+      return tail;
+
+   if (prev->link.prev == &ctx->submitted)
+      return NULL; /* The prefix is already retired. */
+
+   const struct powervr_batch *older =
+      list_entry(prev->link.prev, struct powervr_batch, link);
+   return (const struct powervr_fence *)older->fence;
+}
+
 unsigned
 powervr_context_submit_waits(const struct powervr_context *ctx,
+                             const struct powervr_batch *render,
                              struct pvr_drm_point *waits)
 {
    unsigned count = 0;
-   const struct powervr_fence *tail = (const struct powervr_fence *)ctx->last_submit;
+   const struct powervr_fence *tail = powervr_geom_tail(ctx, render);
 
    if (ctx->timeline && tail && tail->point.handle)
       waits[count++] = tail->point;

@@ -1623,6 +1623,25 @@ powervr_batch_can_clip(const struct powervr_batch *batch)
            format == PIPE_FORMAT_B8G8R8A8_UNORM);
 }
 
+static bool
+powervr_batch_overlap_safe(const struct powervr_batch *batch)
+{
+   const struct powervr_context *ctx = batch->ctx;
+   if (!ctx->screen->geom_frag_overlap || !ctx->timeline ||
+       !batch->has_draws || batch->non_pbe_write ||
+       powervr_query_batch_has_visibility(batch) ||
+       ctx->query.render_cond_query || powervr_xfb_query_active(batch->ctx))
+      return false;
+
+   util_dynarray_foreach (&batch->variants, struct powervr_variant *, variant) {
+      const pco_data *vs = &(*variant)->vs_data, *fs = &(*variant)->fs_data;
+      if (vs->common.scratch || fs->common.scratch ||
+          vs->common.spilled_temps || fs->common.spilled_temps)
+         return false;
+   }
+   return true;
+}
+
 bool
 powervr_batch_submit(struct powervr_batch *batch)
 {
@@ -1994,7 +2013,8 @@ powervr_batch_submit(struct powervr_batch *batch)
 
    const struct powervr_fence *completion = (const struct powervr_fence *)batch->fence;
    submit.geom_syncs.waits = waits;
-   submit.geom_syncs.wait_count = powervr_context_submit_waits(ctx, waits);
+   batch->geom_overlap_safe = powervr_batch_overlap_safe(batch);
+   submit.geom_syncs.wait_count = powervr_context_submit_waits(ctx, batch, waits);
    submit.frag_syncs.signals = &completion->point;
    submit.frag_syncs.signal_count = 1;
 

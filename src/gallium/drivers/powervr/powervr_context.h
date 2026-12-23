@@ -189,6 +189,7 @@ bool powervr_context_flush(struct powervr_context *ctx,
 /* Internal flush for CDM: cut recording without draining unused server waits. */
 bool powervr_context_flush_recording(struct powervr_context *ctx);
 unsigned powervr_context_submit_waits(const struct powervr_context *ctx,
+                                      const struct powervr_batch *render,
                                       struct pvr_drm_point *waits);
 void powervr_context_accept(struct powervr_context *ctx,
                             struct powervr_batch *batch);

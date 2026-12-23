@@ -122,6 +122,8 @@ powervr_sync_init(struct powervr_screen *screen)
    screen->async_chain_enabled =
       debug_get_bool_option("POWERVR_ASYNC_CHAIN", true) &&
       !drmGetCap(file->fd, DRM_CAP_SYNCOBJ_TIMELINE, &supported) && supported;
+   screen->geom_frag_overlap =
+      debug_get_bool_option("POWERVR_GEOM_FRAG_OVERLAP", false);
    screen->async_cdm = debug_get_bool_option("POWERVR_ASYNC_CDM", false);
    screen->async_gpu_barrier =
       debug_get_bool_option("POWERVR_ASYNC_GPU_BARRIER", false);

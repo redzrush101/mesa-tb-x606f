@@ -26,6 +26,7 @@
 #include "powervr_xfb.h"
 #include "util/u_math.h"
 #include "util/u_inlines.h"
+#include "winsys/pvr_drm_private.h"
 
 #define __pvr_address_type pvr_dev_addr_t
 #define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
@@ -445,6 +446,106 @@ test_completion(struct powervr_screen *screen)
    CHECK(!live_handles);
 }
 
+/* The overlap pilot may only exempt geometry from the newest final when the
+ * previous batch is a disjoint, safe render. The PR/final FIFO flags and the
+ * writer publication are untouched; only the wait list changes.
+ */
+static void
+test_geom_overlap_waits(struct powervr_screen *screen)
+{
+   struct powervr_context ctx = { .screen = screen };
+   struct pvr_drm_point waits[4];
+   struct powervr_batch render = { 0 };
+   static struct pvr_drm_bo bo;
+
+   ctx.base.screen = &screen->base;
+   screen->geom_frag_overlap = true;
+   list_inithead(&ctx.submitted);
+   /* No timeline and no submitted work: nothing to wait on. */
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 0);
+   ctx.timeline = powervr_timeline_create(screen);
+   CHECK(ctx.timeline);
+   powervr_batch_refs_init(&render);
+   render.geom_overlap_safe = true;
+
+   /* One unretired predecessor has no N-2 wait. */
+   struct powervr_batch *first = accept_mock_batch(&ctx);
+   first->geom_overlap_safe = true;
+   first->rt = (struct powervr_dataset *)1;
+   render.rt = (struct powervr_dataset *)3;
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 0);
+
+   /* Two: exempt geometry from the newest final but keep the older one. */
+   struct powervr_batch *second = accept_mock_batch(&ctx);
+   second->geom_overlap_safe = true;
+   second->rt = (struct powervr_dataset *)2;
+   const uint64_t first_point = ((struct powervr_fence *)first->fence)->point.value;
+   const uint64_t second_point = ((struct powervr_fence *)second->fence)->point.value;
+   CHECK(first_point < second_point);
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (first_point));
+
+   /* Not eligible: the original newest-final wait returns. */
+   render.geom_overlap_safe = false;
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   render.geom_overlap_safe = true;
+
+   /* Same HWRT dataset, unsafe predecessor, and a shared BO all reject. */
+   render.rt = second->rt;
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   render.rt = (struct powervr_dataset *)3;
+   second->geom_overlap_safe = false;
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   second->geom_overlap_safe = true;
+
+   /* Read/read sharing is fine; either direction of write is not. */
+   struct powervr_batch_bo_ref read = { .bo = &bo, .write = false };
+   struct powervr_batch_bo_ref write = { .bo = &bo, .write = true };
+   util_dynarray_append(&second->bos, read);
+   util_dynarray_append(&render.bos, read);
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (first_point));
+   util_dynarray_clear(&render.bos);
+   util_dynarray_append(&render.bos, write);
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   util_dynarray_clear(&second->bos);
+   util_dynarray_append(&second->bos, write);
+   util_dynarray_clear(&render.bos);
+   util_dynarray_append(&render.bos, read);
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   bo.shared = 1;
+   util_dynarray_clear(&second->bos);
+   util_dynarray_append(&second->bos, read);
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   bo.shared = 0;
+
+   /* Pending server waits disable the relaxation. */
+   ctx.num_pending_waits = 1;
+   ctx.pending_waits[0] = second->fence;
+   CHECK(powervr_context_submit_waits(&ctx, &render, waits) == 1);
+   CHECK((waits[0].value) == (second_point));
+   ctx.num_pending_waits = 0;
+
+   util_dynarray_clear(&second->bos);
+   util_dynarray_clear(&render.bos);
+   /* The dataset pointers above are opaque tokens for the predicate; the
+    * real teardown would unref them.
+    */
+   first->rt = second->rt = NULL;
+   powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE);
+   powervr_timeline_unref(ctx.timeline);
+   ctx.timeline = NULL;
+
+   util_dynarray_fini(&render.bos);
+   screen->geom_frag_overlap = false;
+}
+
 static void
 test_internal_draw_visibility(void)
 {
@@ -492,6 +593,7 @@ int main(void)
    CHECK(mock_fd >= 0 && powervr_sync_init(&screen));
    powervr_fence_screen_init(&screen.base);
    test_completion(&screen);
+   test_geom_overlap_waits(&screen);
    ctx.screen = &screen;
    list_inithead(&ctx.submitted);
    ctx.recording = &batch;

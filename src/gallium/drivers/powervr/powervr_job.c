@@ -1747,7 +1747,7 @@ powervr_launch_grid(struct pipe_context *pctx,
    struct pvr_drm_point waits[1 + POWERVR_MAX_PENDING_WAITS];
    const struct pvr_drm_syncs syncs = {
       .waits = waits,
-      .wait_count = powervr_context_submit_waits(ctx, waits),
+      .wait_count = powervr_context_submit_waits(ctx, NULL, waits),
       .signals = &completion->point,
       .signal_count = 1,
    };
