@@ -17,6 +17,8 @@
 #include "util/u_math.h"
 
 #include "drm-uapi/dma-buf.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "frontend/winsys_handle.h"
 
 #include "common/pvr_device_info.h"
 #include "common/pvr_rogue_render.h"
@@ -2839,6 +2841,46 @@ test_strided_twiddle_upload(void)
    }
 }
 
+static void
+test_import_recovery(const struct pvr_device_info *info)
+{
+   struct pipe_screen screen = { .caps.max_texture_2d_size = 4096 };
+   struct powervr_resource res = {
+      .base = {
+         .screen = &screen, .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM, .bind = PIPE_BIND_SAMPLER_VIEW,
+         .width0 = 8, .height0 = 2, .depth0 = 1, .array_size = 1,
+      },
+      .dev_addr = PVR_DEV_ADDR(0x100000),
+   };
+   struct winsys_handle handle = {
+      .type = WINSYS_HANDLE_TYPE_FD, .modifier = DRM_FORMAT_MOD_LINEAR,
+      .stride = 256,
+   };
+   res.base.width0 = screen.caps.max_texture_2d_size + 1;
+   CHECK(!powervr_resource_adopt_linear_handle(&res, &handle, 4096, 4096));
+   res.base.width0 = 8;
+   handle.stride = ((1u << 15) + 1) * 4;
+   CHECK(!powervr_resource_adopt_linear_handle(&res, &handle, 4096, 1u << 20));
+   handle.stride = 256;
+   handle.offset = 2;
+   CHECK(!powervr_resource_adopt_linear_handle(&res, &handle, 4096, 4096));
+   handle.offset = 0;
+
+   /* A good replacement buffer on the next frame reaches the TPU packer. */
+   const struct pipe_sampler_view templ = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM, .target = PIPE_TEXTURE_2D,
+      .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+   };
+   struct powervr_sampler_view view = { 0 };
+   const bool ok = powervr_resource_adopt_linear_handle(&res, &handle, 4096, 4096) &&
+                   powervr_pack_image_view(&view, &res.base, &templ, info);
+   CHECK(ok);
+   if (ok)
+      CHECK_EQ(powervr_layout_pitch(&res.layout, 0), 256);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -2868,6 +2910,7 @@ int main(void)
    test_layout();
    test_image_records(&info);
    test_layout_external_pitch();
+   test_import_recovery(&info);
    test_blit_zs();
    test_blit_integer_color();
    test_transfer_sync_flags();

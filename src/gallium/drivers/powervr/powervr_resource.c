@@ -12,6 +12,7 @@
 #include "frontend/winsys_handle.h"
 #include "renderonly/renderonly.h"
 #include "util/format/u_format.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
@@ -154,13 +155,12 @@ powervr_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres
  * one sample. The physical layout is the same for GPU, CPU and export; only
  * the caller-owned BO/VMA differ per path.
  */
-static bool
+bool
 powervr_resource_adopt_linear_handle(struct powervr_resource *res,
                                      const struct winsys_handle *handle,
-                                     uint32_t page_size)
+                                     uint32_t page_size, uint64_t bo_size)
 {
    const struct pipe_resource *templat = &res->base;
-   const uint64_t bo_size = pvr_drm_bo_size(res->bo);
    const uint64_t stride = handle->stride;
    const uint64_t in_page = handle->offset & (page_size - 1);
    const uint64_t page_offset = handle->offset - in_page;
@@ -171,20 +171,34 @@ powervr_resource_adopt_linear_handle(struct powervr_resource *res,
        MAX2(templat->nr_samples, 1) > 1)
       return false;
 
-   if (!templat->width0 || !templat->height0)
-      return false;
-
-   if (!stride || stride > UINT32_MAX ||
-       stride < util_format_get_stride(templat->format, templat->width0) ||
-       stride % 4)
-      return false;
-
-   /* Direct PBE stores need an even pixel pitch and a 4-byte aligned
-    * surface address.
+   /* Match the advertised texture limit, including when EGL imports an
+    * image without going through GL texture allocation validation.
     */
+   const unsigned max_dim = templat->screen->caps.max_texture_2d_size;
+   if (!templat->width0 || !templat->height0 ||
+       templat->width0 > max_dim || templat->height0 > max_dim) {
+      mesa_logw("powervr: linear import rejected: dimensions");
+      return false;
+   }
+
+   if (templat->format == PIPE_FORMAT_NONE)
+      return false;
+   const unsigned block_bytes = util_format_get_blocksize(templat->format);
+
+   /* TPU STRIDE encodes blocks minus one in 15 bits; TEXADDR drops the
+    * bottom two bits. Render targets can also be sampled for tile loads.
+    */
+   if (!block_bytes || !stride || stride > UINT32_MAX ||
+       stride < util_format_get_stride(templat->format, templat->width0) ||
+       stride % 4 || stride % block_bytes || stride / block_bytes > (1u << 15) ||
+       handle->offset % 4) {
+      mesa_logw("powervr: linear import rejected: pitch or offset");
+      return false;
+   }
+
+   /* Direct PBE stores also need an even pixel pitch. */
    if ((templat->bind & PIPE_BIND_RENDER_TARGET) &&
-       (stride % (2 * util_format_get_blocksize(templat->format)) ||
-        (handle->offset % 4)))
+       stride % (2 * block_bytes))
       return false;
 
    modifier = handle->modifier == DRM_FORMAT_MOD_INVALID
@@ -207,7 +221,7 @@ powervr_resource_adopt_linear_handle(struct powervr_resource *res,
    res->size = res->layout.total_size;
 
    /* The whole resource and the page-rounded map must fit the backing BO. */
-   if (page_offset > bo_size ||
+   if (handle->offset > bo_size ||
        res->size > bo_size - handle->offset ||
        in_page > UINT64_MAX - res->size ||
        in_page + res->size > UINT64_MAX - (page_size - 1))
@@ -266,7 +280,8 @@ powervr_resource_create(struct pipe_screen *pscreen,
       if (ret)
          goto err_scanout;
 
-      if (!powervr_resource_adopt_linear_handle(res, &handle, page_size))
+      if (!powervr_resource_adopt_linear_handle(res, &handle, page_size,
+                                                pvr_drm_bo_size(res->bo)))
          goto err_bo;
 
       /* Imported for rendering only: the display owns the buffer. */
@@ -379,7 +394,8 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
    heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
    page_size = pvr_drm_heap_page_size(heap);
 
-   if (!powervr_resource_adopt_linear_handle(res, handle, page_size))
+   if (!powervr_resource_adopt_linear_handle(res, handle, page_size,
+                                             pvr_drm_bo_size(res->bo)))
       goto err_bo;
 
    pvr_drm_bo_mark_shared(res->bo);

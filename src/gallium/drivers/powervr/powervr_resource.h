@@ -17,6 +17,7 @@
 struct pvr_drm_bo;
 struct pvr_drm_vma;
 struct renderonly_scanout;
+struct winsys_handle;
 
 struct powervr_resource {
    struct pipe_resource base;
@@ -48,6 +49,9 @@ powervr_resource(struct pipe_resource *pres)
    return (struct powervr_resource *)pres;
 }
 
+bool powervr_resource_adopt_linear_handle(struct powervr_resource *res,
+                                           const struct winsys_handle *handle,
+                                           uint32_t page_size, uint64_t bo_size);
 void powervr_resource_screen_init(struct pipe_screen *pscreen);
 
 #endif /* POWERVR_RESOURCE_H */
