@@ -352,7 +352,10 @@ powervr_get_query_result(struct pipe_context *pctx,
 static void
 powervr_set_active_query_state(struct pipe_context *pctx, bool enable)
 {
-   powervr_query_set_active(powervr_context(pctx), enable);
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   powervr_query_set_active(ctx, enable);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_QUERY);
 }
 
 static void
@@ -371,6 +374,7 @@ powervr_render_condition(struct pipe_context *pctx,
     * must be submitted first.
     */
    powervr_query_flush(ctx);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_QUERY);
 }
 
 void

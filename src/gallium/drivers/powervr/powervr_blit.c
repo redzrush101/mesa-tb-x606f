@@ -463,6 +463,11 @@ powervr_blit_save_state(struct powervr_context *ctx,
           sizeof(ctx->stage[MESA_SHADER_VERTEX].const_bufs[0]));
    memset(&ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0], 0,
           sizeof(ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0]));
+
+   /* The internal blit writes context fields directly, bypassing the
+    * setters: no shadow from before it may survive.
+    */
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }
 
 static void
@@ -501,6 +506,8 @@ powervr_blit_restore_state(struct powervr_context *ctx,
 
    ctx->stage[MESA_SHADER_VERTEX].const_bufs[0] = saved->vs_cb0;
    ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[0] = saved->fs_cb0;
+
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }
 
 /* ---------------------------------------------------------------------- */

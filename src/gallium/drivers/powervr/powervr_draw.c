@@ -2316,6 +2316,9 @@ powervr_replay_wide_mrt(struct powervr_context *ctx,
    } else {
       powervr_framebuffer_state_unref(orig);
    }
+
+   /* The replay rebound framebuffers behind the setters' back. */
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }
 
 static void
@@ -2323,7 +2326,8 @@ powervr_draw_direct(struct pipe_context *pctx,
                     const struct pipe_draw_info *info,
                     unsigned drawid_offset,
                     const struct pipe_draw_start_count_bias *draws,
-                    unsigned num_draws)
+                    unsigned num_draws,
+                    bool allow_fast)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    const bool clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz;
@@ -2343,6 +2347,8 @@ powervr_draw_direct(struct pipe_context *pctx,
       const struct pipe_draw_start_count_bias *draw = &draws[d];
       struct powervr_draw_params params = { 0 };
       struct powervr_variant *variant = NULL;
+      bool variant_pinned = false;
+      bool fast_eligible = false;
 
       params.prim = info->mode;
       params.base_instance = info->start_instance;
@@ -2399,6 +2405,29 @@ powervr_draw_direct(struct pipe_context *pctx,
          params.max_vertex = draw->start + draw->count;
       }
 
+      /* Fast path conditions: one sample, no pointer or side-effecting
+       * state, and nothing in the shadow says a variant input changed.
+       * Vertex fetch is not part of the shadow check: rebinding vertex
+       * buffers only repatches addresses in the vertex PDS recipe.
+       */
+      {
+         bool user_pointers = info->has_user_indices;
+         bool storage_writes =
+            (ctx->vs && ctx->vs->nir->info.writes_memory) ||
+            (ctx->fs && ctx->fs->nir->info.writes_memory);
+
+         for (unsigned i = 0; i < ctx->num_vbufs; i++)
+            user_pointers |= ctx->vbufs[i].is_user_buffer;
+
+         fast_eligible = allow_fast &&
+                         ctx->fb->base.samples <= 1 &&
+                         !user_pointers &&
+                         !storage_writes &&
+                         !powervr_xfb_active(ctx) &&
+                         !ctx->query.active &&
+                         !powervr_wide_mrt_replay_needed(ctx);
+      }
+
       /* Wide MRT: replay one render target at a time when the fragment job
        * cannot source every target from the PIXOUT window.
        */
@@ -2412,14 +2441,26 @@ powervr_draw_direct(struct pipe_context *pctx,
          continue;
       }
 
-      variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, clip_halfz);
-      if (!variant)
-         continue;
+      if (fast_eligible &&
+          ctx->fast_variant &&
+          ctx->fast_batch == ctx->recording &&
+          !(ctx->dirty & POWERVR_DIRTY_FAST_DRAW_MASK)) {
+         /* The batch already owns a reference to this exact variant and no
+          * variant input changed since it was selected.
+          */
+         variant = ctx->fast_variant;
+         variant_pinned = true;
+      } else {
+         variant = powervr_variant_get(ctx, ctx->vs, ctx->fs, clip_halfz);
+         if (!variant)
+            continue;
 
-      /* Keep the variant (and its USC code) alive until this batch's GPU
-       * work completes, even if the screen cache evicts it meanwhile.
-       */
-      powervr_batch_add_variant(ctx->recording, variant);
+         /* Keep the variant (and its USC code) alive until this batch's GPU
+          * work completes, even if the screen cache evicts it meanwhile.
+          */
+         powervr_batch_add_variant(ctx->recording, variant);
+      }
+
       ctx->recording->rt_store_mask |= variant->fs_rt_mask;
 
       /* The tile buffer starts undefined; preserving previously stored
@@ -2438,13 +2479,27 @@ powervr_draw_direct(struct pipe_context *pctx,
       }
 
       params.variant = variant;
-      powervr_emit_draw(ctx->recording, variant, &params);
+      if (powervr_emit_draw(ctx->recording, variant, &params)) {
+         /* Only a complete draw proves the shadow was consumed. */
+         powervr_dirty_commit(ctx);
+
+         if (fast_eligible) {
+            ctx->fast_batch = ctx->recording;
+            ctx->fast_variant = variant;
+         } else {
+            ctx->fast_batch = NULL;
+            ctx->fast_variant = NULL;
+         }
+      } else {
+         powervr_dirty_rollback(ctx);
+      }
 
       powervr_xfb_account_draw(ctx, info->mode, draw->count,
                                info->instance_count);
 
 next:
-      powervr_variant_unref(ctx, variant);
+      if (!variant_pinned)
+         powervr_variant_unref(ctx, variant);
    }
 }
 
@@ -2510,7 +2565,10 @@ powervr_draw_indirect(struct pipe_context *pctx,
       if (!draw.count || !local.instance_count)
          continue;
 
-      powervr_draw_direct(pctx, &local, drawid_offset + i, &draw, 1);
+      /* Indirect records are replayed through the ordinary path but never
+       * pin the fast variant.
+       */
+      powervr_draw_direct(pctx, &local, drawid_offset + i, &draw, 1, false);
    }
 
    pipe_buffer_unmap(pctx, transfer);
@@ -2540,7 +2598,7 @@ powervr_draw_vbo(struct pipe_context *pctx,
       return;
    }
 
-   powervr_draw_direct(pctx, info, drawid_offset, draws, num_draws);
+   powervr_draw_direct(pctx, info, drawid_offset, draws, num_draws, true);
 }
 
 struct powervr_clear_fs_pds {
@@ -2883,6 +2941,9 @@ powervr_clear(struct pipe_context *pctx,
 
    if (!has_color && !has_zs)
       return;
+
+   /* Internal clears write PPP/FS state outside the cached draw path. */
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 
    /* A scissored clear is clipped by the ISP scissor of its own batch. */
    if (scissor && ctx->fb &&

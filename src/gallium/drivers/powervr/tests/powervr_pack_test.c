@@ -34,6 +34,7 @@
 #include "util/format/u_format.h"
 
 #include "powervr_batch.h"
+#include "powervr_context.h"
 #include "powervr_compute.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
@@ -1153,6 +1154,49 @@ test_vs_pds_patch(void)
    CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
 }
 
+
+/* Dirty groups are a shadow for the fast draw path: a change invalidates the
+ * pinned variant, a shader change fans out, and only a successful draw
+ * commits the shadow.
+ */
+static void
+test_dirty_groups(void)
+{
+   struct powervr_context ctx = { 0 };
+
+   CHECK_EQ(ctx.dirty, 0);
+
+   powervr_dirty_shader_changed(&ctx);
+   CHECK((POWERVR_DIRTY_SHADER_FANOUT & ~ctx.dirty) == 0);
+   CHECK(ctx.dirty & POWERVR_DIRTY_VS_KEY);
+   CHECK(ctx.dirty & POWERVR_DIRTY_FS_KEY);
+   CHECK(ctx.dirty & POWERVR_DIRTY_FS_META);
+
+   /* Re-binding vertex buffers alone only repatches addresses: the variant
+    * inputs are unchanged.
+    */
+   ctx.dirty = 0;
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VERTEX_FETCH);
+   CHECK((ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK) == 0);
+
+   /* A variant input does invalidate the fast path. */
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VS_KEY);
+   CHECK(ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK);
+
+   /* A complete draw commits every group; a failure rolls all of them back
+    * because a partial emission cannot prove what was consumed.
+    */
+   powervr_dirty_commit(&ctx);
+   CHECK_EQ(ctx.dirty, 0);
+   powervr_dirty_rollback(&ctx);
+   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
+
+   /* A new batch starts from the full mask. */
+   powervr_dirty_commit(&ctx);
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
+   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -1185,6 +1229,7 @@ int main(void)
    test_vs_pds_key();
    test_vs_pds_cache();
    test_vs_pds_patch();
+   test_dirty_groups();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

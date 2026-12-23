@@ -615,8 +615,15 @@ bool powervr_batch_ensure(struct powervr_context *ctx)
       return true;
 
    ctx->recording = powervr_batch_create(ctx);
+   if (!ctx->recording)
+      return false;
 
-   return ctx->recording != NULL;
+   /* A new batch starts with no recorded state of its own: nothing from the
+    * previous one may satisfy the fast-path shadow.
+    */
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+
+   return true;
 }
 
 uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,

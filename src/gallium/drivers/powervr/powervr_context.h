@@ -14,6 +14,7 @@
 #include "pipe/p_state.h"
 
 #include "util/list.h"
+#include "util/macros.h"
 
 #include "powervr_compute.h"
 #include "powervr_fb.h"
@@ -26,6 +27,72 @@
  * to a CPU wait, so this is a latency bound, not a correctness limit.
  */
 #define POWERVR_MAX_PENDING_WAITS 8
+
+/* Groups of context state whose last recorded use is tracked so repeated
+ * draws can reuse the batch-pinned variant without redoing the full variant
+ * lookup. A bit is set when the corresponding state changed since the last
+ * complete draw and cleared only after a successful draw consumed it.
+ *
+ * This is bookkeeping for a cache decision, not a second copy of the state:
+ * the draw path still reads the real context fields for every packet.
+ */
+enum powervr_dirty_group {
+   POWERVR_DIRTY_VS_KEY = BITFIELD_BIT(0),
+   POWERVR_DIRTY_FS_KEY = BITFIELD_BIT(1),
+   POWERVR_DIRTY_CS_KEY = BITFIELD_BIT(2),
+   POWERVR_DIRTY_VERTEX_FETCH = BITFIELD_BIT(3),
+   POWERVR_DIRTY_DESC_VS = BITFIELD_BIT(4),
+   POWERVR_DIRTY_DESC_FS = BITFIELD_BIT(5),
+   POWERVR_DIRTY_FS_KICK = BITFIELD_BIT(6),
+   POWERVR_DIRTY_FS_COEFF = BITFIELD_BIT(7),
+   POWERVR_DIRTY_FS_META = BITFIELD_BIT(8),
+   POWERVR_DIRTY_PPP_ISP = BITFIELD_BIT(9),
+   POWERVR_DIRTY_PPP_DSA = BITFIELD_BIT(10),
+   POWERVR_DIRTY_VIEWPORT_SCISSOR = BITFIELD_BIT(11),
+   POWERVR_DIRTY_VDM_VS = BITFIELD_BIT(12),
+   POWERVR_DIRTY_STAGE_DESC0 = BITFIELD_BIT(13),
+   POWERVR_DIRTY_STAGE_DESC1 = BITFIELD_BIT(14),
+   POWERVR_DIRTY_STAGE_DESC2 = BITFIELD_BIT(15),
+   POWERVR_DIRTY_STAGE_DESC3 = BITFIELD_BIT(16),
+   POWERVR_DIRTY_STENCIL_REF = BITFIELD_BIT(17),
+   POWERVR_DIRTY_SAMPLE_STATE = BITFIELD_BIT(18),
+   POWERVR_DIRTY_BLEND_COLOR = BITFIELD_BIT(19),
+   POWERVR_DIRTY_QUERY = BITFIELD_BIT(20),
+   POWERVR_DIRTY_XFB = BITFIELD_BIT(21),
+   POWERVR_DIRTY_FB = BITFIELD_BIT(22),
+   /* General invalidation: blits, clears, replay and other internal draws
+    * that clobber context fields outside the normal setters.
+    */
+   POWERVR_DIRTY_CACHE = BITFIELD_BIT(23),
+
+   POWERVR_DIRTY_ALL = (POWERVR_DIRTY_CACHE << 1) - 1,
+};
+
+/* Inputs of the variant key: a change here requires a new lookup. */
+#define POWERVR_DIRTY_VARIANT_MASK                                       \
+   (POWERVR_DIRTY_VS_KEY | POWERVR_DIRTY_FS_KEY | POWERVR_DIRTY_CS_KEY | \
+    POWERVR_DIRTY_FB)
+
+/* Everything derived from the bound shaders. A shader change fans out to
+ * these groups instead of only marking its own key bit.
+ */
+#define POWERVR_DIRTY_SHADER_FANOUT                                          \
+   (POWERVR_DIRTY_VS_KEY | POWERVR_DIRTY_FS_KEY | POWERVR_DIRTY_CS_KEY |      \
+    POWERVR_DIRTY_DESC_VS | POWERVR_DIRTY_DESC_FS | POWERVR_DIRTY_FS_KICK |   \
+    POWERVR_DIRTY_FS_COEFF | POWERVR_DIRTY_FS_META | POWERVR_DIRTY_PPP_ISP |  \
+    POWERVR_DIRTY_VDM_VS)
+
+/* Conditions for bypassing the variant hash lookup with the batch-pinned
+ * variant. Vertex fetch is deliberately absent: rebinding vertex buffers
+ * only changes addresses that the vertex PDS recipe repatches, so the
+ * variant stays valid.
+ */
+#define POWERVR_DIRTY_FAST_DRAW_MASK                                       \
+   (POWERVR_DIRTY_VARIANT_MASK | POWERVR_DIRTY_DESC_VS |                   \
+    POWERVR_DIRTY_DESC_FS | POWERVR_DIRTY_FS_KICK |                        \
+    POWERVR_DIRTY_FS_COEFF | POWERVR_DIRTY_FS_META |                       \
+    POWERVR_DIRTY_PPP_ISP | POWERVR_DIRTY_PPP_DSA |                        \
+    POWERVR_DIRTY_VDM_VS | POWERVR_DIRTY_VIEWPORT_SCISSOR)
 
 struct powervr_batch;
 struct powervr_blend_state;
@@ -123,6 +190,16 @@ struct powervr_context {
    /* Whether the draw variant compiled without half-z normalization. */
    bool variant_clip_halfz;
 
+   /* State changed since the last complete draw, see powervr_dirty_group. */
+   uint32_t dirty;
+
+   /* Batch-pinned variant of the last successful eligible draw, borrowed:
+    * the recording batch owns the reference. Cleared whenever the state it
+    * was selected from changes or the batch goes away.
+    */
+   struct powervr_batch *fast_batch;
+   struct powervr_variant *fast_variant;
+
    /* Generated vertex-primary PDS recipes reused across draws. */
    struct powervr_vs_pds_cache vs_pds_cache;
 };
@@ -131,6 +208,40 @@ static inline struct powervr_context *
 powervr_context(struct pipe_context *pctx)
 {
    return (struct powervr_context *)pctx;
+}
+
+/* Record that state in the given groups changed. Any change invalidates the
+ * batch-pinned variant: it was selected from the previous state.
+ */
+static inline void
+powervr_dirty_mark(struct powervr_context *ctx, uint32_t bits)
+{
+   ctx->dirty |= bits;
+   ctx->fast_batch = NULL;
+   ctx->fast_variant = NULL;
+}
+
+/* A shader change fans out to every group derived from it. */
+static inline void
+powervr_dirty_shader_changed(struct powervr_context *ctx)
+{
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_SHADER_FANOUT);
+}
+
+/* Commit the shadow after a successful complete draw: every group has been
+ * consumed by the recorded geometry.
+ */
+static inline void
+powervr_dirty_commit(struct powervr_context *ctx)
+{
+   ctx->dirty = 0;
+}
+
+/* A failed or partial emission cannot prove which groups were consumed. */
+static inline void
+powervr_dirty_rollback(struct powervr_context *ctx)
+{
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }
 
 struct pipe_context *

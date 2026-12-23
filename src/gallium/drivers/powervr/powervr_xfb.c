@@ -240,6 +240,8 @@ powervr_set_stream_output_targets(struct pipe_context *pctx,
 
    xfb->num_targets = num_targets;
    xfb->output_prim = mode;
+
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -727,6 +729,7 @@ powervr_xfb_query_begin(struct powervr_context *ctx,
 
    xfb->query_active = true;
    xfb->query_type = type;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB | POWERVR_DIRTY_QUERY);
    xfb->query_index = index;
    xfb->query_generated = 0;
    xfb->query_written = 0;
@@ -749,6 +752,7 @@ powervr_xfb_query_end(struct powervr_context *ctx)
     */
    powervr_xfb_sync(ctx);
    xfb->query_active = false;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB | POWERVR_DIRTY_QUERY);
 }
 
 bool

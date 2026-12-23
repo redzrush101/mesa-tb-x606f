@@ -86,19 +86,28 @@ powervr_create_cs_state(struct pipe_context *pctx,
 static void
 powervr_bind_vs_state(struct pipe_context *pctx, void *state)
 {
-   powervr_context(pctx)->vs = state;
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   ctx->vs = state;
+   powervr_dirty_shader_changed(ctx);
 }
 
 static void
 powervr_bind_fs_state(struct pipe_context *pctx, void *state)
 {
-   powervr_context(pctx)->fs = state;
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   ctx->fs = state;
+   powervr_dirty_shader_changed(ctx);
 }
 
 static void
 powervr_bind_cs_state(struct pipe_context *pctx, void *state)
 {
-   powervr_context(pctx)->cs = state;
+   struct powervr_context *ctx = powervr_context(pctx);
+
+   ctx->cs = state;
+   powervr_dirty_shader_changed(ctx);
 }
 
 static void
