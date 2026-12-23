@@ -89,7 +89,7 @@ powervr_bind_vs_state(struct pipe_context *pctx, void *state)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->vs = state;
-   powervr_dirty_shader_changed(ctx);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
 }
 
 static void
@@ -98,7 +98,7 @@ powervr_bind_fs_state(struct pipe_context *pctx, void *state)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->fs = state;
-   powervr_dirty_shader_changed(ctx);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
 }
 
 static void
@@ -107,7 +107,6 @@ powervr_bind_cs_state(struct pipe_context *pctx, void *state)
    struct powervr_context *ctx = powervr_context(pctx);
 
    ctx->cs = state;
-   powervr_dirty_shader_changed(ctx);
 }
 
 static void
@@ -147,6 +146,17 @@ powervr_cb0_key(const struct pipe_constant_buffer *cb,
     */
    *inl = !cb->buffer &&
           cb->buffer_size <= POWERVR_UBO_INLINE_MAX_BYTES;
+}
+
+bool
+powervr_cb0_key_changed(const struct pipe_constant_buffer *a,
+                        const struct pipe_constant_buffer *b)
+{
+   uint8_t has_a, has_b, inline_a, inline_b;
+   uint32_t size_a, size_b;
+   powervr_cb0_key(a, &has_a, &inline_a, &size_a);
+   powervr_cb0_key(b, &has_b, &inline_b, &size_b);
+   return has_a != has_b || inline_a != inline_b || size_a != size_b;
 }
 
 static void
@@ -202,7 +212,7 @@ powervr_variant_key_init(struct powervr_context *ctx,
       for (unsigned i = 0; i < ctx->velems->count; i++) {
          const struct pipe_vertex_element *elem = &ctx->velems->elements[i];
 
-         if (i >= VERT_ATTRIB_MAX)
+         if (VERT_ATTRIB_GENERIC0 + i >= VERT_ATTRIB_MAX)
             continue;
 
          key->attrib_format[VERT_ATTRIB_GENERIC0 + i] = elem->src_format;

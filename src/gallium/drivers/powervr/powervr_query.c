@@ -466,7 +466,7 @@ powervr_set_active_query_state(struct pipe_context *pctx, bool enable)
    struct powervr_context *ctx = powervr_context(pctx);
 
    powervr_query_set_active(ctx, enable);
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_QUERY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
 }
 
 static void
@@ -485,7 +485,7 @@ powervr_render_condition(struct pipe_context *pctx,
     * must be submitted first.
     */
    powervr_query_flush(ctx);
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_QUERY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
 }
 
 void
@@ -570,15 +570,19 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
    /* The visibility bank is written by the fragment job, so it belongs to
     * this batch's BO list.
     */
-   if (!powervr_batch_add_bo(batch, ctx->query.vis_bo, true)) {
+   if (ctx->recording != batch ||
+       !powervr_batch_add_bo(batch, ctx->query.vis_bo, true)) {
       powervr_vis_slot_free(ctx, slot);
       return false;
    }
 
-   struct powervr_query_segment seg = {
-      .slot = slot,
-   };
-   util_dynarray_append(&gen->segments, seg);
+   struct powervr_query_segment *seg =
+      util_dynarray_grow(&gen->segments, struct powervr_query_segment, 1);
+   if (!seg) {
+      powervr_vis_slot_free(ctx, slot);
+      return false;
+   }
+   *seg = (struct powervr_query_segment){ .slot = slot };
 
    batch->vis_slot = slot;
    batch->vis_query = q;

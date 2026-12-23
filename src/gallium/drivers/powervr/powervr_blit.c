@@ -523,6 +523,7 @@ powervr_blit_restore_state(struct powervr_context *ctx,
    powervr_context_flush(ctx, NULL, 0);
 
    powervr_framebuffer_state_unref(ctx->fb);
+   ctx->internal_draw = false;
    ctx->fb = saved->fb;
 
    ctx->vs = saved->vs;
@@ -689,6 +690,7 @@ powervr_blit_render(struct pipe_context *pctx,
    const float layer = (float)CLAMP(src_box->z, 0,
                                    (int)MAX2(src->array_size, 1) - 1);
 
+   ctx->internal_draw = true;
    powervr_blit_save_state(ctx, &saved);
 
    /* Vertex buffer: pos.xy + (u, v, layer, 1). */

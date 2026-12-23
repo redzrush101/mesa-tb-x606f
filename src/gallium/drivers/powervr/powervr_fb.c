@@ -764,6 +764,5 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
    /* Attachment formats are variant inputs; the batch itself was flushed
     * above, so every shadowed group needs a fresh draw.
     */
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_FB | POWERVR_DIRTY_FS_KEY |
-                            POWERVR_DIRTY_CACHE);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 }

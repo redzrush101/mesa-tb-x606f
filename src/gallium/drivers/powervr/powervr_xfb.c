@@ -94,10 +94,6 @@ struct powervr_xfb_state {
     */
    uint64_t segment_bytes[PVR_XFB_MAX_BUFFERS];
 
-   /* The plan of the draw currently being emitted. */
-   struct powervr_xfb_draw draw;
-   bool draw_valid;
-
    /* CPU-side primitive accounting for the active transform feedback
     * queries. The GPU counters stay authoritative for buffer offsets.
     */
@@ -120,16 +116,14 @@ powervr_xfb_active(struct powervr_context *ctx)
 {
    struct powervr_xfb_state *xfb = powervr_xfb(ctx);
 
-   return xfb && xfb->num_targets > 0 && ctx->vs &&
-          ctx->vs->base.stream_output.num_outputs > 0;
+   /* Even before linking, bound targets can make a draw observable. */
+   return xfb && xfb->num_targets > 0;
 }
 
-const struct powervr_xfb_draw *
-powervr_xfb_current_plan(struct powervr_context *ctx)
+bool
+powervr_xfb_query_active(struct powervr_context *ctx)
 {
-   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
-
-   return xfb && xfb->draw_valid ? &xfb->draw : NULL;
+   return ctx->xfb && ctx->xfb->query_active;
 }
 
 static uint32_t
@@ -419,7 +413,7 @@ powervr_set_stream_output_targets(struct pipe_context *pctx,
    xfb->num_targets = num_targets;
    xfb->output_prim = mode;
 
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC | POWERVR_DIRTY_PPP_MISC);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -609,19 +603,7 @@ powervr_xfb_plan_draw(struct powervr_context *ctx,
       plan->bytes[g] = writable * bpp;
    }
 
-   xfb->draw = *plan;
-   xfb->draw_valid = true;
-
    return true;
-}
-
-bool
-powervr_xfb_active_for_draw(struct powervr_context *ctx)
-{
-   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
-
-   return xfb && xfb->draw_valid && xfb->draw.mask &&
-          xfb->draw.writable;
 }
 
 void
@@ -645,7 +627,6 @@ powervr_xfb_commit_draw(struct powervr_context *ctx,
       xfb->query_overflow |= plan->writable != plan->generated;
    }
 
-   xfb->draw_valid = false;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -658,6 +639,9 @@ powervr_xfb_gen(struct powervr_xfb_state *xfb)
    pdsc_program *p = pdsc_program_create(NULL, 0, "xfb_capture");
    pdsc_ref stm_ptemps64[PVR_XFB_MAX_PTEMPS_SETS];
    char buf[64];
+
+   if (!p)
+      return NULL;
 
    for (unsigned i = 0; i < ARRAY_SIZE(stm_ptemps64); i++) {
       snprintf(buf, sizeof(buf), "stm_ptemps64__%u", i * 2);
@@ -753,6 +737,8 @@ powervr_xfb_emit_draw(struct powervr_batch *batch,
       return true;
 
    p = powervr_xfb_gen(xfb);
+   if (!p)
+      return false;
 
    for (unsigned i = 0; i < xfb->varying_count; i++) {
       src2[i] = (struct pdsc_stm_src2){
@@ -904,7 +890,7 @@ powervr_xfb_query_begin(struct powervr_context *ctx,
 
    xfb->query_active = true;
    xfb->query_type = type;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB | POWERVR_DIRTY_QUERY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC | POWERVR_DIRTY_PPP_MISC);
    xfb->query_index = index;
    xfb->query_generated = 0;
    xfb->query_written = 0;
@@ -928,7 +914,7 @@ powervr_xfb_query_end(struct powervr_context *ctx)
       powervr_context_mark_sync_failed(ctx);
 
    xfb->query_active = false;
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB | POWERVR_DIRTY_QUERY);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_VS_DESC | POWERVR_DIRTY_PPP_MISC);
 }
 
 bool

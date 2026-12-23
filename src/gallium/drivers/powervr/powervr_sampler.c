@@ -856,7 +856,7 @@ powervr_bind_sampler_states(struct pipe_context *pctx,
    for (unsigned i = 0; i < num_samplers; i++)
       ctx->sampler_states[shader][start_slot + i] = samplers[i];
 
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_STAGE_DESC2);
+   powervr_dirty_descriptor(ctx, shader);
 }
 
 static void
@@ -921,7 +921,7 @@ powervr_set_sampler_views(struct pipe_context *pctx,
                                   NULL);
    }
 
-   powervr_dirty_mark(ctx, POWERVR_DIRTY_STAGE_DESC2);
+   powervr_dirty_descriptor(ctx, shader);
 }
 
 void powervr_sampler_init(struct pipe_context *pctx)

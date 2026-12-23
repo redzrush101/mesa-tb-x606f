@@ -62,12 +62,7 @@ bool powervr_xfb_plan_draw(struct powervr_context *ctx,
                           uint64_t generated,
                           struct powervr_xfb_draw *plan);
 
-/* Whether the current plan has a programmed stream-out with capacity. */
-bool powervr_xfb_active_for_draw(struct powervr_context *ctx);
-
-/* Plan of the draw currently being emitted, or NULL. */
-const struct powervr_xfb_draw *
-powervr_xfb_current_plan(struct powervr_context *ctx);
+bool powervr_xfb_query_active(struct powervr_context *ctx);
 
 /* Emit the stream-out PDS program and fill the PPP stream-out fields.
  * Registers every nonempty capture range as a GPU write first.

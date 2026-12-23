@@ -64,7 +64,51 @@ struct powervr_depth_bias {
    float clamp;
 };
 
+struct powervr_vs_pds_out {
+   uint32_t data_dwords, temps;
+   unsigned data_offset, code_offset; /* PDS heap-relative byte offsets */
+};
+
+struct powervr_fs_pds {
+   uint32_t kick_data, coeff_data, desc_code, desc_data;
+   uint32_t sizeinfo1, sizeinfo2;
+};
+
+enum powervr_product {
+   PVR_DRAW_VARIANT = BITFIELD_BIT(0),
+   PVR_DRAW_VB_ADDR = BITFIELD_BIT(1),
+   PVR_DRAW_VS_IMAGE = BITFIELD_BIT(2),
+   PVR_DRAW_VS_DESC = BITFIELD_BIT(3),
+   PVR_DRAW_FS_PDS = BITFIELD_BIT(4),
+   PVR_DRAW_PPP = BITFIELD_BIT(5),
+};
+
+/* A borrow from variants and immutable uploads owned by this batch only. */
+struct powervr_prepared_draw {
+   unsigned valid;
+   struct powervr_variant *variant;
+   enum mesa_prim prim;
+   bool clip_halfz;
+   uint32_t resolved;
+   pvr_dev_addr_t bases[PIPE_MAX_ATTRIBS];
+   struct powervr_vs_pds_out vs;
+   uint32_t base_instance, base_vertex;
+   bool has_vs_desc;
+   uint32_t vs_desc[3];
+   struct powervr_fs_pds fs;
+   pvr_dev_addr_t ppp;
+   unsigned ppp_words;
+};
+
+static inline bool
+powervr_reserve(struct util_dynarray *array, unsigned bytes)
+{
+   return bytes <= UINT_MAX - array->size &&
+          util_dynarray_ensure_cap(array, array->size + bytes);
+}
+
 struct powervr_batch {
+   struct powervr_prepared_draw prepared;
    struct powervr_context *ctx;
 
    struct powervr_framebuffer_state *fb;

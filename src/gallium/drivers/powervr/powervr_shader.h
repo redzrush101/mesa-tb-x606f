@@ -121,6 +121,9 @@ struct powervr_variant {
    uint32_t cs_entry;
 };
 
+bool powervr_cb0_key_changed(const struct pipe_constant_buffer *a,
+                             const struct pipe_constant_buffer *b);
+
 void powervr_shader_context_init(struct pipe_context *pctx);
 
 struct powervr_variant *

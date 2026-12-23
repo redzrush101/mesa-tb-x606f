@@ -294,7 +294,9 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
    struct pipe_resource *ref = NULL;
    uintptr_t index;
 
-   if (!res)
+   /* Reserve both pins before publishing a resource dedup hit. */
+   if (!res || !powervr_reserve(&batch->resources, sizeof(ref)) ||
+       !powervr_batch_add_bo(batch, powervr_resource(res)->bo, false))
       return false;
 
    if (!powervr_batch_ref_set_add(&batch->resource_set, res, &index))
@@ -303,17 +305,18 @@ bool powervr_batch_add_resource(struct powervr_batch *batch,
    pipe_resource_reference(&ref, res);
    util_dynarray_append(&batch->resources, ref);
 
-   /* A synchronized CPU map waits on the BOs of in-flight batches. A GPU
-    * use registered only as a resource would leave the CPU free to rewrite
-    * the storage while the GPU still reads it, so record the canonical BO
-    * access as well.
-    */
-   return powervr_batch_add_bo(batch, powervr_resource(res)->bo, false);
+   return true;
 }
 
 bool powervr_batch_add_variant(struct powervr_batch *batch,
                                struct powervr_variant *variant)
 {
+   util_dynarray_foreach (&batch->variants, struct powervr_variant *, pin) {
+      if (*pin == variant)
+         return true;
+   }
+   if (!powervr_reserve(&batch->variants, sizeof(variant)))
+      return false;
    powervr_variant_ref(variant);
    util_dynarray_append(&batch->variants, variant);
    return true;
@@ -325,7 +328,7 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
 {
    uintptr_t index;
 
-   if (!bo)
+   if (!bo || !powervr_reserve(&batch->bos, sizeof(struct powervr_batch_bo_ref)))
       return false;
 
    if (!powervr_batch_ref_set_add(&batch->bo_set, bo, &index)) {
@@ -628,7 +631,26 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    util_dynarray_init(&batch->scissor_rows, NULL);
    util_dynarray_init(&batch->depth_bias_rows, NULL);
 
+   /* The retained FB owns the resources. Register hazards up front, even
+    * for a clear-only batch and before a CPU map can race recording.
+    */
+   const struct pipe_framebuffer_state *fb = &batch->fb->base;
+   for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
+      if (batch->fb->att[i].present &&
+          (!fb->cbufs[i].texture ||
+           !powervr_batch_add_bo(batch, powervr_resource(fb->cbufs[i].texture)->bo,
+                                 true)))
+         goto fail;
+   }
+   if (batch->fb->has_zs && fb->zsbuf.texture &&
+       !powervr_batch_add_bo(batch, powervr_resource(fb->zsbuf.texture)->bo, true))
+      goto fail;
+
    return batch;
+
+fail:
+   powervr_batch_destroy(batch);
+   return NULL;
 }
 
 void powervr_batch_destroy(struct powervr_batch *batch)
@@ -703,8 +725,9 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
        */
       powervr_vdm_pack_scissor(words, batch->fb->base.width,
                               batch->fb->base.height);
-      util_dynarray_append(&batch->scissor_rows, words[0]);
-      util_dynarray_append(&batch->scissor_rows, words[1]);
+      if (!powervr_reserve(&batch->scissor_rows, sizeof(words)))
+         return UINT32_MAX;
+      util_dynarray_append_array(&batch->scissor_rows, uint32_t, words, 2);
    }
 
    /* util_dynarray sizes are bytes; a scissor row is two dwords. */
@@ -727,8 +750,9 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
    if (index > UINT16_MAX)
       return UINT32_MAX;
 
-   util_dynarray_append(&batch->scissor_rows, words[0]);
-   util_dynarray_append(&batch->scissor_rows, words[1]);
+   if (!powervr_reserve(&batch->scissor_rows, sizeof(words)))
+      return UINT32_MAX;
+   util_dynarray_append_array(&batch->scissor_rows, uint32_t, words, 2);
 
    return index;
 }
@@ -1559,21 +1583,6 @@ powervr_batch_submit(struct powervr_batch *batch,
          *fence_out = NULL;
       return true;
    }
-
-   /* The attachments are written (and possibly loaded) by this batch even
-    * when it only clears: record their BOs so a synchronized CPU map waits
-    * for completion instead of racing the GPU.
-    */
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present && fb->base.cbufs[i].texture)
-         powervr_batch_add_bo(batch,
-                              powervr_resource(fb->base.cbufs[i].texture)->bo,
-                              true);
-   }
-   if (fb->has_zs && fb->base.zsbuf.texture)
-      powervr_batch_add_bo(batch,
-                           powervr_resource(fb->base.zsbuf.texture)->bo,
-                           true);
 
    tx = DIV_ROUND_UP(fb->base.width, 16);
    ty = DIV_ROUND_UP(fb->base.height, 16);

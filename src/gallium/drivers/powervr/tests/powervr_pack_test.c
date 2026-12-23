@@ -1489,37 +1489,14 @@ test_dirty_groups(void)
 {
    struct powervr_context ctx = { 0 };
 
-   CHECK_EQ(ctx.dirty, 0);
-
-   powervr_dirty_shader_changed(&ctx);
-   CHECK((POWERVR_DIRTY_SHADER_FANOUT & ~ctx.dirty) == 0);
-   CHECK(ctx.dirty & POWERVR_DIRTY_VS_KEY);
-   CHECK(ctx.dirty & POWERVR_DIRTY_FS_KEY);
-   CHECK(ctx.dirty & POWERVR_DIRTY_FS_META);
-
-   /* Re-binding vertex buffers alone only repatches addresses: the variant
-    * inputs are unchanged.
-    */
-   ctx.dirty = 0;
-   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VERTEX_FETCH);
-   CHECK((ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK) == 0);
-
-   /* A variant input does invalidate the fast path. */
-   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VS_KEY);
-   CHECK(ctx.dirty & POWERVR_DIRTY_FAST_DRAW_MASK);
-
-   /* A complete draw commits every group; a failure rolls all of them back
-    * because a partial emission cannot prove what was consumed.
-    */
-   powervr_dirty_commit(&ctx);
-   CHECK_EQ(ctx.dirty, 0);
-   powervr_dirty_rollback(&ctx);
-   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
-
-   /* A new batch starts from the full mask. */
-   powervr_dirty_commit(&ctx);
+   powervr_dirty_descriptor(&ctx, MESA_SHADER_COMPUTE);
+   CHECK_EQ(ctx.draw_dirty, 0);
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_VFETCH);
+   CHECK_EQ(ctx.draw_dirty, POWERVR_DIRTY_VFETCH);
+   powervr_dirty_descriptor(&ctx, MESA_SHADER_FRAGMENT);
+   CHECK_EQ(ctx.draw_dirty, POWERVR_DIRTY_VFETCH | POWERVR_DIRTY_FS_DESC);
    powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
-   CHECK_EQ(ctx.dirty, POWERVR_DIRTY_ALL);
+   CHECK_EQ(ctx.draw_dirty, BITFIELD_MASK(7));
 }
 
 /* External backing uses the real row pitch and storage rows; the layout is
