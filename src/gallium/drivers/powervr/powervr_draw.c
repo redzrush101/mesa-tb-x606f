@@ -2598,7 +2598,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    if (!rt_count)
       return true;
 
-   if (!pvr_rogue_uscgen_color_clear(screen->pco, color->f, rts, rt_count,
+   if (!pvr_rogue_uscgen_color_clear(screen->pco, color, rts, rt_count,
                                     &clear_usc))
       return false;
 

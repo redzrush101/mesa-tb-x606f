@@ -52,7 +52,9 @@
 #include "powervr_xfb.h"
 #include "powervr_vs_pds.h"
 
+#include "pco/pco.h"
 #include "pco/pco_data.h"
+#include "pco/pvr_rogue_usc.h"
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_internal.h"
@@ -257,6 +259,48 @@ test_clear_color(void)
    color.ui[3] = 5;
    powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
    CHECK_EQ(packed[0], 0xc0300801);
+}
+
+static void
+test_integer_clear_shader(const struct pvr_device_info *info)
+{
+   const struct pvr_device_runtime_info runtime = { 0 };
+   pco_ctx *pco = pco_ctx_create(info, &runtime, NULL);
+   const struct pvr_clear_rt rt = {
+      .format = PIPE_FORMAT_R10G10B10A2_UINT,
+      .dwords = 1,
+      .colormask = 0xf,
+   };
+   const union pipe_color_union clamped = { .ui = { 11, 777, 1023, 3 } };
+   const union pipe_color_union requested = { .ui = { 11, 777, 1024, 4 } };
+   const union pipe_color_union zero = { 0 };
+   struct pvr_rogue_usc_binary ref = { 0 }, clear = { 0 }, black = { 0 };
+
+   CHECK(pvr_rogue_uscgen_color_clear(pco, &clamped, &rt, 1, &ref));
+   CHECK(pvr_rogue_uscgen_color_clear(pco, &zero, &rt, 1, &black));
+
+   /* The integer inputs have subnormal float bit patterns. The shader must
+    * keep their values under FTZ and clamp overflow before packing.
+    */
+   const unsigned fpstate = util_fpstate_get();
+   util_fpstate_set_denorms_to_zero(fpstate);
+   const bool ok = pvr_rogue_uscgen_color_clear(pco, &requested, &rt, 1, &clear);
+   util_fpstate_set(fpstate);
+   CHECK(ok);
+
+   if (ref.shader && clear.shader) {
+      CHECK_EQ(clear.code_size_B, ref.code_size_B);
+      if (clear.code_size_B == ref.code_size_B)
+         CHECK(!memcmp(clear.code, ref.code, ref.code_size_B));
+   }
+   if (ref.shader && black.shader)
+      CHECK(ref.code_size_B != black.code_size_B ||
+            memcmp(ref.code, black.code, ref.code_size_B));
+
+   ralloc_free(ref.shader);
+   ralloc_free(clear.shader);
+   ralloc_free(black.shader);
+   ralloc_free(pco);
 }
 
 static void
@@ -2266,6 +2310,7 @@ int main(void)
    test_rt_geometry(&info);
    test_pbe(&info);
    test_clear_color();
+   test_integer_clear_shader(&info);
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
    test_ppp_terminate();

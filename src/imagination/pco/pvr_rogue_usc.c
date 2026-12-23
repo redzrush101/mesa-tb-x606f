@@ -282,7 +282,7 @@ bool pvr_rogue_uscgen_background_load(
 
 bool pvr_rogue_uscgen_color_clear(
    pco_ctx *ctx,
-   const float color[4],
+   const union pipe_color_union *color,
    const struct pvr_clear_rt *rts,
    unsigned rt_count,
    struct pvr_rogue_usc_binary *const binary_out)
@@ -291,20 +291,48 @@ bool pvr_rogue_uscgen_color_clear(
                                                   pco_nir_options(),
                                                   "clear");
    pco_data data = { 0 };
-   nir_def *value;
    pco_shader *shader;
 
    assert(rt_count >= 1 && rt_count <= PVR_MAX_COLOR_ATTACHMENTS);
 
-   value = nir_vec4(&b,
-                    nir_imm_float(&b, color[0]),
-                    nir_imm_float(&b, color[1]),
-                    nir_imm_float(&b, color[2]),
-                    nir_imm_float(&b, color[3]));
-
    for (unsigned i = 0; i < rt_count; i++) {
       const enum pipe_format format = rts[i].format;
       const uint32_t dwords = MAX2(rts[i].dwords, 1);
+      const bool is_uint = util_format_is_pure_uint(format);
+      const bool is_sint = util_format_is_pure_sint(format);
+      const nir_alu_type src_type = is_uint ? nir_type_uint32
+                                  : is_sint ? nir_type_int32
+                                            : nir_type_float32;
+      const struct glsl_type *type = is_uint ? glsl_uvec4_type()
+                                   : is_sint ? glsl_ivec4_type()
+                                             : glsl_vec4_type();
+      nir_def *value;
+
+      /* GL integer clear values are integers, not float bitcasts: small
+       * values otherwise become subnormals and can be flushed to zero when
+       * promoted to double by nir_imm_float(). Clamp before the PFO pack,
+       * which inserts the low bits without saturating.
+       */
+      if (is_uint || is_sint) {
+         nir_const_value comps[4] = { 0 };
+         for (unsigned c = 0; c < ARRAY_SIZE(comps); c++) {
+            unsigned bits = util_format_get_component_bits(
+               format, UTIL_FORMAT_COLORSPACE_RGB, c);
+            if (!bits)
+               continue;
+
+            if (is_uint) {
+               comps[c].u32 = MIN2(color->ui[c], BITFIELD_MASK(bits));
+            } else {
+               int32_t max = BITFIELD_MASK(bits - 1);
+               comps[c].i32 = CLAMP(color->i[c], -max - 1, max);
+            }
+         }
+         value = nir_build_imm(&b, 4, 32, comps);
+      } else {
+         value = nir_imm_vec4(&b, color->f[0], color->f[1],
+                             color->f[2], color->f[3]);
+      }
 
       data.fs.output_formats[FRAG_RESULT_DATA0 + i] = format;
       data.fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
@@ -329,14 +357,14 @@ bool pvr_rogue_uscgen_color_clear(
       nir_create_variable_with_location(b.shader,
                                         nir_var_shader_out,
                                         FRAG_RESULT_DATA0 + i,
-                                        glsl_vec4_type());
+                                        type);
 
       nir_store_output(&b,
                        value,
                        nir_imm_int(&b, 0),
                        .base = 0,
                        .component = 0,
-                       .src_type = nir_type_float32,
+                       .src_type = src_type,
                        .write_mask = 0xf,
                        .io_semantics.location = FRAG_RESULT_DATA0 + i,
                        .io_semantics.num_slots = 1);

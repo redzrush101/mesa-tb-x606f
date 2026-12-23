@@ -94,7 +94,7 @@ struct pvr_clear_rt {
  * every listed render target.
  */
 bool pvr_rogue_uscgen_color_clear(pco_ctx *ctx,
-                                 const float color[4],
+                                 const union pipe_color_union *color,
                                  const struct pvr_clear_rt *rts,
                                  unsigned rt_count,
                                  struct pvr_rogue_usc_binary *binary_out);
