@@ -7,7 +7,9 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <xf86drm.h>
 
@@ -70,29 +72,35 @@ int __wrap_drmSyncobjDestroy(int fd, uint32_t handle)
    --live_handles;
    return 0;
 }
-WRAP(drmSyncobjTimelineWait);
-int __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
-                                 unsigned count, int64_t deadline, unsigned flags,
-                                 uint32_t *first)
+WRAP(ioctl);
+extern __typeof__(ioctl) __real_ioctl;
+int __wrap_ioctl(int fd, unsigned long request, ...)
 {
-   CHECK(count == 1 && fcntl(fd, F_GETFD) != -1);
-   ++waits;
-   waited_deadline = deadline;
-   waited_point = points[0];
-   if (wait_once_ret) {
-      int ret = wait_once_ret;
-      wait_once_ret = 0;
-      return ret;
+   va_list ap;
+   va_start(ap, request);
+   void *arg = va_arg(ap, void *);
+   va_end(ap);
+
+   if (request != DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT &&
+       request != DRM_IOCTL_SYNCOBJ_WAIT)
+      return __real_ioctl(fd, request, arg);
+
+   CHECK(fcntl(fd, F_GETFD) != -1);
+   if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) {
+      const struct drm_syncobj_timeline_wait *args = arg;
+      CHECK(args->count_handles == 1 && !args->flags && args->handles);
+      waited_deadline = args->timeout_nsec;
+      waited_point = *(const uint64_t *)(uintptr_t)args->points;
+   } else {
+      const struct drm_syncobj_wait *args = arg;
+      CHECK(args->count_handles == 1 && !args->flags && args->handles);
+      waited_deadline = args->timeout_nsec;
+      waited_point = 0;
    }
-   return wait_ret;
-}
-WRAP(drmSyncobjWait);
-int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
-                         int64_t deadline, unsigned flags, uint32_t *first)
-{
-   const uint64_t point = 0;
-   return __wrap_drmSyncobjTimelineWait(fd, handles, (uint64_t *)&point,
-                                       count, deadline, flags, first);
+   ++waits;
+   errno = -(wait_once_ret ? wait_once_ret : wait_ret);
+   wait_once_ret = 0;
+   return errno ? -1 : 0;
 }
 
 WRAP(pvr_drm_info);
@@ -839,6 +847,12 @@ int main(void)
    wait_once_ret = -ENOMEM;
    CHECK(powervr_fence_wait(prior->fence, 0, POWERVR_WAIT_CLIENT));
    CHECK(waits == before_waits + 2 && waited_deadline == 0);
+   wait_ret = -EINTR;
+   wait_once_ret = -EAGAIN;
+   CHECK(powervr_fence_wait_status(prior->fence, 0, POWERVR_WAIT_CLIENT) ==
+         POWERVR_WAIT_ERROR);
+   CHECK(waits == before_waits + 4 && waited_deadline == 0);
+   wait_ret = 0;
    wait_once_ret = -EINVAL;
    powervr_context_reap_completed(&ctx);
    CHECK(powervr_context_submitted_count(&ctx) == 1 && live_handles == 1);

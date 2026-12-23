@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -239,6 +240,30 @@ powervr_wait_record(struct powervr_sync_file *file,
       p_atomic_inc(&s->errors);
 }
 
+static int
+powervr_syncobj_wait_once(const struct powervr_fence *f, int64_t deadline)
+{
+   /* libdrm's wait wrappers implicitly loop on EAGAIN/EINTR. Keep the
+    * retry policy here so even a failed nonblocking poll stays bounded.
+    */
+   if (f->point.timeline) {
+      struct drm_syncobj_timeline_wait args = {
+         .handles = (uintptr_t)&f->point.handle,
+         .points = (uintptr_t)&f->point.value,
+         .timeout_nsec = deadline,
+         .count_handles = 1,
+      };
+      return ioctl(f->file->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, (void *)&args) ? -errno : 0;
+   }
+
+   struct drm_syncobj_wait args = {
+      .handles = (uintptr_t)&f->point.handle,
+      .timeout_nsec = deadline,
+      .count_handles = 1,
+   };
+   return ioctl(f->file->fd, DRM_IOCTL_SYNCOBJ_WAIT, (void *)&args) ? -errno : 0;
+}
+
 enum powervr_wait_result
 powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
                           enum powervr_wait_reason reason)
@@ -251,25 +276,13 @@ powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
    const int64_t now = (profile || (timeout_ns && timeout_ns != OS_TIMEOUT_INFINITE))
                           ? os_time_get_nano() : 0;
    const int64_t deadline = powervr_fence_deadline(now, timeout_ns);
-   uint32_t handle = f->point.handle;
-   uint64_t value = f->point.value;
-   int ret;
-   bool retried = false;
-
-   for (;;) {
-      ret = f->point.timeline
-         ? drmSyncobjTimelineWait(f->file->fd, &handle, &value, 1, deadline, 0, NULL)
-         : drmSyncobjWait(f->file->fd, &handle, 1, deadline, 0, NULL);
-      if (ret == -EINTR)
-         continue;
-      if (retried || (ret != -ENOMEM && ret != -EAGAIN))
-         break;
-
+   int ret = powervr_syncobj_wait_once(f, deadline);
+   if (unlikely(ret == -ENOMEM || ret == -EAGAIN || ret == -EINTR)) {
       /* Retrying a query cannot change which work owns the point. Keep
        * the original absolute deadline, including the zero-time poll.
        */
       mesa_logw("powervr: syncobj wait reason %u retry (%d)", reason, ret);
-      retried = true;
+      ret = powervr_syncobj_wait_once(f, deadline);
    }
 
    /* The syncobj wait UAPI does not report dma_fence error status. A

@@ -35,7 +35,7 @@ powervr_prepared_test = executable(
     '-Wl,--wrap=powervr_batch_submit,--wrap=powervr_batch_destroy',
     '-Wl,--wrap=pvr_drm_render_submit_checked,--wrap=pvr_drm_submit_checked',
     '-Wl,--wrap=pvr_drm_fd,--wrap=drmGetCap,--wrap=drmSyncobjCreate',
-    '-Wl,--wrap=drmSyncobjDestroy,--wrap=drmSyncobjTimelineWait,--wrap=drmSyncobjWait',
+    '-Wl,--wrap=drmSyncobjDestroy,--wrap=ioctl',
   ],
 )
 test('powervr_prepared', powervr_prepared_test, suite : ['powervr'])
