@@ -122,11 +122,11 @@ void powervr_get_hw_clear_color(enum pipe_format format,
       break;
    case PVR_PBE_ACCUM_FORMAT_UINT8:
       for (unsigned i = 0; i < 4; i++)
-         packed.u8[i] = color->ui[i];
+         packed.u8[i] = MIN2(color->ui[i], UINT8_MAX);
       break;
    case PVR_PBE_ACCUM_FORMAT_SINT8:
       for (unsigned i = 0; i < 4; i++)
-         packed.i8[i] = color->i[i];
+         packed.i8[i] = CLAMP(color->i[i], INT8_MIN, INT8_MAX);
       break;
 
    case PVR_PBE_ACCUM_FORMAT_U16:
@@ -143,11 +143,11 @@ void powervr_get_hw_clear_color(enum pipe_format format,
       break;
    case PVR_PBE_ACCUM_FORMAT_UINT16:
       for (unsigned i = 0; i < 4; i++)
-         packed.u16[i] = color->ui[i];
+         packed.u16[i] = MIN2(color->ui[i], UINT16_MAX);
       break;
    case PVR_PBE_ACCUM_FORMAT_SINT16:
       for (unsigned i = 0; i < 4; i++)
-         packed.i16[i] = color->i[i];
+         packed.i16[i] = CLAMP(color->i[i], INT16_MIN, INT16_MAX);
       break;
 
    case PVR_PBE_ACCUM_FORMAT_U1010102:
