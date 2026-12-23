@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-foreach name : ['pvr-image-query']
+foreach name : ['pvr-image-query', 'pvr-pipeline-cache-key']
   exe = executable(
     name,
     name.replace('-', '_') + '_test.c',

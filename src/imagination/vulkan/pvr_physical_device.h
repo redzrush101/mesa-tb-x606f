@@ -112,6 +112,9 @@ void pvr_physical_device_dump_info(const struct pvr_physical_device *pdevice,
                                    char *const *comp_display,
                                    char *const *comp_render);
 
+void pvr_get_cache_uuid(const struct pvr_physical_device *pdevice,
+                        uint8_t uuid_out[const static BLAKE3_KEY_LEN]);
+
 void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice);
 
 void pvr_physical_device_free_pipeline_cache(

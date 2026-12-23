@@ -35,6 +35,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_instance.h"
 #include "pvr_macros.h"
+#include "pvr_pipeline_cache_version.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 
@@ -1089,12 +1090,11 @@ static bool pvr_physical_device_setup_pipeline_cache(
    struct pvr_physical_device *const pdevice)
 {
 #ifdef ENABLE_SHADER_CACHE
-   const struct pvr_instance *instance = pdevice->instance;
    char device_id[BLAKE3_KEY_LEN * 2 + 1];
    char driver_id[BLAKE3_KEY_LEN * 2 + 1];
 
    _mesa_blake3_format(device_id, pdevice->device_uuid);
-   _mesa_blake3_format(driver_id, instance->driver_build_sha);
+   _mesa_blake3_format(driver_id, pdevice->cache_uuid);
 
    pdevice->vk.disk_cache = disk_cache_create(device_id, driver_id, 0U);
    return !!pdevice->vk.disk_cache;
@@ -1117,11 +1117,24 @@ pvr_get_device_uuid(const struct pvr_device_info *dev_info,
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 
-static void
+void
 pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                    uint8_t uuid_out[const static BLAKE3_KEY_LEN])
 {
-   const struct pvr_instance *instance = pdevice->instance;
+   /* Fixed-width little-endian revisions keep the UUID stable on every host
+    * byte order and change the Vulkan cache UUID and the Mesa disk namespace
+    * together.
+    */
+   const uint8_t revisions[8] = {
+      PVR_PIPELINE_CACHE_VERSION & 0xff,
+      (PVR_PIPELINE_CACHE_VERSION >> 8) & 0xff,
+      (PVR_PIPELINE_CACHE_VERSION >> 16) & 0xff,
+      PVR_PIPELINE_CACHE_VERSION >> 24,
+      PVR_PIPELINE_CACHE_WIRE_VERSION & 0xff,
+      (PVR_PIPELINE_CACHE_WIRE_VERSION >> 8) & 0xff,
+      (PVR_PIPELINE_CACHE_WIRE_VERSION >> 16) & 0xff,
+      PVR_PIPELINE_CACHE_WIRE_VERSION >> 24,
+   };
    static const char *cache_str = "cache";
    blake3_hasher blake3_ctx;
 
@@ -1130,9 +1143,7 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
    _mesa_blake3_update(&blake3_ctx,
                      pdevice->device_uuid,
                      sizeof(pdevice->device_uuid));
-   _mesa_blake3_update(&blake3_ctx,
-                     instance->driver_build_sha,
-                     sizeof(instance->driver_build_sha));
+   _mesa_blake3_update(&blake3_ctx, revisions, sizeof(revisions));
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 

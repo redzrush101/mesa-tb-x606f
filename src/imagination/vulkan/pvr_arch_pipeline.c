@@ -51,6 +51,8 @@
 #include "pvr_nir_lower_ycbcr.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
+#include "pvr_pipeline_cache_key.h"
+#include "pvr_pipeline_cache_version.h"
 #include "pvr_robustness.h"
 #include "pvr_sampler.h"
 #include "pvr_types.h"
@@ -59,6 +61,7 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
+#include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/shader_stats.h"
 #include "util/u_debug.h"
@@ -74,6 +77,7 @@
 #include "vk_pipeline_layout.h"
 #include "vk_render_pass.h"
 #include "vk_util.h"
+#include "vk_ycbcr_conversion.h"
 #include "vulkan/runtime/vk_pipeline.h"
 #include "vulkan/vulkan_core.h"
 
@@ -480,9 +484,6 @@ lookup_ycbcr_conversion(const void *_state,
    Pipeline cache objects
  ******************************************************************************/
 
-/* Bump this whenever the key layout or the cached compilation inputs change. */
-#define PVR_PIPELINE_CACHE_VERSION 5u
-
 static void pvr_pipeline_destroy_shader_data(pco_data *data, bool vs);
 static void
 pvr_compute_pipeline_state_fini(struct pvr_device *const device,
@@ -671,7 +672,6 @@ struct pvr_cache_fs_info {
 struct pvr_pipeline_cache_entry {
    struct vk_pipeline_cache_object base;
    blake3_hash key;
-   struct vk_pipeline_layout *layout;
    enum pvr_cache_domain domain;
    unsigned mask;
    struct pvr_cache_fs_info *fs;
@@ -685,13 +685,12 @@ pvr_cache_is_vertex(enum pvr_cache_domain domain, unsigned slot)
 }
 
 static void
-pvr_pipeline_cache_destroy(struct vk_device *device,
+pvr_pipeline_cache_destroy(UNUSED struct vk_device *device,
                            struct vk_pipeline_cache_object *object)
 {
    struct pvr_pipeline_cache_entry *entry =
       container_of(object, struct pvr_pipeline_cache_entry, base);
 
-   vk_pipeline_layout_unref(device, entry->layout);
    vk_free(&device->alloc, entry);
 }
 
@@ -788,7 +787,6 @@ static void
 pvr_pipeline_cache_insert(struct pvr_device *device,
                           struct vk_pipeline_cache *cache,
                           const blake3_hash *key,
-                          struct vk_pipeline_layout *layout,
                           enum pvr_cache_domain domain,
                           const struct pvr_stage_view *stages,
                           const struct pvr_cache_fs_info *fs,
@@ -829,7 +827,6 @@ pvr_pipeline_cache_insert(struct pvr_device *device,
    entry->domain = domain;
    entry->mask = mask;
    entry->fs = NULL;
-   entry->layout = vk_pipeline_layout_ref(layout);
    unsigned i = 0;
    u_foreach_bit(slot, mask) {
       pvr_cache_pack_stage(base, &entry->stages[i++], &tails[slot], stages[slot],
@@ -877,68 +874,232 @@ pvr_pipeline_cache_lookup(struct pvr_device *device,
    return NULL;
 }
 
-/* Append explicit key fields in bounded runs, including for render passes
- * whose input attachment count isn't a compile-time constant.
+/* Append explicit key fields through the canonical writer.  The temporary
+ * array is only a shorthand for the individual little-endian writes.
  */
-struct pvr_pipeline_key {
-   struct mesa_blake3 hash;
-   uint8_t run[256];
-   size_t size;
-};
+#define pvr_pipeline_key_words(key, ...)                                  \
+   do {                                                                   \
+      const uint32_t words_[] = { __VA_ARGS__ };                           \
+      for (unsigned i_ = 0; i_ < ARRAY_SIZE(words_); i_++)                  \
+         pvr_key_u32(key, words_[i_]);                                     \
+   } while (0)
 
-static void
-pvr_pipeline_key_append(struct pvr_pipeline_key *key, const void *data, size_t size)
+/* Debug options change codegen while the driver runs, so pipelines are not
+ * cached when the startup environment enables them.
+ */
+static bool
+pvr_pipeline_key_debug_overrides(void)
 {
-   assert(size <= sizeof(key->run));
-   if (key->size + size > sizeof(key->run)) {
-      _mesa_blake3_update(&key->hash, key->run, key->size);
-      key->size = 0;
+   static const char *const names[] = {
+      "PCO_DEBUG",
+      "PCO_SKIP_PASSES",
+      "NIR_DEBUG",
+      "MESA_SPIRV_DEBUG",
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+      const char *value = os_get_option(names[i]);
+      if (value && value[0])
+         return true;
    }
-   memcpy(key->run + key->size, data, size);
-   key->size += size;
+
+   const char *read_path = os_get_option_secure("MESA_SPIRV_READ_PATH");
+   return read_path && read_path[0];
 }
 
-#define pvr_pipeline_key_words(key, ...)                                  \
-   pvr_pipeline_key_append(key, (const uint32_t[]){ __VA_ARGS__ },         \
-                           sizeof((const uint32_t[]){ __VA_ARGS__ }))
-
-static void
+static bool
 pvr_pipeline_key_begin(struct pvr_pipeline_key *key,
+                       struct pvr_device *device,
                        enum pvr_cache_domain domain,
-                       VkPipelineLayout layout,
                        VkPipelineCreateFlags2KHR flags,
-                       bool tex_fastpath,
-                       uint32_t stages)
+                       VkShaderStageFlags stages,
+                       bool tex_fastpath)
 {
-   /* The cache entry keeps the layout alive, preventing reuse of this token. */
-   const uint64_t token = (uintptr_t)layout;
+   static const char prefix[] = "PVR compiled pipeline";
+   const struct pvr_physical_device *pdevice = device->pdevice;
+   const struct vk_properties *properties = &pdevice->vk.properties;
+
+   static_assert(sizeof(prefix) - 1 == 21, "cache key prefix changed");
+
+   if (pvr_pipeline_key_debug_overrides())
+      return false;
+
    _mesa_blake3_init(&key->hash);
    key->size = 0;
-   pvr_pipeline_key_words(key, PVR_PIPELINE_CACHE_VERSION, domain,
-                          pco_get_perf_options(), tex_fastpath, stages,
-                          flags, flags >> 32, token, token >> 32);
+
+   pvr_key_bytes(key, prefix, sizeof(prefix) - 1);
+   pvr_key_u32(key, PVR_PIPELINE_CACHE_VERSION);
+   pvr_key_u32(key, (uint32_t)domain);
+   pvr_key_u32(key, (uint32_t)pdevice->dev_info.ident.arch);
+   pvr_key_u64(key, pvr_get_packed_bvnc(&pdevice->dev_info));
+   pvr_key_u32(key, pco_get_perf_options());
+   pvr_key_u32(key, tex_fastpath);
+   pvr_key_u64(key, (uint64_t)flags);
+   pvr_key_u32(key, stages);
+   pvr_key_u32(key, device->vk.enabled_features.robustBufferAccess);
+   pvr_key_u32(key, device->vk.enabled_features.nullDescriptor);
+   pvr_key_u32(key, device->vk.enabled_features.image2DViewOf3D);
+   pvr_key_u32(key, device->vk.enabled_features.sampler2DViewOf3D);
+   pvr_key_u32(key, device->vk.enabled_features.imageSlicedViewOf3D);
+   pvr_key_u32(key, device->vk.enabled_features.depthClampZeroOne);
+   pvr_key_u32(key, properties->subgroupSize);
+   pvr_key_u32(key, properties->minSubgroupSize);
+   pvr_key_u32(key, properties->maxSubgroupSize);
+
+   return true;
 }
 
-static void
-pvr_pipeline_key_finish(struct pvr_pipeline_key *key, blake3_hash *out)
+static bool
+pvr_pipeline_key_stage(struct pvr_pipeline_key *key,
+                       VkPipelineCreateFlags2KHR flags,
+                       const VkPipelineShaderStageCreateInfo *stage)
 {
-   _mesa_blake3_update(&key->hash, key->run, key->size);
-   _mesa_blake3_final(&key->hash, *out);
+   const VkSpecializationInfo *spec;
+   VkPipelineShaderStageCreateInfo copy;
+   uint32_t required_subgroup_size = 0;
+   bool inline_module = false;
+   const char *name;
+   size_t name_len;
+   blake3_hash digest;
+
+   if (!stage)
+      return false;
+
+   for (const VkBaseInStructure *ext = stage->pNext; ext; ext = ext->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO:
+         if (stage->module || inline_module)
+            return false;
+         inline_module = true;
+         break;
+      case VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO:
+         required_subgroup_size =
+            ((const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)ext)
+               ->requiredSubgroupSize;
+         break;
+      default:
+         return false;
+      }
+   }
+
+   /* A real module or one inline module, never both, and no identifier-only
+    * shaders.
+    */
+   if (!stage->module && !inline_module)
+      return false;
+
+   /* The runtime helper hashes unframed entrypoint and specialization data.
+    * Hash its module digest through a canonical copy and frame the variable
+    * segments explicitly below.
+    */
+   copy = *stage;
+   copy.pName = "";
+   copy.pSpecializationInfo = NULL;
+   vk_pipeline_hash_shader_stage(flags, &copy, NULL, digest);
+   pvr_key_bytes(key, digest, sizeof(digest));
+
+   name = stage->pName ? stage->pName : "";
+   name_len = strlen(name);
+   if (name_len > 256)
+      return false;
+
+   pvr_key_u32(key, stage->stage);
+   pvr_key_u32(key, stage->flags);
+   pvr_key_u32(key, required_subgroup_size);
+   pvr_key_u32(key, (uint32_t)name_len);
+   pvr_key_bytes(key, name, name_len);
+
+   spec = stage->pSpecializationInfo;
+   pvr_key_u32(key, spec != NULL);
+   if (spec) {
+      const uint64_t data_size = spec->dataSize;
+
+      if (spec->mapEntryCount > 256)
+         return false;
+      if (spec->mapEntryCount && !spec->pMapEntries)
+         return false;
+      if (data_size > 64 * 1024)
+         return false;
+      if (data_size && !spec->pData)
+         return false;
+
+      pvr_key_u32(key, spec->mapEntryCount);
+      for (unsigned i = 0; i < spec->mapEntryCount; i++) {
+         const VkSpecializationMapEntry *entry = &spec->pMapEntries[i];
+
+         if (entry->offset > data_size ||
+             entry->size > data_size - entry->offset)
+            return false;
+
+         pvr_key_u32(key, entry->constantID);
+         pvr_key_u32(key, entry->offset);
+         pvr_key_u64(key, entry->size);
+      }
+
+      pvr_key_u64(key, data_size);
+      pvr_key_bytes(key, spec->pData, data_size);
+   }
+
+   return true;
 }
 
-static void
-pvr_compute_pipeline_cache_key(const VkComputePipelineCreateInfo *const info,
+/* Only create-info extensions that are represented in the key are admitted. */
+static bool
+pvr_pipeline_key_pnext_supported(const void *pnext, bool dynamic_rendering)
+{
+   for (const VkBaseInStructure *ext = pnext; ext; ext = ext->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO:
+      case VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO:
+         break;
+      case VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO:
+         if (!dynamic_rendering)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+pvr_pipeline_key_flags_supported(VkPipelineCreateFlags2KHR flags)
+{
+   return !(flags & (VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR |
+                     VK_PIPELINE_CREATE_2_DERIVATIVE_BIT));
+}
+
+bool
+pvr_compute_pipeline_cache_key(struct pvr_device *device,
+                               const VkComputePipelineCreateInfo *info,
                                VkPipelineCreateFlags2KHR pipeline_flags,
-                               blake3_hash *const key_out)
+                               const struct vk_pipeline_layout *layout,
+                               blake3_hash *key_out)
 {
    struct pvr_pipeline_key key;
-   blake3_hash stage;
+
+   if (info->stage.stage != VK_SHADER_STAGE_COMPUTE_BIT)
+      return false;
+   if (!pvr_pipeline_key_flags_supported(pipeline_flags))
+      return false;
+   if (!pvr_pipeline_key_pnext_supported(info->pNext, false))
+      return false;
+   if (info->basePipelineHandle != VK_NULL_HANDLE ||
+       info->basePipelineIndex != -1)
+      return false;
+
    pipeline_flags = pvr_pipeline_cache_compile_flags(pipeline_flags);
-   vk_pipeline_hash_shader_stage(pipeline_flags, &info->stage, NULL, stage);
-   pvr_pipeline_key_begin(&key, PVR_CACHE_CS, info->layout, pipeline_flags,
-                          false, VK_SHADER_STAGE_COMPUTE_BIT);
-   pvr_pipeline_key_append(&key, stage, sizeof(stage));
-   pvr_pipeline_key_finish(&key, key_out);
+
+   if (!pvr_pipeline_key_begin(&key, device, PVR_CACHE_CS, pipeline_flags,
+                               VK_SHADER_STAGE_COMPUTE_BIT, false) ||
+       !pvr_pipeline_layout_key(&key, device, layout) ||
+       !pvr_pipeline_key_stage(&key, pipeline_flags, &info->stage))
+      return false;
+
+   pvr_key_finish(&key, key_out);
+   return true;
 }
 
 /******************************************************************************
@@ -1037,8 +1198,8 @@ static VkResult pvr_compute_pipeline_compile(
       compute_pipeline->cs_nir_str = nir_shader_as_str(nir, NULL);
 
    if (cacheable)
-      pvr_pipeline_cache_insert(device, cache, cache_key, layout,
-                                 PVR_CACHE_CS, &view, NULL, NULL);
+      pvr_pipeline_cache_insert(device, cache, cache_key, PVR_CACHE_CS, &view,
+                                 NULL, NULL);
 
 cleanup:
    pvr_pipeline_destroy_shader_data(&shader_data, false);
@@ -1070,15 +1231,16 @@ pvr_compute_pipeline_init(struct pvr_device *device,
    cacheable =
       cache != NULL &&
       !pvr_pipeline_create_captures_internal(compute_pipeline->base
-                                                .pipeline_flags);
+                                                .pipeline_flags) &&
+      pvr_compute_pipeline_cache_key(device,
+                                     pCreateInfo,
+                                     compute_pipeline->base.pipeline_flags,
+                                     compute_pipeline->base.layout,
+                                     &cache_key);
 
    entry = NULL;
-   if (cacheable) {
-      pvr_compute_pipeline_cache_key(pCreateInfo,
-                                      compute_pipeline->base.pipeline_flags,
-                                      &cache_key);
+   if (cacheable)
       entry = pvr_pipeline_cache_lookup(device, cache, &cache_key, PVR_CACHE_CS);
-   }
    if (entry) {
       result = pvr_compute_pipeline_install_stage(
          device, allocator, pvr_pipeline_cache_stage(entry, PVR_CACHE_CS_SLOT),
@@ -3065,66 +3227,166 @@ static bool pvr_build_fs_passthrough(bool no_fragment_shader,
    return is_arch_rogue && no_fragment_shader;
 }
 
-static void
+static bool
 pvr_pipeline_key_render_target(struct pvr_pipeline_key *key,
+                               struct pvr_device *device,
                                const VkGraphicsPipelineCreateInfo *info,
                                const struct vk_graphics_pipeline_state *state)
 {
    if (!info->renderPass) {
-      assert(state->rp && state->mv);
       const struct vk_render_pass_state *rp = state->rp;
-      pvr_pipeline_key_words(key, 0, rp->attachments, rp->color_attachment_count,
+
+      if (rp->color_attachment_count >
+          device->pdevice->vk.properties.maxColorAttachments)
+         return false;
+
+      pvr_pipeline_key_words(key, 0, rp->attachments,
+                             rp->color_attachment_count,
                              rp->depth_attachment_format,
                              rp->stencil_attachment_format, state->mv->view_mask);
       for (unsigned i = 0; i < rp->color_attachment_count; i++)
-         pvr_pipeline_key_words(key, rp->color_attachment_formats[i]);
-      return;
+         pvr_key_u32(key, rp->color_attachment_formats[i]);
+      return true;
    }
 
    VK_FROM_HANDLE(pvr_render_pass, pass, info->renderPass);
-   assert(info->subpass < pass->subpass_count);
-   const struct pvr_render_subpass *subpass = &pass->subpasses[info->subpass];
-   const struct pvr_renderpass_hw_map *map = &pass->hw_setup->subpass_map[info->subpass];
-   const struct pvr_renderpass_hwsetup_subpass *hw =
-      &pass->hw_setup->renders[map->render].subpasses[map->subpass];
+   if (info->subpass >= pass->subpass_count || !pass->hw_setup)
+      return false;
 
-   pvr_pipeline_key_words(key, 1, pass->multiview_enabled, subpass->color_count,
-                          subpass->input_count, hw->z_replicate,
-                          hw->setup.num_render_targets);
+   const struct pvr_render_subpass *subpass = &pass->subpasses[info->subpass];
+   const struct pvr_renderpass_hw_map *map =
+      &pass->hw_setup->subpass_map[info->subpass];
+   if (map->render >= pass->hw_setup->render_count)
+      return false;
+
+   const struct pvr_renderpass_hwsetup_render *render =
+      &pass->hw_setup->renders[map->render];
+   if (map->subpass >= render->subpass_count)
+      return false;
+
+   const struct pvr_renderpass_hwsetup_subpass *hw =
+      &render->subpasses[map->subpass];
+
+   pvr_pipeline_key_words(key, 1, pass->multiview_enabled,
+                          state->rp->attachments, subpass->view_mask,
+                          subpass->sample_count);
+
+   const uint32_t ds = subpass->depth_stencil_attachment;
+   const bool ds_present = ds != VK_ATTACHMENT_UNUSED;
+   if (ds_present && ds >= pass->attachment_count)
+      return false;
+   pvr_key_u32(key, ds_present);
+   pvr_key_u32(key, ds_present ? pass->attachments[ds].vk_format : 0);
+   pvr_key_u32(key, ds_present ? pass->attachments[ds].aspects : 0);
+   pvr_key_u32(key, ds_present ? pass->attachments[ds].sample_count : 0);
+
+   if (subpass->color_count >
+       MIN2(PVR_MAX_COLOR_ATTACHMENTS,
+            (uint32_t)device->pdevice->vk.properties.maxColorAttachments))
+      return false;
+   pvr_key_u32(key, subpass->color_count);
    for (unsigned i = 0; i < subpass->color_count; i++) {
-      const unsigned a = subpass->color_attachments[i];
-      pvr_pipeline_key_words(key, a == VK_ATTACHMENT_UNUSED ? VK_FORMAT_UNDEFINED
-                                                           : pass->attachments[a].vk_format);
+      const uint32_t a = subpass->color_attachments[i];
+      const bool present = a != VK_ATTACHMENT_UNUSED;
+
+      if (present && a >= pass->attachment_count)
+         return false;
+
+      pvr_key_u32(key, present);
+      pvr_key_u32(key, present ? pass->attachments[a].vk_format : 0);
+      pvr_key_u32(key, present ? pass->attachments[a].aspects : 0);
+      pvr_key_u32(key, present ? pass->attachments[a].sample_count : 0);
    }
+
+   if (subpass->input_count >
+       device->pdevice->vk.properties.maxPerStageDescriptorInputAttachments)
+      return false;
+   pvr_key_u32(key, subpass->input_count);
    for (unsigned i = 0; i < subpass->input_count; i++) {
-      const unsigned a = subpass->input_attachments[i].attachment_idx;
-      if (a == VK_ATTACHMENT_UNUSED) {
-         pvr_pipeline_key_words(key, VK_FORMAT_UNDEFINED, 0, 0);
-      } else {
-         const bool onchip = hw->input_access[i].type !=
-                             PVR_RENDERPASS_HWSETUP_INPUT_ACCESS_OFFCHIP;
-         pvr_pipeline_key_words(key, pass->attachments[a].vk_format,
-                                hw->input_access[i].type,
-                                onchip ? hw->input_access[i].on_chip_rt : 0);
+      const uint32_t a = subpass->input_attachments[i].attachment_idx;
+      const bool present = a != VK_ATTACHMENT_UNUSED;
+      const enum pvr_renderpass_hwsetup_input_access access =
+         hw->input_access[i].type;
+
+      if (present && a >= pass->attachment_count)
+         return false;
+
+      pvr_key_u32(key, present);
+      if (!present) {
+         pvr_pipeline_key_words(key, 0, 0, 0, 0, 0, 0);
+         continue;
       }
+
+      switch (access) {
+      case PVR_RENDERPASS_HWSETUP_INPUT_ACCESS_OFFCHIP:
+      case PVR_RENDERPASS_HWSETUP_INPUT_ACCESS_ONCHIP:
+      case PVR_RENDERPASS_HWSETUP_INPUT_ACCESS_ONCHIP_ZREPLICATE:
+         break;
+      default:
+         return false;
+      }
+
+      const bool onchip =
+         access != PVR_RENDERPASS_HWSETUP_INPUT_ACCESS_OFFCHIP;
+      if (onchip && hw->input_access[i].on_chip_rt >= hw->setup.num_render_targets)
+         return false;
+
+      pvr_key_u32(key, pass->attachments[a].vk_format);
+      pvr_key_u32(key, pass->attachments[a].aspects);
+      pvr_key_u32(key, subpass->input_attachments[i].aspect_mask);
+      pvr_key_u32(key, pass->attachments[a].sample_count);
+      pvr_key_u32(key, access);
+      pvr_key_u32(key, onchip ? hw->input_access[i].on_chip_rt : 0);
    }
-   /* Shader lowering uses the hardware output and on-chip input locations. */
+
+   if (hw->z_replicate < -1 ||
+       (hw->z_replicate >= 0 &&
+        (uint32_t)hw->z_replicate >= hw->setup.num_render_targets))
+      return false;
+   pvr_key_u32(key, (uint32_t)hw->z_replicate);
+
+   if (hw->setup.num_render_targets > PVR_MAX_COLOR_ATTACHMENTS ||
+       hw->setup.num_tile_buffers > PVR_MAX_TILE_BUFFER_COUNT)
+      return false;
+
+   pvr_key_u32(key, hw->setup.num_render_targets);
+   pvr_key_u32(key, hw->setup.num_output_regs);
+   pvr_key_u32(key, hw->setup.num_tile_buffers);
+   pvr_key_u32(key, hw->setup.disable_source_pos_override);
+
    for (unsigned i = 0; i < hw->setup.num_render_targets; i++) {
       const struct usc_mrt_resource *r = &hw->setup.mrt_resources[i];
       const bool reg = r->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
-      pvr_pipeline_key_words(key, r->type, r->intermediate_size,
-                             reg ? r->reg.output_reg : r->mem.tile_buffer,
-                             reg ? r->reg.offset : r->mem.offset_dw);
+
+      if (!reg && r->type != USC_MRT_RESOURCE_TYPE_MEMORY)
+         return false;
+
+      pvr_key_u32(key, r->type);
+      pvr_key_u32(key, r->intermediate_size);
+      pvr_key_u32(key, reg ? r->reg.output_reg : r->mem.tile_buffer);
+      pvr_key_u32(key, reg ? r->reg.offset : r->mem.offset_dw);
    }
+
+   return true;
 }
 
-static void
+static bool
 pvr_pipeline_key_vertex_input(struct pvr_pipeline_key *key,
+                              struct pvr_device *device,
                               const VkPipelineVertexInputStateCreateInfo *info,
                               const struct vk_vertex_input_state *vi)
 {
+   const struct vk_properties *limits = &device->pdevice->vk.properties;
    const unsigned bindings = info ? info->vertexBindingDescriptionCount : 0;
    const unsigned attribs = info ? info->vertexAttributeDescriptionCount : 0;
+
+   if (bindings > limits->maxVertexInputBindings ||
+       attribs > limits->maxVertexInputAttributes)
+      return false;
+   if ((bindings && !info->pVertexBindingDescriptions) ||
+       (attribs && !info->pVertexAttributeDescriptions))
+      return false;
+
    pvr_pipeline_key_words(key, bindings, attribs, vi != NULL);
 
    /* Vertex DMA setup reads the raw descriptions as well as normalized state. */
@@ -3137,9 +3399,14 @@ pvr_pipeline_key_vertex_input(struct pvr_pipeline_key *key,
       pvr_pipeline_key_words(key, a->location, a->binding, a->format, a->offset);
    }
    if (!vi)
-      return;
+      return true;
 
-   pvr_pipeline_key_words(key, vi->bindings_valid, vi->attributes_valid);
+   static_assert(sizeof(vi->bindings_valid) == sizeof(uint32_t),
+                 "vertex binding mask is not one u32");
+   static_assert(sizeof(vi->attributes_valid) == sizeof(uint32_t),
+                 "vertex attribute mask is not one u32");
+   pvr_key_u32(key, vi->bindings_valid);
+   pvr_key_u32(key, vi->attributes_valid);
    u_foreach_bit(i, vi->bindings_valid) {
       const struct vk_vertex_binding_state *b = &vi->bindings[i];
       pvr_pipeline_key_words(key, b->stride, b->input_rate, b->divisor);
@@ -3148,19 +3415,26 @@ pvr_pipeline_key_vertex_input(struct pvr_pipeline_key *key,
       const struct vk_vertex_attribute_state *a = &vi->attributes[i];
       pvr_pipeline_key_words(key, a->binding, a->format, a->offset);
    }
+
+   return true;
 }
 
-static void
+static bool
 pvr_pipeline_key_blend(struct pvr_pipeline_key *key,
                        const struct vk_color_blend_state *cb)
 {
-   pvr_pipeline_key_words(key, cb != NULL);
+   pvr_key_u32(key, cb != NULL);
    if (!cb)
-      return;
+      return true;
 
-   pvr_pipeline_key_words(key, cb->logic_op_enable, cb->logic_op, cb->attachment_count,
-                          cb->color_write_enables, fui(cb->blend_constants[0]),
-                          fui(cb->blend_constants[1]), fui(cb->blend_constants[2]),
+   if (cb->attachment_count > MESA_VK_MAX_COLOR_ATTACHMENTS)
+      return false;
+
+   pvr_pipeline_key_words(key, cb->logic_op_enable, cb->logic_op,
+                          cb->attachment_count, cb->color_write_enables,
+                          fui(cb->blend_constants[0]),
+                          fui(cb->blend_constants[1]),
+                          fui(cb->blend_constants[2]),
                           fui(cb->blend_constants[3]));
    for (unsigned i = 0; i < cb->attachment_count; i++) {
       const struct vk_color_blend_attachment_state *a = &cb->attachments[i];
@@ -3171,42 +3445,165 @@ pvr_pipeline_key_blend(struct pvr_pipeline_key *key,
                              a->src_premultiplied, a->dst_premultiplied,
                              a->blend_overlap, a->clamp_results);
    }
+
+   return true;
 }
 
-static void
-pvr_graphics_pipeline_cache_key(const VkGraphicsPipelineCreateInfo *info,
+/* Nested extension chains are only admitted where the normalized state above
+ * already carries their whole effect.
+ */
+static bool
+pvr_pipeline_key_nested_pnext(const VkGraphicsPipelineCreateInfo *info)
+{
+   const VkBaseInStructure *chains[] = {
+      (const VkBaseInStructure *)info->pInputAssemblyState,
+      (const VkBaseInStructure *)info->pTessellationState,
+      (const VkBaseInStructure *)info->pViewportState,
+      (const VkBaseInStructure *)info->pRasterizationState,
+      (const VkBaseInStructure *)info->pDepthStencilState,
+      (const VkBaseInStructure *)info->pDynamicState,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chains); i++) {
+      if (chains[i] && chains[i]->pNext)
+         return false;
+   }
+
+   for (const VkBaseInStructure *ext = info->pVertexInputState->pNext;
+        ext; ext = ext->pNext) {
+      if (ext->sType !=
+          VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR)
+         return false;
+   }
+
+   if (info->pMultisampleState) {
+      for (const VkBaseInStructure *ext = info->pMultisampleState->pNext;
+           ext; ext = ext->pNext) {
+         if (ext->sType !=
+             VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT)
+            return false;
+         if (((const VkPipelineSampleLocationsStateCreateInfoEXT *)ext)
+                ->sampleLocationsEnable)
+            return false;
+      }
+   }
+
+   if (info->pColorBlendState) {
+      for (const VkBaseInStructure *ext = info->pColorBlendState->pNext;
+           ext; ext = ext->pNext) {
+         if (ext->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT &&
+             ext->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+pvr_pipeline_key_graphics(struct pvr_pipeline_key *key,
+                          struct pvr_device *device,
+                          const VkGraphicsPipelineCreateInfo *info,
+                          const struct vk_graphics_pipeline_state *state)
+{
+   const struct vk_multisample_state zero_ms = { 0 };
+   const struct vk_multisample_state *ms = state->ms ? state->ms : &zero_ms;
+   uint32_t dynamic_count = 0;
+
+   /* Custom sample locations are a grid of coordinates the key does not
+    * normalize in this version.
+    */
+   if (ms->sample_locations_enable)
+      return false;
+
+   pvr_key_u32(key, state->ms != NULL);
+   pvr_key_u32(key, ms->rasterization_samples);
+   pvr_key_u32(key, ms->sample_shading_enable);
+   pvr_key_u32(key, ms->sample_mask);
+   pvr_key_u32(key, ms->alpha_to_coverage_enable);
+   pvr_key_u32(key, ms->alpha_to_one_enable);
+   pvr_key_u32(key, ms->sample_locations_enable);
+   pvr_key_u32(key, state->rs->depth_clamp_enable);
+   pvr_key_u32(key, state->rs->rasterizer_discard_enable);
+   pvr_key_u32(key, fui(ms->min_sample_shading));
+
+   for (unsigned i = 0; i < MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX; i++)
+      dynamic_count += BITSET_TEST(state->dynamic, i) ? 1 : 0;
+   pvr_key_u32(key, dynamic_count);
+   for (unsigned i = 0; i < MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX; i++) {
+      if (BITSET_TEST(state->dynamic, i))
+         pvr_key_u32(key, i);
+   }
+
+   if (!pvr_pipeline_key_vertex_input(key, device, info->pVertexInputState,
+                                     state->vi))
+      return false;
+   if (!pvr_pipeline_key_render_target(key, device, info, state))
+      return false;
+   if (!pvr_pipeline_key_blend(key, state->cb))
+      return false;
+
+   return true;
+}
+
+bool
+pvr_graphics_pipeline_cache_key(struct pvr_device *device,
+                                const VkGraphicsPipelineCreateInfo *info,
                                 VkPipelineCreateFlags2KHR pipeline_flags,
                                 const struct vk_graphics_pipeline_state *state,
                                 bool tex_fastpath,
+                                const struct vk_pipeline_layout *layout,
                                 blake3_hash *key_out)
 {
    struct pvr_pipeline_key key;
-   blake3_hash stages[2] = { 0 };
-   uint32_t stage_mask = 0;
-   pipeline_flags = pvr_pipeline_cache_compile_flags(pipeline_flags);
+   const VkPipelineShaderStageCreateInfo *vs = NULL, *fs = NULL;
+
+   if (!state->rp || !state->mv || !state->rs || !info->pVertexInputState)
+      return false;
+   if (!pvr_pipeline_key_flags_supported(pipeline_flags))
+      return false;
+   if (!pvr_pipeline_key_pnext_supported(info->pNext, info->renderPass == NULL))
+      return false;
+   if (info->basePipelineHandle != VK_NULL_HANDLE ||
+       info->basePipelineIndex != -1)
+      return false;
+
+   /* Monolithic VS+FS only, in canonical CS/VS/FS order. */
    for (unsigned i = 0; i < info->stageCount; i++) {
       const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
-      if (!(stage->stage & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)))
-         continue;
-      stage_mask |= stage->stage;
-      vk_pipeline_hash_shader_stage(pipeline_flags, stage, NULL,
-                                    stages[stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT]);
-   }
 
-   const struct vk_multisample_state zero_ms = { 0 };
-   const struct vk_multisample_state *ms = state->ms ? state->ms : &zero_ms;
-   pvr_pipeline_key_begin(&key, PVR_CACHE_GFX, info->layout, pipeline_flags,
-                          tex_fastpath, stage_mask);
-   pvr_pipeline_key_append(&key, stages, sizeof(stages));
-   pvr_pipeline_key_words(&key, ms->rasterization_samples, ms->sample_shading_enable,
-                          ms->sample_mask, ms->alpha_to_coverage_enable,
-                          ms->alpha_to_one_enable, ms->sample_locations_enable,
-                          state->rs && state->rs->depth_clamp_enable);
-   pvr_pipeline_key_append(&key, state->dynamic, sizeof(state->dynamic));
-   pvr_pipeline_key_vertex_input(&key, info->pVertexInputState, state->vi);
-   pvr_pipeline_key_render_target(&key, info, state);
-   pvr_pipeline_key_blend(&key, state->cb);
-   pvr_pipeline_key_finish(&key, key_out);
+      if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT) {
+         if (vs)
+            return false;
+         vs = stage;
+      } else if (stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+         if (fs)
+            return false;
+         fs = stage;
+      } else {
+         return false;
+      }
+   }
+   if (!vs || !fs)
+      return false;
+
+   if (!pvr_pipeline_key_nested_pnext(info))
+      return false;
+
+   pipeline_flags = pvr_pipeline_cache_compile_flags(pipeline_flags);
+
+   if (!pvr_pipeline_key_begin(&key, device, PVR_CACHE_GFX, pipeline_flags,
+                               vs->stage | fs->stage, tex_fastpath) ||
+       !pvr_pipeline_layout_key(&key, device, layout) ||
+       !pvr_pipeline_key_stage(&key, pipeline_flags, vs) ||
+       !pvr_pipeline_key_stage(&key, pipeline_flags, fs) ||
+       !pvr_pipeline_key_graphics(&key, device, info, state))
+      return false;
+
+   pvr_key_finish(&key, key_out);
+   return true;
 }
 
 static const unsigned pvr_native_fs_dref[PVR_NATIVE_FS_COUNT] = {
@@ -3792,7 +4189,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    /* TODO: Implement spilling with the above. */
 
    if (cacheable)
-      pvr_pipeline_cache_insert(device, cache, cache_key, layout, PVR_CACHE_GFX,
+      pvr_pipeline_cache_insert(device, cache, cache_key, PVR_CACHE_GFX,
                                  stages, *fs ? &fs_info : NULL, native);
 
 cleanup:
@@ -3978,17 +4375,18 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    cacheable =
       cache != NULL &&
       !pvr_pipeline_create_captures_internal(gfx_pipeline->base
-                                                .pipeline_flags);
+                                                .pipeline_flags) &&
+      pvr_graphics_pipeline_cache_key(device,
+                                      pCreateInfo,
+                                      gfx_pipeline->base.pipeline_flags,
+                                      &state,
+                                      device->tex_fastpath,
+                                      gfx_pipeline->base.layout,
+                                      &cache_key);
 
    entry = NULL;
-   if (cacheable) {
-      pvr_graphics_pipeline_cache_key(pCreateInfo,
-                                       gfx_pipeline->base.pipeline_flags,
-                                       &state,
-                                       device->tex_fastpath,
-                                       &cache_key);
+   if (cacheable)
       entry = pvr_pipeline_cache_lookup(device, cache, &cache_key, PVR_CACHE_GFX);
-   }
    if (entry) {
       result = pvr_graphics_pipeline_apply_cache_entry(device,
                                                        pCreateInfo,

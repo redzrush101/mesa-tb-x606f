@@ -80,7 +80,29 @@ binding_has_combined_image_samplers(const VkDescriptorSetLayoutBinding *binding)
    return binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 
-static unsigned pvr_descriptor_size(VkDescriptorType type)
+bool pvr_descriptor_type_supported(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+unsigned pvr_descriptor_size(VkDescriptorType type)
 {
    switch (type) {
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -110,6 +132,18 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
                 vk_DescriptorType_to_str(type));
       UNREACHABLE("");
    }
+}
+
+static bool
+layout_pnext_is_cache_key_supported(const VkDescriptorSetLayoutCreateInfo *info)
+{
+   for (const VkBaseInStructure *ext = info->pNext; ext; ext = ext->pNext) {
+      if (ext->sType !=
+          VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO)
+         return false;
+   }
+
+   return true;
 }
 
 VkResult pvr_CreateDescriptorSetLayout(
@@ -161,6 +195,8 @@ VkResult pvr_CreateDescriptorSetLayout(
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto err_free_bindings;
    }
+
+   layout->cache_key_supported = layout_pnext_is_cache_key_supported(pCreateInfo);
 
    layout->flags = pCreateInfo->flags;
 

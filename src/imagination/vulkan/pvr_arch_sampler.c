@@ -55,6 +55,41 @@ pvr_sampler_get_hw_addr_mode_from_vk(VkSamplerAddressMode addr_mode)
    }
 }
 
+static bool
+pvr_sampler_cache_key_supported(const VkSamplerCreateInfo *info)
+{
+   if (info->flags & ~VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT)
+      return false;
+
+   if (vk_border_color_is_custom(info->borderColor))
+      return false;
+
+   for (const VkBaseInStructure *ext = info->pNext; ext; ext = ext->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO:
+      case VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO:
+         break;
+      default:
+         return false;
+      }
+   }
+
+   const VkSamplerReductionModeCreateInfo *reduction =
+      vk_find_struct_const(info->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO);
+   if (reduction) {
+      switch (reduction->reductionMode) {
+      case VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE:
+      case VK_SAMPLER_REDUCTION_MODE_MIN:
+      case VK_SAMPLER_REDUCTION_MODE_MAX:
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
 VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
                                      const VkSamplerCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -329,6 +364,8 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.min_words[0], &word0);
    memcpy(&sampler->descriptor.min_words[1], &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
+
+   sampler->cache_key_supported = pvr_sampler_cache_key_supported(pCreateInfo);
 
    *pSampler = pvr_sampler_to_handle(sampler);
 
