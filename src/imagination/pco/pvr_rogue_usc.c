@@ -225,6 +225,14 @@ bool pvr_rogue_uscgen_background_load_multi(
          .nncoords = true,
          .coords = coords,
       };
+      if (rts[i].is_3d) {
+         nir_def *z = nir_load_preamble(&b, 1, 32,
+                                        .base = 28 * i + 4 +
+                                                PCO_IMAGE_META_Z_SLICE);
+         params.sampler_dim = GLSL_SAMPLER_DIM_3D;
+         params.coords = nir_vec3(&b, nir_channel(&b, coords, 0),
+                                  nir_channel(&b, coords, 1), z);
+      }
       /* Multisampled attachments need each covered sample's own stored
        * value. The kick runs at full sample rate, so the sample ID is the
        * current sample and the TPU selects that plane through the lookup

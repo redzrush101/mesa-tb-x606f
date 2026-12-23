@@ -574,18 +574,19 @@ powervr_attachment_init(struct powervr_attachment *att,
    if (res->layout.twiddled) {
       att->phys_width = res->layout.level[surf->level].width;
       att->phys_height = res->layout.level[surf->level].height;
+      if (res->layout.volume)
+         att->phys_depth = res->layout.level[surf->level].depth;
    } else {
       att->phys_width = att->width;
       att->phys_height = att->height;
    }
    /* dev_addr already includes any intra-page offset the kernel placed in
-    * the VMA; the layout offset starts at zero within the BO, so add only
-    * the level and layer offsets, never the imported handle offset again.
+    * the VMA. For a 3D mip the PBE selects Z, not an array byte offset.
     */
-   att->addr = PVR_DEV_ADDR_OFFSET(res->dev_addr,
-                                   res->layout.level[surf->level].offset +
-                                      (uint64_t)surf->first_layer *
-                                         res->layout.layer_stride);
+   uint64_t offset = res->layout.level[surf->level].offset;
+   if (!res->layout.volume)
+      offset += (uint64_t)surf->first_layer * res->layout.layer_stride;
+   att->addr = PVR_DEV_ADDR_OFFSET(res->dev_addr, offset);
    att->is_x8 = util_format_has_alpha(surf->format) &&
                 util_format_get_component_bits(surf->format,
                                               UTIL_FORMAT_COLORSPACE_RGB,

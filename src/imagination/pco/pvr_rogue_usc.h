@@ -55,6 +55,7 @@ struct pvr_rogue_bg_load_rt {
    enum pipe_format format;
    unsigned reg;
    unsigned dwords;
+   bool is_3d;
 };
 
 /* Background load program for a sparse set of render targets. Each densely

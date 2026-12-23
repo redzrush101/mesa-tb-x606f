@@ -848,7 +848,7 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
       .stride = att->pitch / util_format_get_blocksize(att->format),
       .width = att->phys_width,
       .height = att->phys_height,
-      .depth = 1,
+      .depth = MAX2(att->phys_depth, 1),
       .swizzle = {
          desc->swizzle[0],
          desc->swizzle[1],
@@ -857,8 +857,10 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
       },
       .pbe_packmode = powervr_format_pbe_packmode(format),
       .source_format = powervr_pbe_source_format(format),
-      .mem_layout = att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
-                                 : PVR_ROGUE_MEMLAYOUT_LINEAR,
+      .mem_layout = att->phys_depth
+                       ? PVR_ROGUE_MEMLAYOUT_3DTWIDDLED
+                       : att->twiddled ? PVR_ROGUE_MEMLAYOUT_TWIDDLED
+                                       : PVR_ROGUE_MEMLAYOUT_LINEAR,
       .down_scale = 0,
       .nr_components = util_format_get_nr_components(att->format),
       .is_normalized = !util_format_is_pure_integer(att->format),
@@ -872,7 +874,7 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
       .min_y_clip = 0,
       .max_y_clip = MAX2(base->height, 1) - 1,
       .source_start = PVR_ROGUE_PBE_STARTPOS_BIT0,
-      .slice = 0,
+      .slice = att->phys_depth ? att->first_layer : 0,
       .mrt_index = mrt_index,
       .z_only_render = false,
    };
@@ -921,6 +923,7 @@ powervr_bg_load_plan(const struct powervr_attachment *atts,
             .format = powervr_fs_output_format(att->format),
             .reg = reg,
             .dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1),
+            .is_3d = att->phys_depth != 0,
          };
          count++;
       }
@@ -1039,8 +1042,15 @@ powervr_batch_setup_background(struct powervr_batch *batch,
                return false;
          }
 
-         /* Select the attached layer by adjusting the base address. */
-         if (att->first_layer) {
+         /* Sample cube attachments as ordinary 2D faces, even face zero. */
+         if (texture->target == PIPE_TEXTURE_CUBE ||
+             texture->target == PIPE_TEXTURE_CUBE_ARRAY)
+            memcpy(view.words, view.face_words, sizeof(view.words));
+
+         /* Keep the mip-chain base for a 3D sample; select Z in the USC. */
+         if (att->phys_depth) {
+            view.meta[PCO_IMAGE_META_Z_SLICE] = fui((float)att->first_layer);
+         } else if (att->first_layer) {
             const uint64_t layer_offset =
                (uint64_t)att->first_layer * att->layer_size;
             uint32_t w1[2];
@@ -1077,11 +1087,12 @@ powervr_batch_setup_background(struct powervr_batch *batch,
          cacheable = true;
          format = powervr_fs_output_format(rts[0].format);
          dwords = rts[0].dwords;
-         /* Bit 63 is clear for load programs; bit 31 marks the multisample
-          * variant, the format and output width fill the rest.
+         /* Bit 63 is clear for load programs. Bits 31 and 30 mark the
+          * multisample and 3D variants; Z is not part of the key.
           */
          key = ((uint64_t)format << 32) |
-               (msaa ? BITFIELD_BIT(31) : 0) | dwords;
+               (msaa ? BITFIELD_BIT(31) : 0) |
+               (rts[0].is_3d ? BITFIELD_BIT(30) : 0) | dwords;
       }
    } else {
       struct powervr_pool_alloc color_alloc;

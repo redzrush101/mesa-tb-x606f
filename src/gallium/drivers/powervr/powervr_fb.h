@@ -78,6 +78,7 @@ struct powervr_attachment {
    /* Physical extent of the allocated mip level (twiddle/PBE addressing). */
    uint32_t phys_width;
    uint32_t phys_height;
+   uint32_t phys_depth; /* Nonzero for a 3D-twiddled mip. */
 
    /* Byte size of one layer, used by the ZLS load/store strides. */
    uint64_t layer_size;
