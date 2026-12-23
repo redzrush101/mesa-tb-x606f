@@ -1800,16 +1800,20 @@ powervr_batch_submit(struct powervr_batch *batch)
           nr_pbe * ROGUE_NUM_PBESTATE_REG_WORDS * sizeof(uint64_t));
 
    const uint32_t initial_load = batch->has_clear ? 0 : batch->rt_load_mask;
-   const bool mrt_restore = fb->nr_present > 1 &&
+   /* A color defined by an initial background clear can also contain
+    * fragments by the time it is spilled. A resume must load that color,
+    * not replay the clear. Pure background clears cannot exhaust the PB.
+    */
+   const bool pr_restore = batch->has_draws &&
       (batch->rt_store_mask & ~initial_load);
-   if (batch->has_clear || initial_load || mrt_restore) {
+   if (batch->has_clear || initial_load || pr_restore) {
       if (!powervr_batch_setup_background(batch, initial_load, frag.bgnd_words))
          return false;
 
       frag.enable_bg_tag = true;
       frag.process_empty_tiles = !clipped;
    }
-   if (mrt_restore) {
+   if (pr_restore) {
       if (!powervr_batch_setup_background(batch, batch->rt_store_mask,
                                           frag.pr_bgnd_words))
          return false;
