@@ -194,6 +194,7 @@ static void
 test_submit_ownership(struct powervr_screen *screen)
 {
    struct powervr_context ctx = { .screen = screen };
+   list_inithead(&ctx.submitted);
    const struct pvr_drm_render_submit render = { 0 };
    const struct pvr_drm_stream stream = { 0 };
    const struct pvr_drm_syncs syncs = { 0 };
@@ -256,6 +257,22 @@ test_submit_ownership(struct powervr_screen *screen)
    CHECK(!powervr_context_flush_recording(&ctx));
    CHECK(batch_destroys == destroys + 1);
    ctx.unproven = NULL;
+   __real_powervr_batch_destroy(recording);
+
+   /* Retry after the definite reject: an accepted submission is not
+    * destroyed by the flush, so the rejected batch was released exactly
+    * once and the retried one is still owned.
+    */
+   recording = CALLOC_STRUCT(powervr_batch);
+   CHECK(recording);
+   recording->ctx = &ctx;
+   recording->vis_slot = UINT32_MAX;
+   recording->has_draws = true;
+   powervr_batch_refs_init(recording);
+   ctx.recording = recording;
+   mock_submit_ok = true;
+   CHECK(powervr_context_flush_recording(&ctx));
+   CHECK(batch_destroys == destroys + 1);
    __real_powervr_batch_destroy(recording);
 }
 
@@ -559,6 +576,40 @@ test_completion(struct powervr_screen *screen)
    CHECK(!live_handles);
 }
 
+static void
+check_pending_wait_recovery(struct powervr_screen *screen)
+{
+   struct powervr_context producer = { .screen = screen };
+   struct powervr_context consumer = { .screen = screen, .base.screen = &screen->base };
+   list_inithead(&consumer.submitted);
+
+   consumer.pending_waits[0] = powervr_fence_create(&producer, false);
+   CHECK(consumer.pending_waits[0]);
+   consumer.num_pending_waits = 1;
+   struct pipe_fence_handle *fence = NULL;
+
+   /* A transient observation error aborts the flush without faking a
+    * completion or destroying the producer dependency.
+    */
+   wait_ret = -EINVAL;
+   CHECK(!powervr_context_flush(&consumer, &fence, 0) && !fence);
+   CHECK(consumer.num_pending_waits == 1 && live_handles == 1);
+   CHECK(powervr_context_reset_status(&consumer) == PIPE_NO_RESET);
+   CHECK(!powervr_context_flush_recording(&consumer));
+   CHECK(!powervr_batch_ensure(&consumer) && !consumer.recording);
+   CHECK(consumer.num_pending_waits == 1 && live_handles == 1);
+
+   wait_ret = 0;
+   CHECK(powervr_context_flush_recording(&consumer));
+   CHECK(!consumer.num_pending_waits && !live_handles);
+   accept_mock_batch(&consumer);
+   CHECK(powervr_context_flush(&consumer, &fence, 0) && fence);
+   CHECK(powervr_context_wait_idle(&consumer, POWERVR_WAIT_IDLE));
+   screen->base.fence_reference(&screen->base, &fence, NULL);
+   screen->base.fence_reference(&screen->base, &consumer.last_submit, NULL);
+   CHECK(!live_handles);
+}
+
 /* The overlap pilot may only exempt geometry from the newest final when the
  * previous batch is a disjoint, safe render. The PR/final FIFO flags and the
  * writer publication are untouched; only the wait list changes.
@@ -707,6 +758,7 @@ int main(void)
    CHECK(mock_fd >= 0 && powervr_sync_init(&screen));
    powervr_fence_screen_init(&screen.base);
    test_completion(&screen);
+   check_pending_wait_recovery(&screen);
    test_geom_overlap_waits(&screen);
    test_submit_ownership(&screen);
    ctx.screen = &screen;

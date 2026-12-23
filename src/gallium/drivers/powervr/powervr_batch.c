@@ -687,7 +687,11 @@ void powervr_batch_destroy(struct powervr_batch *batch)
 
 bool powervr_batch_ensure(struct powervr_context *ctx)
 {
-   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+   /* Don't start a batch that might be stranded across a void framebuffer
+    * rebind while a previously failed pending wait is still gating submit.
+    */
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET ||
+       !powervr_context_retry_pending_waits(ctx))
       return false;
    if (ctx->recording)
       return true;

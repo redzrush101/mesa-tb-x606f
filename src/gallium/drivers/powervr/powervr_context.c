@@ -121,8 +121,15 @@ powervr_context_drain_pending_waits(struct powervr_context *ctx)
           * while its point is still incomplete.
           */
          mesa_loge("powervr: cross-context wait failed; keeping the "
-                   "dependency");
-         powervr_context_mark_sync_failed(ctx);
+                   "dependency and gating submit");
+         /* A map can drain waits while a non-conflicting batch is still
+          * recording. Keep that case fail-closed: a later void FBO
+          * rebind might otherwise preserve that batch across attachments.
+          */
+         if (ctx->recording)
+            powervr_context_mark_sync_failed(ctx);
+         else
+            ctx->retry_pending_wait = true;
          return false;
       }
 
@@ -132,13 +139,21 @@ powervr_context_drain_pending_waits(struct powervr_context *ctx)
       ctx->num_pending_waits--;
    }
 
+   ctx->retry_pending_wait = false;
    return true;
+}
+
+bool
+powervr_context_retry_pending_waits(struct powervr_context *ctx)
+{
+   return !ctx->retry_pending_wait || powervr_context_drain_pending_waits(ctx);
 }
 
 bool
 powervr_context_flush_recording(struct powervr_context *ctx)
 {
-   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+   if (powervr_context_reset_status(ctx) != PIPE_NO_RESET ||
+       !powervr_context_retry_pending_waits(ctx))
       return false;
 
    struct powervr_batch *batch = ctx->recording;

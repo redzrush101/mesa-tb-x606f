@@ -92,6 +92,7 @@ struct powervr_context {
     */
    struct pipe_fence_handle *pending_waits[POWERVR_MAX_PENDING_WAITS];
    unsigned num_pending_waits;
+   bool retry_pending_wait;
 
    struct powervr_timeline *timeline;
 
@@ -186,7 +187,9 @@ bool powervr_context_flush(struct powervr_context *ctx,
                            struct pipe_fence_handle **fence,
                            unsigned flags);
 
-/* Internal flush for CDM: cut recording without draining unused server waits. */
+/* No-op unless an earlier CPU drain failed before any recording began. */
+bool powervr_context_retry_pending_waits(struct powervr_context *ctx);
+/* Internal flush for CDM: cut recording, preserving normal queued GPU waits. */
 bool powervr_context_flush_recording(struct powervr_context *ctx);
 unsigned powervr_context_submit_waits(const struct powervr_context *ctx,
                                       const struct powervr_batch *render,
