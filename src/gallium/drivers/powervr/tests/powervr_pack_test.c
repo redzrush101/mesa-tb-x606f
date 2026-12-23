@@ -1732,8 +1732,10 @@ test_blit_zs(void)
          CHECK(s.layout.total_size <= sizeof(src) && d.layout.total_size <= sizeof(dst));
          const int dst_width = mip ? 2 : width;
          struct pipe_blit_info info = {
-            .src = { &s.base, mip, {width, height, mip, -width, -height, 1}, formats[f] },
-            .dst = { &d.base, mip, {0, 0, mip, dst_width, height, 1}, formats[f] },
+            .src = { &s.base, mip, { .x = width, .y = height, .z = mip,
+                     .width = -width, .height = -height, .depth = 1 }, formats[f] },
+            .dst = { &d.base, mip, { .z = mip, .width = dst_width,
+                     .height = height, .depth = 1 }, formats[f] },
             .scissor_enable = true, .scissor = {1, 1, width + 1, height + 1},
          };
          /* Distinct bytes for sample zero and all other samples/padding.

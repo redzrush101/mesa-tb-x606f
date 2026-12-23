@@ -1241,7 +1241,10 @@ powervr_blit_clip(const struct pipe_blit_info *info, struct pipe_box *dst)
    if (x1 <= x0 || y1 <= y0)
       return false;
 
-   *dst = (struct pipe_box){x0, y0, box->z, x1 - x0, y1 - y0, box->depth};
+   *dst = (struct pipe_box){
+      .x = x0, .y = y0, .z = box->z,
+      .width = x1 - x0, .height = y1 - y0, .depth = box->depth,
+   };
    return true;
 }
 
@@ -1309,7 +1312,7 @@ bool
 powervr_blit_cpu_copy(const struct pipe_blit_info *info,
                       uint8_t *dst_map, const uint8_t *src_map)
 {
-   const struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
    const struct powervr_layout *sl = &powervr_resource(src)->layout;
    const struct powervr_layout *dl = &powervr_resource(dst)->layout;
    const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
