@@ -188,6 +188,39 @@ struct powervr_batch {
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx);
 void powervr_batch_destroy(struct powervr_batch *batch);
 
+enum powervr_submit_engine {
+   POWERVR_SUBMIT_RENDER,
+   POWERVR_SUBMIT_CDM,
+};
+
+/* Exactly one engine payload: a complete render submit record, or the CDM's
+ * single stream and syncs.
+ */
+struct powervr_submit_payload {
+   enum powervr_submit_engine engine;
+   const struct pvr_drm_render_submit *render;
+   const struct pvr_drm_stream *cdm;
+   const struct pvr_drm_syncs *cdm_syncs;
+};
+
+enum powervr_submit_result {
+   POWERVR_SUBMIT_ACCEPTED,
+   /* Definite reject: nothing was submitted and the batch is unchanged. */
+   POWERVR_SUBMIT_REJECTED,
+   /* ioctl outcome unknown: the batch was quarantined and must be retained. */
+   POWERVR_SUBMIT_UNCERTAIN,
+};
+
+/* Issue one already-built submission under the writer lock and settle its
+ * ownership: acceptance inserts the writer, a definite reject destroys only
+ * the unpublished writer, an uncertain ioctl quarantines the batch.
+ */
+enum powervr_submit_result
+powervr_submit_batch(struct powervr_context *ctx,
+                     struct powervr_batch *batch,
+                     struct powervr_writer_record *writer,
+                     const struct powervr_submit_payload *payload);
+
 /* Keep a long-lived pool allocation alive until the batch completes. Arena
  * spans are owned by batch->arena and must never be added here.
  */

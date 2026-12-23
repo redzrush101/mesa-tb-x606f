@@ -1494,23 +1494,18 @@ powervr_launch_grid(struct pipe_context *pctx,
     * return before completion (its private scratch is batch-owned).
     */
    const bool async = screen->async_cdm && ctx->timeline && !writer;
-   simple_mtx_lock(&screen->writer_lock);
-   bool uncertain = false;
-   const int ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
-      pvr_drm_submit_once(compute->ctx, &stream, &syncs, &uncertain);
-   if (ret) {
-      if (uncertain)
-         powervr_context_quarantine(ctx, batch);
-      simple_mtx_unlock(&screen->writer_lock);
-      powervr_writer_record_destroy(screen, writer);
-      mesa_loge("powervr: compute submit failed (%d), unproven=%d", ret, uncertain);
-      if (uncertain)
-         batch = NULL;
+   const struct powervr_submit_payload payload = {
+      .engine = POWERVR_SUBMIT_CDM,
+      .cdm = &stream,
+      .cdm_syncs = &syncs,
+   };
+
+   if (powervr_submit_batch(ctx, batch, writer, &payload) !=
+       POWERVR_SUBMIT_ACCEPTED) {
+      /* Retained by quarantine or consumed by a definite reject. */
+      batch = NULL;
       goto err_cs_pds;
    }
-   if (writer)
-      powervr_writer_record_insert(screen, writer);
-   simple_mtx_unlock(&screen->writer_lock);
 
    ctx->barrier_needs_wait = true;
    powervr_context_accept(ctx, batch);

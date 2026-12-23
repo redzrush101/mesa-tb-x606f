@@ -1596,6 +1596,42 @@ powervr_batch_overlap_safe(const struct powervr_batch *batch)
    return true;
 }
 
+enum powervr_submit_result
+powervr_submit_batch(struct powervr_context *ctx,
+                     struct powervr_batch *batch,
+                     struct powervr_writer_record *writer,
+                     const struct powervr_submit_payload *payload)
+{
+   struct powervr_screen *screen = ctx->screen;
+   struct pvr_drm_ctx *drm_ctx = payload->engine == POWERVR_SUBMIT_RENDER
+                                    ? ctx->job.ctx
+                                    : ctx->compute.ctx;
+   bool uncertain = false;
+   int ret;
+
+   simple_mtx_lock(&screen->writer_lock);
+   ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
+      payload->engine == POWERVR_SUBMIT_RENDER
+         ? pvr_drm_render_submit_once(drm_ctx, payload->render, &uncertain)
+         : pvr_drm_submit_once(drm_ctx, payload->cdm, payload->cdm_syncs,
+                               &uncertain);
+   if (ret) {
+      if (uncertain)
+         powervr_context_quarantine(ctx, batch);
+      simple_mtx_unlock(&screen->writer_lock);
+      powervr_writer_record_destroy(screen, writer);
+      mesa_loge("powervr: %s submit failed (%d), unproven=%d",
+                payload->engine == POWERVR_SUBMIT_RENDER ? "render" : "compute",
+                ret, uncertain);
+      return uncertain ? POWERVR_SUBMIT_UNCERTAIN : POWERVR_SUBMIT_REJECTED;
+   }
+   if (writer)
+      powervr_writer_record_insert(screen, writer);
+   simple_mtx_unlock(&screen->writer_lock);
+
+   return POWERVR_SUBMIT_ACCEPTED;
+}
+
 bool
 powervr_batch_submit(struct powervr_batch *batch)
 {
@@ -1986,22 +2022,23 @@ powervr_batch_submit(struct powervr_batch *batch)
    submit.frag_syncs.signals = &completion->point;
    submit.frag_syncs.signal_count = 1;
 
-   /* Serialize acceptance with the writer snapshot used by dma-buf export. */
-   simple_mtx_lock(&screen->writer_lock);
-   bool uncertain = false;
-   const int ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
-      pvr_drm_render_submit_once(ctx->job.ctx, &submit, &uncertain);
-   if (ret) {
-      if (uncertain)
-         powervr_context_quarantine(ctx, batch);
-      simple_mtx_unlock(&screen->writer_lock);
-      powervr_writer_record_destroy(screen, writer);
-      mesa_loge("powervr: render submit failed (%d), unproven=%d", ret, uncertain);
+   const struct powervr_submit_payload payload = {
+      .engine = POWERVR_SUBMIT_RENDER,
+      .render = &submit,
+   };
+
+   switch (powervr_submit_batch(ctx, batch, writer, &payload)) {
+   case POWERVR_SUBMIT_ACCEPTED:
+      break;
+   case POWERVR_SUBMIT_UNCERTAIN:
+      /* Quarantine retained the batch; the caller must not destroy it. */
+      return false;
+   case POWERVR_SUBMIT_REJECTED:
+   default:
+      /* A definite reject consumes the batch. */
+      powervr_batch_destroy(batch);
       return false;
    }
-   if (writer)
-      powervr_writer_record_insert(screen, writer);
-   simple_mtx_unlock(&screen->writer_lock);
 
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
 
