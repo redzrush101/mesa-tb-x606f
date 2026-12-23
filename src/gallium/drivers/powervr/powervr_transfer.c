@@ -1647,14 +1647,8 @@ powervr_flush_resource(struct pipe_context *pctx, struct pipe_resource *resource
       return;
    }
 
-   /* The buffer is about to be observed outside this process. Publish the
-    * accepted writer completions on its dma-buf; a failure is latched, never
-    * reported as a successful flush.
-    */
-   pvr_drm_bo_mark_shared(res->bo);
-
-   if (!powervr_publish_bo_writers(ctx->screen, res->bo)) {
-      mesa_loge("powervr: flush_resource could not publish the writers");
+   if (!powervr_share_bo(ctx->screen, res->bo)) {
+      mesa_loge("powervr: flush_resource could not publish buffer accesses");
       powervr_context_mark_sync_failed(ctx);
    }
 }

@@ -329,20 +329,12 @@ powervr_context_accept(struct powervr_context *ctx, struct powervr_batch *batch)
    for (unsigned i = 0; i < ctx->num_pending_waits; i++)
       pscreen->fence_reference(pscreen, &ctx->pending_waits[i], NULL);
    ctx->num_pending_waits = 0;
-
-   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
-      if (ref->write && pvr_drm_bo_is_shared(ref->bo) &&
-          !powervr_publish_bo_writers(ctx->screen, ref->bo)) {
-         mesa_loge("powervr: writer publication failed after accepted work");
-         powervr_context_mark_sync_failed(ctx);
-      }
-   }
 }
 
 void
 powervr_context_quarantine(struct powervr_context *ctx, struct powervr_batch *batch)
 {
-   /* Under writer_lock: no exporter can miss potentially accepted writers. */
+   /* Under writer_lock: no exporter can miss potentially accepted accesses. */
    ctx->unproven = batch;
    p_atomic_set(&ctx->screen->submit_unproven, 1);
    p_atomic_set(&ctx->screen->retain_on_teardown, 1);
@@ -393,7 +385,6 @@ powervr_context_wait_through(struct powervr_context *ctx,
          break;
    }
 
-   powervr_writer_records_prune(ctx->screen);
    return true;
 }
 
@@ -471,7 +462,13 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
          last = batch;
    }
 
-   return powervr_context_wait_through(ctx, last, dontblock, reason);
+   /* DMA_BUF_SYNC START can only see published fences. Cover an earlier
+    * accepted GPU access from another context which failed publication.
+    * As for DMA_BUF_SYNC itself, callers serialize new work against the
+    * lifetime of the CPU epoch.
+    */
+   return powervr_context_wait_through(ctx, last, dontblock, reason) &&
+          powervr_wait_unpublished(ctx->screen, bo, cpu_write, dontblock);
 }
 
 /* Destroy submitted batches whose completion fence is already signalled. A
@@ -481,7 +478,6 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
 void powervr_context_reap_completed(struct powervr_context *ctx)
 {
    unsigned budget = 8;
-   bool retired = false;
    list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted, link) {
       if (!budget--)
          break;
@@ -501,11 +497,7 @@ void powervr_context_reap_completed(struct powervr_context *ctx)
 
       list_del(&batch->link);
       powervr_batch_destroy(batch);
-      retired = true;
    }
-
-   if (retired)
-      powervr_writer_records_prune(ctx->screen);
 }
 
 bool powervr_context_wait_idle(struct powervr_context *ctx,

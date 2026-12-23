@@ -132,9 +132,13 @@ struct powervr_batch {
    /* Dedup state for resources/bos, indexed like their ordered arrays. */
    struct powervr_batch_ref_set resource_set;
    struct powervr_batch_ref_set bo_set;
+   bool bo_set_incomplete;
 
    struct pipe_fence_handle *fence;
    struct list_head link;
+   struct list_head access_link;
+   bool access_tracked;
+   bool unpublished;
 
    bool has_clear;
    bool has_draws;
@@ -222,14 +226,12 @@ enum powervr_submit_result {
    POWERVR_SUBMIT_UNCERTAIN,
 };
 
-/* Issue one already-built submission under the writer lock and settle its
- * ownership: acceptance inserts the writer, a definite reject destroys only
- * the unpublished writer, an uncertain ioctl quarantines the batch.
+/* Snapshot and publish shared BO accesses around the checked ioctl.
+ * An uncertain ioctl quarantines the batch.
  */
 enum powervr_submit_result
 powervr_submit_batch(struct powervr_context *ctx,
                      struct powervr_batch *batch,
-                     struct powervr_writer_record *writer,
                      const struct powervr_submit_payload *payload);
 
 /* Init/release the upload arenas, resource and BO reference lists. Shared with

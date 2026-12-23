@@ -1334,9 +1334,8 @@ powervr_launch_grid(struct pipe_context *pctx,
                                               compute->max_shared_regs, fw_stream);
    }
 
-   struct powervr_writer_record *writer;
    batch->fence = powervr_fence_create(ctx, false);
-   if (!batch->fence || !powervr_writer_record_create(screen, batch, &writer))
+   if (!batch->fence)
       goto err_batch;
 
    const struct powervr_fence *completion = (const struct powervr_fence *)batch->fence;
@@ -1363,7 +1362,7 @@ powervr_launch_grid(struct pipe_context *pctx,
    };
 
    const enum powervr_submit_result result =
-      powervr_submit_batch(ctx, batch, writer, &payload);
+      powervr_submit_batch(ctx, batch, &payload);
    if (result != POWERVR_SUBMIT_ACCEPTED) {
       if (result == POWERVR_SUBMIT_UNCERTAIN)
          batch = NULL; /* Quarantine owns the batch. */

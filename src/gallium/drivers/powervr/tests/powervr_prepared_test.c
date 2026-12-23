@@ -250,10 +250,10 @@ test_invalidate(struct powervr_screen *screen)
       .engine = POWERVR_SUBMIT_RENDER, .render = &render,
    };
    mock_submit_ret = -EIO;
-   CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payload) == POWERVR_SUBMIT_REJECTED);
+   CHECK(powervr_submit_batch(&ctx, &batch, &payload) == POWERVR_SUBMIT_REJECTED);
    CHECK(mock_distinct_final);
-   pvr_drm_bo_mark_shared(&bo);
-   CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payload) == POWERVR_SUBMIT_REJECTED);
+   CHECK(powervr_share_bo(screen, &bo));
+   CHECK(powervr_submit_batch(&ctx, &batch, &payload) == POWERVR_SUBMIT_REJECTED);
    CHECK(!mock_distinct_final);
    powervr_batch_cancel_discard(&batch);
    powervr_invalidate_resource(&ctx.base, &res.base);
@@ -286,7 +286,7 @@ test_submit_ownership(struct powervr_screen *screen)
    for (unsigned i = 0; i < ARRAY_SIZE(payloads); i++) {
       /* The shared screen gate rejects without an ioctl. */
       p_atomic_set(&screen->submit_unproven, 1);
-      CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payloads[i]) ==
+      CHECK(powervr_submit_batch(&ctx, &batch, &payloads[i]) ==
             POWERVR_SUBMIT_REJECTED);
       CHECK(!ctx.unproven);
       p_atomic_set(&screen->submit_unproven, 0);
@@ -294,13 +294,13 @@ test_submit_ownership(struct powervr_screen *screen)
       /* A definite ioctl reject does not quarantine either. */
       mock_submit_ret = -EIO;
       mock_submit_uncertain = false;
-      CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payloads[i]) ==
+      CHECK(powervr_submit_batch(&ctx, &batch, &payloads[i]) ==
             POWERVR_SUBMIT_REJECTED);
       CHECK(!ctx.unproven);
 
       /* An unclear outcome keeps the batch for quarantine. */
       mock_submit_uncertain = true;
-      CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payloads[i]) ==
+      CHECK(powervr_submit_batch(&ctx, &batch, &payloads[i]) ==
             POWERVR_SUBMIT_UNCERTAIN);
       CHECK(ctx.unproven == &batch);
       ctx.unproven = NULL;
@@ -1128,7 +1128,7 @@ int main(void)
    test_pds_template_images(&screen);
    uploads = 0;
    simple_mtx_init(&screen.writer_lock, mtx_plain);
-   list_inithead(&screen.writers);
+   list_inithead(&screen.accesses);
    mock_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
    CHECK(mock_fd >= 0 && powervr_sync_init(&screen));
    powervr_fence_screen_init(&screen.base);

@@ -464,23 +464,15 @@ powervr_resource_get_handle(struct pipe_screen *pscreen,
    struct powervr_resource *res = powervr_resource(pres);
    int fd;
 
-   if (p_atomic_read(&screen->submit_unproven))
+   if (handle->type != WINSYS_HANDLE_TYPE_FD &&
+       !(handle->type == WINSYS_HANDLE_TYPE_KMS && screen->ro))
       return false;
 
-   if (handle->type == WINSYS_HANDLE_TYPE_KMS && screen->ro)
-      return renderonly_get_handle(res->scanout, handle);
-
-   if (handle->type != WINSYS_HANDLE_TYPE_FD)
-      return false;
-
-   /* A public handle may be observed outside this process. Publish the
-    * accepted writer completions first; without a context only work that was
-    * already submitted can be published (the caller must submit a recording
-    * batch before handing the handle out).
+   /* A caller exporting a handle without a context must submit recording
+    * work before handing it out. Accepted reads and writes are published.
     */
-   simple_mtx_lock(&screen->writer_lock);
-   pvr_drm_bo_mark_shared(res->bo);
-   simple_mtx_unlock(&screen->writer_lock);
+   if (!powervr_share_bo(screen, res->bo))
+      return false;
 
    if (pctx) {
       struct powervr_context *ctx = powervr_context(pctx);
@@ -490,8 +482,8 @@ powervr_resource_get_handle(struct pipe_screen *pscreen,
          return false;
    }
 
-   if (!powervr_publish_bo_writers(screen, res->bo))
-      return false;
+   if (handle->type == WINSYS_HANDLE_TYPE_KMS)
+      return renderonly_get_handle(res->scanout, handle);
 
    if (pvr_drm_bo_export(res->bo, &fd))
       return false;

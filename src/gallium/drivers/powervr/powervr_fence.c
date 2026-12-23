@@ -62,7 +62,6 @@ powervr_sync_file_unref(struct powervr_sync_file *file)
       [POWERVR_WAIT_QUERY_PRESSURE] = "query-pressure",
       [POWERVR_WAIT_INDIRECT_DRAW] = "draw-indirect",
       [POWERVR_WAIT_PUBLISH] = "publish-fallback",
-      [POWERVR_WAIT_WRITER_REAP] = "writer-reap",
       [POWERVR_WAIT_PENDING_FENCE] = "pending-fence",
       [POWERVR_WAIT_SERVER_FENCE] = "server-fence",
       [POWERVR_WAIT_BARRIER] = "barrier",

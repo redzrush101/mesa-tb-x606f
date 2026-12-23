@@ -7,17 +7,23 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <xf86drm.h>
 
 #include "util/bitpack_helpers.h"
 #include "util/bitscan.h"
 #include "util/format/format_utils.h"
+#include "drm-uapi/dma-buf.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
+#include "util/libsync.h"
+#include "util/log.h"
+#include "util/os_time.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
@@ -176,6 +182,7 @@ powervr_batch_refs_init(struct powervr_batch *batch)
 {
    batch->resource_set = (struct powervr_batch_ref_set){ 0 };
    batch->bo_set = (struct powervr_batch_ref_set){ 0 };
+   batch->bo_set_incomplete = false;
    batch->arena = (struct powervr_batch_arena){ 0 };
 
    util_dynarray_init(&batch->resources, NULL);
@@ -313,7 +320,14 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
    if (!bo || !powervr_reserve(&batch->bos, sizeof(struct powervr_batch_bo_ref)))
       return false;
 
-   if (!powervr_batch_ref_set_add(&batch->bo_set, bo, &index)) {
+   if (unlikely(batch->bo_set_incomplete)) {
+      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+         if (ref->bo == bo) {
+            ref->write |= write;
+            return true;
+         }
+      }
+   } else if (!powervr_batch_ref_set_add(&batch->bo_set, bo, &index)) {
       /* A hit still upgrades the access: a read followed by a write is a
        * write hazard.
        */
@@ -321,6 +335,11 @@ bool powervr_batch_add_bo(struct powervr_batch *batch,
                             struct powervr_batch_bo_ref,
                             index)->write |= write;
       return true;
+   } else if (batch->bo_set.last != bo) {
+      /* Hash allocation failed. Preserve unique BO access records even
+       * then: subsequent lookups must find this unindexed entry.
+       */
+      batch->bo_set_incomplete = true;
    }
 
    pvr_drm_bo_ref(bo);
@@ -568,6 +587,13 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    if (batch->vis_slot != UINT32_MAX)
       powervr_query_batch_aborted(batch->ctx, batch);
 
+   if (batch->access_tracked) {
+      struct powervr_screen *screen = batch->ctx->screen;
+      simple_mtx_lock(&screen->writer_lock);
+      assert(!batch->unpublished);
+      list_del(&batch->access_link);
+      simple_mtx_unlock(&screen->writer_lock);
+   }
    powervr_batch_refs_fini(batch);
 
    /* The upload references are gone, so the USC programs may be evicted. */
@@ -1557,47 +1583,227 @@ powervr_batch_discard_still_private(const struct powervr_batch *batch)
           powervr_discard_private(batch->fb->base.zsbuf.texture);
 }
 
+/* Poll fallback for kernels without fence ioctls, or if we cannot allocate
+ * a sync file. POLLIN waits for writers; POLLOUT includes readers as well.
+ * Return 1 to retry the whole snapshot if we had to drop writer_lock.
+ */
+static int
+powervr_poll_wait(struct powervr_screen *screen, int fd, short events,
+                  int64_t *deadline)
+{
+   struct pollfd pfd = { .fd = fd, .events = events };
+   int ret = poll(&pfd, 1, 0);
+   if (ret > 0)
+      return !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+             (pfd.revents & events) ? 0 : -EIO;
+   if (ret < 0 && errno != EINTR && errno != EAGAIN)
+      return -errno;
+
+   if (!*deadline)
+      *deadline = os_time_get_nano() + POWERVR_SHARED_FALLBACK_NS;
+
+   simple_mtx_unlock(&screen->writer_lock);
+   do {
+      const int64_t remaining = *deadline - os_time_get_nano();
+      ret = remaining > 0 ? poll(&pfd, 1, DIV_ROUND_UP(remaining, 1000000)) : 0;
+   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+   simple_mtx_lock(&screen->writer_lock);
+
+   if (!ret)
+      return -ETIMEDOUT;
+   return ret > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+          (pfd.revents & events) ? 1 : -EIO;
+}
+
+static int
+powervr_shared_waits(struct powervr_screen *screen,
+                      const struct powervr_batch *batch,
+                      int drm_fd, uint32_t *handle)
+{
+   bool poll_only = false;
+   int64_t deadline = 0;
+
+   for (;;) {
+      int merged = -1, ret = 0;
+
+      if (p_atomic_read(&screen->submit_unproven))
+         return -EIO;
+      if (deadline && os_time_get_nano() >= deadline)
+         return -ETIMEDOUT;
+
+      util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref) {
+         if (!pvr_drm_bo_is_shared(ref->bo))
+            continue;
+
+         /* Only on publication failure, cover accepted work that the
+          * reservation might still be missing. Wait without the lock.
+          */
+         struct pipe_fence_handle *pending = screen->num_unpublished ?
+            powervr_unpublished_fence(screen, ref->bo, ref->write) : NULL;
+         if (unlikely(pending)) {
+            struct pipe_screen *pscreen = &screen->base;
+            struct pipe_fence_handle *wait = NULL;
+            pscreen->fence_reference(pscreen, &wait, pending);
+            if (!deadline)
+               deadline = os_time_get_nano() + POWERVR_SHARED_FALLBACK_NS;
+            if (merged >= 0) {
+               close(merged);
+               merged = -1;
+            }
+            simple_mtx_unlock(&screen->writer_lock);
+            const int64_t remaining = deadline - os_time_get_nano();
+            bool ok = remaining > 0 && powervr_fence_wait(wait, remaining,
+                                                          POWERVR_WAIT_PUBLISH);
+            pscreen->fence_reference(pscreen, &wait, NULL);
+            simple_mtx_lock(&screen->writer_lock);
+            ret = ok ? 1 : -EIO;
+            goto finish;
+         }
+
+         int bo_fd;
+         ret = pvr_drm_bo_export(ref->bo, &bo_fd);
+         if (ret) {
+            /* Free the accumulated sync-file FD and retry using only one
+             * transient fd at a time. If PRIME itself still fails, reject.
+             */
+            if (merged >= 0 && (ret == -EMFILE || ret == -ENFILE)) {
+               poll_only = true;
+               ret = 1;
+            }
+            goto finish;
+         }
+
+         if (poll_only) {
+            ret = powervr_poll_wait(screen, bo_fd, ref->write ? POLLOUT : POLLIN,
+                                    &deadline);
+         } else {
+            struct dma_buf_export_sync_file export = {
+               .flags = ref->write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ,
+               .fd = -1,
+            };
+            if (drmIoctl(bo_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export)) {
+               ret = -errno;
+               /* These are valid flags on a PRIME fd. Even if this kernel
+                * rejects the ioctl with EINVAL, proceed only after polling
+                * the reservation, never by assuming it was empty.
+                */
+               if (ret == -ENOTTY || ret == -EOPNOTSUPP || ret == -EINVAL ||
+                   ret == -ENOMEM || ret == -EMFILE || ret == -ENFILE) {
+                  poll_only = true;
+                  ret = 1;
+               }
+            } else if (merged < 0) {
+               merged = export.fd;
+            } else {
+               if (sync_accumulate("powervr", &merged, export.fd)) {
+                  poll_only = true;
+                  ret = 1;
+               }
+               close(export.fd);
+            }
+         }
+         close(bo_fd);
+         if (ret)
+            break;
+      }
+
+      if (!ret && merged >= 0) {
+         if (drmSyncobjCreate(drm_fd, 0, handle) ||
+             drmSyncobjImportSyncFile(drm_fd, *handle, merged)) {
+            if (*handle)
+               drmSyncobjDestroy(drm_fd, *handle);
+            *handle = 0;
+            poll_only = true;
+            ret = 1;
+         }
+      }
+finish:
+      if (merged >= 0)
+         close(merged);
+      if (ret <= 0)
+         return ret;
+   }
+}
+
 enum powervr_submit_result
 powervr_submit_batch(struct powervr_context *ctx,
                      struct powervr_batch *batch,
-                     struct powervr_writer_record *writer,
                      const struct powervr_submit_payload *payload)
 {
    struct powervr_screen *screen = ctx->screen;
-   struct pvr_drm_ctx *drm_ctx = payload->engine == POWERVR_SUBMIT_RENDER
-                                    ? ctx->job.ctx
-                                    : ctx->compute.ctx;
+   const bool render = payload->engine == POWERVR_SUBMIT_RENDER;
+   struct pvr_drm_ctx *drm_ctx = render ? ctx->job.ctx : ctx->compute.ctx;
+   struct pvr_drm_point implicit = { 0 };
+   struct pvr_drm_point waits[2 + POWERVR_MAX_PENDING_WAITS];
    bool uncertain = false;
-   int ret;
-   struct pvr_drm_render_submit fallback;
-   const struct pvr_drm_render_submit *render = payload->render;
+   int fd = pvr_drm_fd(screen->drm);
 
    simple_mtx_lock(&screen->writer_lock);
-   if (payload->engine == POWERVR_SUBMIT_RENDER &&
-       render->frag.bytes != render->pr.bytes &&
-       !powervr_batch_discard_still_private(batch)) {
-      fallback = *render;
-      fallback.frag = render->pr;
-      render = &fallback;
+   int ret = powervr_shared_waits(screen, batch, fd, &implicit.handle);
+   if (ret) {
+      /* Gallium flush can be void. Do not lose recording work and let a
+       * later flush/export claim that it completed successfully.
+       */
+      powervr_context_mark_sync_failed(ctx);
+   } else {
+      struct pvr_drm_syncs syncs = render ? payload->render->geom_syncs :
+                                          *payload->cdm_syncs;
+      if (implicit.handle) {
+         assert(syncs.wait_count < ARRAY_SIZE(waits));
+         if (syncs.wait_count)
+            memcpy(waits, syncs.waits, syncs.wait_count * sizeof(waits[0]));
+         waits[syncs.wait_count++] = implicit;
+         syncs.waits = waits;
+      }
+      if (render) {
+         struct pvr_drm_render_submit submit = *payload->render;
+         /* Readiness fallback may have dropped the lock and let an export
+          * win. Check immediately before submit, not before acquisition.
+          */
+         if (submit.frag.bytes != submit.pr.bytes &&
+             !powervr_batch_discard_still_private(batch))
+            submit.frag = submit.pr;
+         submit.geom_syncs = syncs;
+         ret = pvr_drm_render_submit_checked(drm_ctx, &submit, &uncertain);
+      } else {
+         ret = pvr_drm_submit_checked(drm_ctx, payload->cdm, &syncs, &uncertain);
+      }
    }
-   ret = p_atomic_read(&screen->submit_unproven) ? -EIO :
-      payload->engine == POWERVR_SUBMIT_RENDER
-         ? pvr_drm_render_submit_checked(drm_ctx, render, &uncertain)
-         : pvr_drm_submit_checked(drm_ctx, payload->cdm, payload->cdm_syncs,
-                               &uncertain);
+   /* Any jobs that made it into the kernel own their fence references.
+    * There is no userspace handle lookup after the ioctl returns.
+    */
+   if (implicit.handle)
+      drmSyncobjDestroy(fd, implicit.handle);
    if (ret) {
       if (uncertain)
          powervr_context_quarantine(ctx, batch);
       simple_mtx_unlock(&screen->writer_lock);
-      powervr_writer_record_destroy(screen, writer);
       mesa_loge("powervr: %s submit failed (%d), unproven=%d",
-                payload->engine == POWERVR_SUBMIT_RENDER ? "render" : "compute",
-                ret, uncertain);
+                render ? "render" : "compute", ret, uncertain);
       return uncertain ? POWERVR_SUBMIT_UNCERTAIN : POWERVR_SUBMIT_REJECTED;
    }
-   if (writer)
-      powervr_writer_record_insert(screen, writer);
+
+   list_addtail(&batch->access_link, &screen->accesses);
+   batch->access_tracked = true;
+   batch->unpublished = !powervr_publish_accesses(screen, batch, NULL);
+   screen->num_unpublished += batch->unpublished;
    simple_mtx_unlock(&screen->writer_lock);
+
+   if (unlikely(batch->unpublished)) {
+      bool ok = powervr_fence_wait(batch->fence, POWERVR_SHARED_FALLBACK_NS,
+                                    POWERVR_WAIT_PUBLISH);
+      simple_mtx_lock(&screen->writer_lock);
+      if (ok) {
+         batch->unpublished = false;
+         screen->num_unpublished--;
+      } else {
+         mesa_loge("powervr: unpublished access completion unproven");
+         powervr_context_quarantine(ctx, batch);
+      }
+      simple_mtx_unlock(&screen->writer_lock);
+      if (!ok)
+         return POWERVR_SUBMIT_UNCERTAIN;
+   }
 
    return POWERVR_SUBMIT_ACCEPTED;
 }
@@ -1936,8 +2142,7 @@ powervr_batch_submit(struct powervr_batch *batch)
    }
 
    batch->fence = powervr_fence_create(ctx, false);
-   struct powervr_writer_record *writer;
-   if (!batch->fence || !powervr_writer_record_create(screen, batch, &writer))
+   if (!batch->fence)
       return false;
 
    submit.hwrt = batch->rt->hwrt;
@@ -1986,7 +2191,7 @@ powervr_batch_submit(struct powervr_batch *batch)
       .render = &submit,
    };
 
-   if (powervr_submit_batch(ctx, batch, writer, &payload) !=
+   if (powervr_submit_batch(ctx, batch, &payload) !=
        POWERVR_SUBMIT_ACCEPTED)
       return false;
 
