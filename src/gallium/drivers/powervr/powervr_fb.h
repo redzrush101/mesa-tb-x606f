@@ -13,10 +13,10 @@
 
 #include "pvr_types.h"
 
-struct pvr_drm_bo;
+#include "powervr_pool.h"
+
 struct pvr_drm_fl;
 struct pvr_drm_hwrt;
-struct pvr_drm_vma;
 struct powervr_context;
 struct powervr_screen;
 
@@ -36,17 +36,10 @@ struct powervr_dataset {
    struct pvr_drm_vma *local_fl_vma;
    struct pvr_drm_hwrt *hwrt;
 
-   struct pvr_drm_bo *mlist_bo;
-   struct pvr_drm_vma *mlist_vma;
-
-   struct pvr_drm_bo *tpc_bo;
-   struct pvr_drm_vma *tpc_vma;
-
-   struct pvr_drm_bo *vheap_bo;
-   struct pvr_drm_vma *vheap_vma;
-
-   struct pvr_drm_bo *rgn_bo;
-   struct pvr_drm_vma *rgn_vma;
+   struct powervr_local_bo mlist;
+   struct powervr_local_bo tpc;
+   struct powervr_local_bo vheap;
+   struct powervr_local_bo rgn;
 
    uint64_t mlist_size;
    uint64_t tpc_size;

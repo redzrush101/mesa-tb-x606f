@@ -241,15 +241,12 @@ powervr_border_builtin_color(unsigned index)
 
 void
 powervr_border_table_init(struct powervr_job_ctx *job,
-                          const struct pvr_device_info *dev_info,
-                          pvr_dev_addr_t addr)
+                          const struct pvr_device_info *dev_info)
 {
-   job->border_addr = addr.addr;
-
-   memset(job->border_map, 0, POWERVR_BORDER_TABLE_SIZE);
+   memset(job->border.map, 0, POWERVR_BORDER_TABLE_SIZE);
 
    for (unsigned i = 0; i < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES; i++) {
-      pvr_border_pack_entry((uint8_t *)job->border_map +
+      pvr_border_pack_entry((uint8_t *)job->border.map +
                                i * PVR_BORDER_COLOR_TABLE_ENTRY_SIZE,
                             PIPE_FORMAT_R8G8B8A8_UNORM,
                             powervr_border_builtin_color(i),

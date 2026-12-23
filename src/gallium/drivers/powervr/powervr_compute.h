@@ -33,21 +33,17 @@ struct powervr_compute_sr {
    struct powervr_pds_upload store_pds;
    struct powervr_pds_upload load_pds;
 
-   struct pvr_drm_bo *state_bo;
-   struct pvr_drm_vma *state_vma;
+   struct powervr_local_bo state;
 };
 
 struct powervr_compute_ctx {
    struct pvr_drm_ctx *ctx;
 
    /* Shared register file that the context switches to and from. */
-   struct pvr_drm_bo *state_bo;
-   struct pvr_drm_vma *state_vma;
+   struct powervr_local_bo state;
 
    /* Zero-filled page system used to initialize shared memory. */
-   struct pvr_drm_bo *zero_bo;
-   struct pvr_drm_vma *zero_vma;
-   pvr_dev_addr_t zero_addr;
+   struct powervr_local_bo zero;
 
    struct powervr_compute_sr sr[2];
 

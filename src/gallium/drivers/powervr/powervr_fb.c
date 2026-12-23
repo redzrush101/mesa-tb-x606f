@@ -118,56 +118,22 @@ bool powervr_global_fl_init(struct powervr_screen *screen)
                             &screen->global_fl_vma);
 }
 
-static struct pvr_drm_vma *
-powervr_bo_vma_alloc(struct powervr_context *ctx,
-                     uint64_t size,
-                     uint64_t alignment,
-                     struct pvr_drm_bo **bo_out,
-                     bool *recover_budget)
+static bool
+powervr_dataset_bo_create(struct powervr_context *ctx,
+                          uint64_t size,
+                          uint64_t alignment,
+                          struct powervr_local_bo *local,
+                          bool *recover_budget)
 {
-   struct powervr_screen *screen = ctx->screen;
-   struct pvr_drm_heap *heap =
-      pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
-   struct pvr_drm_vma *vma;
-   int ret;
-
-   if (!*recover_budget && powervr_resident_above(screen, size)) {
+   if (!*recover_budget && powervr_resident_above(ctx->screen, size)) {
       powervr_resident_recover(ctx, size, false);
       *recover_budget = true;
    }
 
-   ret = pvr_drm_bo_create(screen->drm, size, alignment,
-                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, bo_out);
-   if (ret)
-      return NULL;
-
-   ret = pvr_drm_vma_alloc(heap, size, alignment, &vma);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(vma, *bo_out, 0, size, NULL);
-   if (ret)
-      goto err_vma;
-
-   return vma;
-
-err_vma:
-   pvr_drm_vma_free(vma);
-
-err_bo:
-   pvr_drm_bo_unref(*bo_out);
-   *bo_out = NULL;
-
-   return NULL;
-}
-
-/* Release one BO/VMA pair owned by a dataset. */
-static void
-powervr_dataset_vma_destroy(struct pvr_drm_vma *vma, struct pvr_drm_bo *bo)
-{
-   pvr_drm_vma_unmap(vma);
-   pvr_drm_vma_free(vma);
-   pvr_drm_bo_unref(bo);
+   return powervr_local_bo_create(ctx->screen, DRM_PVR_HEAP_GENERAL, size,
+                                  alignment,
+                                  DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
+                                  false, local);
 }
 
 static void powervr_dataset_destroy(struct powervr_dataset *rt);
@@ -223,19 +189,18 @@ powervr_dataset_create(struct powervr_context *ctx,
                           screen->global_fl,
                           &rt->local_fl,
                           &rt->local_fl_vma))
-      goto err_free;
+      goto err;
 
    /* Vheap and RTC share one allocation. RTC is zero for one layer. */
    pvr_rogue_rt_vheap_rtc_info_init(dev_info, rt->layers, &vheap_rtc);
-   rt->vheap_vma = powervr_bo_vma_alloc(ctx,
-                                       vheap_rtc.vheap_size + vheap_rtc.rtc_size,
-                                       vheap_rtc.alignment,
-                                       &rt->vheap_bo,
-                                       recover_budget);
-   if (!rt->vheap_vma)
-      goto err_local_fl;
+   if (!powervr_dataset_bo_create(ctx,
+                                  vheap_rtc.vheap_size + vheap_rtc.rtc_size,
+                                  vheap_rtc.alignment,
+                                  &rt->vheap,
+                                  recover_budget))
+      goto err;
 
-   rt->vheap_addr = pvr_drm_vma_addr(rt->vheap_vma);
+   rt->vheap_addr = rt->vheap.addr;
 
    {
       uint64_t tpc_stride;
@@ -253,27 +218,22 @@ powervr_dataset_create(struct powervr_context *ctx,
        */
       uint64_t tpc_alloc = ALIGN_POT(rt->tpc_size, 64);
 
-      rt->tpc_vma = powervr_bo_vma_alloc(ctx, tpc_alloc, 64, &rt->tpc_bo,
-                                         recover_budget);
-      if (!rt->tpc_vma)
-         goto err_vheap;
+      if (!powervr_dataset_bo_create(ctx, tpc_alloc, 64, &rt->tpc,
+                                     recover_budget))
+         goto err;
 
-      rt->tpc_addr = pvr_drm_vma_addr(rt->tpc_vma);
+      rt->tpc_addr = rt->tpc.addr;
    }
 
    rt->mlist_size =
       pvr_rogue_rt_get_mlist_size((uint64_t)screen->global_fl_max_pages *
                                      page_size,
                                   (uint64_t)local_pages * page_size);
-   rt->mlist_vma = powervr_bo_vma_alloc(ctx,
-                                       2 * rt->mlist_size,
-                                       page_size,
-                                       &rt->mlist_bo,
-                                       recover_budget);
-   if (!rt->mlist_vma)
-      goto err_tpc;
+   if (!powervr_dataset_bo_create(ctx, 2 * rt->mlist_size, page_size,
+                                  &rt->mlist, recover_budget))
+      goto err;
 
-   rt->mlist_addr[0] = pvr_drm_vma_addr(rt->mlist_vma);
+   rt->mlist_addr[0] = rt->mlist.addr;
    rt->mlist_addr[1] = PVR_DEV_ADDR_OFFSET(rt->mlist_addr[0], rt->mlist_size);
 
    pvr_rogue_rt_get_region_headers_stride_size(dev_info,
@@ -281,15 +241,11 @@ powervr_dataset_create(struct powervr_context *ctx,
                                                rt->layers,
                                                &rt->rgn_stride,
                                                &rgn_size);
-   rt->rgn_vma = powervr_bo_vma_alloc(ctx,
-                                     2 * rgn_size + page_size,
-                                      page_size,
-                                      &rt->rgn_bo,
-                                     recover_budget);
-   if (!rt->rgn_vma)
-      goto err_mlist;
+   if (!powervr_dataset_bo_create(ctx, 2 * rgn_size + page_size, page_size,
+                                  &rt->rgn, recover_budget))
+      goto err;
 
-   rt->rgn_addr[0] = pvr_drm_vma_addr(rt->rgn_vma);
+   rt->rgn_addr[0] = rt->rgn.addr;
    rt->rgn_addr[1] = PVR_DEV_ADDR_OFFSET(rt->rgn_addr[0], rgn_size);
 
    hwrt_desc = (struct pvr_drm_hwrt_desc){
@@ -328,29 +284,12 @@ powervr_dataset_create(struct powervr_context *ctx,
 
    ret = pvr_drm_hwrt_create(screen->drm, &hwrt_desc, &rt->hwrt);
    if (ret)
-      goto err_rgn;
+      goto err;
 
    return rt;
 
-err_rgn:
-   powervr_dataset_vma_destroy(rt->rgn_vma, rt->rgn_bo);
-
-err_mlist:
-   powervr_dataset_vma_destroy(rt->mlist_vma, rt->mlist_bo);
-
-err_tpc:
-   powervr_dataset_vma_destroy(rt->tpc_vma, rt->tpc_bo);
-
-err_vheap:
-   powervr_dataset_vma_destroy(rt->vheap_vma, rt->vheap_bo);
-
-err_local_fl:
-   pvr_drm_fl_destroy(rt->local_fl);
-   pvr_drm_vma_unmap(rt->local_fl_vma);
-   pvr_drm_vma_free(rt->local_fl_vma);
-
-err_free:
-   FREE(rt);
+err:
+   powervr_dataset_destroy(rt);
    return NULL;
 }
 
@@ -370,16 +309,21 @@ void powervr_dataset_unref(struct powervr_dataset *rt)
 static void
 powervr_dataset_destroy(struct powervr_dataset *rt)
 {
-   pvr_drm_hwrt_destroy(rt->hwrt);
+   if (rt->hwrt)
+      pvr_drm_hwrt_destroy(rt->hwrt);
 
-   powervr_dataset_vma_destroy(rt->rgn_vma, rt->rgn_bo);
-   powervr_dataset_vma_destroy(rt->mlist_vma, rt->mlist_bo);
-   powervr_dataset_vma_destroy(rt->tpc_vma, rt->tpc_bo);
-   powervr_dataset_vma_destroy(rt->vheap_vma, rt->vheap_bo);
+   powervr_local_bo_destroy(&rt->rgn);
+   powervr_local_bo_destroy(&rt->mlist);
+   powervr_local_bo_destroy(&rt->tpc);
+   powervr_local_bo_destroy(&rt->vheap);
 
-   pvr_drm_fl_destroy(rt->local_fl);
-   pvr_drm_vma_unmap(rt->local_fl_vma);
-   pvr_drm_vma_free(rt->local_fl_vma);
+   if (rt->local_fl)
+      pvr_drm_fl_destroy(rt->local_fl);
+
+   if (rt->local_fl_vma) {
+      pvr_drm_vma_unmap(rt->local_fl_vma);
+      pvr_drm_vma_free(rt->local_fl_vma);
+   }
 
    FREE(rt);
 }

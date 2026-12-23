@@ -76,8 +76,7 @@ void powervr_pack_point_sampler(uint32_t *dst);
 
 /* Set up the TPU border colour palette for a render context. */
 void powervr_border_table_init(struct powervr_job_ctx *job,
-                               const struct pvr_device_info *dev_info,
-                               pvr_dev_addr_t addr);
+                               const struct pvr_device_info *dev_info);
 
 /* Reserve and fill a palette entry for a border colour. */
 uint32_t powervr_border_table_get(struct powervr_job_ctx *job,

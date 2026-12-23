@@ -28,17 +28,13 @@ struct powervr_screen;
    (POWERVR_BORDER_TABLE_ENTRIES * POWERVR_BORDER_TABLE_ENTRY_SIZE)
 
 struct powervr_job_programs {
-   struct powervr_pool_alloc sr_store_usc;
-   struct powervr_pool_alloc sr_load_usc;
    struct powervr_pds_upload sr_store_pds;
    struct powervr_pds_upload sr_load_pds;
    struct powervr_pds_upload pt_store_pds;
    struct powervr_pds_upload pt_load_pds;
 
-   struct pvr_drm_vma *sr_state_vma;
-   struct pvr_drm_bo *sr_state_bo;
-   struct pvr_drm_vma *pt_state_vma;
-   struct pvr_drm_bo *pt_state_bo;
+   struct powervr_local_bo sr_state;
+   struct powervr_local_bo pt_state;
 
    uint32_t usc_unified_size;
 };
@@ -46,21 +42,10 @@ struct powervr_job_programs {
 struct powervr_job_ctx {
    struct pvr_drm_ctx *ctx;
 
-   struct pvr_drm_vma *callstack_vma;
-   struct pvr_drm_bo *callstack_bo;
-
-   struct pvr_drm_vma *vdm_state_vma;
-   struct pvr_drm_bo *vdm_state_bo;
-
-   struct pvr_drm_vma *geom_state_vma;
-   struct pvr_drm_bo *geom_state_bo;
-
-   struct pvr_drm_vma *border_vma;
-   struct pvr_drm_bo *border_bo;
-   uint64_t border_addr;
-
-   /* CPU mapping of the border palette. */
-   void *border_map;
+   struct powervr_local_bo callstack;
+   struct powervr_local_bo vdm_state;
+   struct powervr_local_bo geom_state;
+   struct powervr_local_bo border;
 
    /* Shared-storing code and the store/resume USC binaries stay resident for
     * the lifetime of the render context; release them in fini.

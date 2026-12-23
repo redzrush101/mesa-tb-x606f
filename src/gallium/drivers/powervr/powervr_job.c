@@ -66,69 +66,25 @@
 #define POWERVR_GEOM_STATE_SIZE 484
 #define POWERVR_CONTEXT_ALIGNMENT 64
 
-static bool
-powervr_bo_vma_create(struct powervr_screen *screen,
-                      uint64_t size,
-                      uint64_t alignment,
-                      uint64_t flags,
-                      bool cpu_map,
-                      struct pvr_drm_bo **bo_out,
-                      struct pvr_drm_vma **vma_out,
-                      void **map_out,
-                      pvr_dev_addr_t *dev_addr_out)
+static void
+powervr_pds_upload_fini(struct powervr_pds_upload *upload)
 {
-   struct pvr_drm_heap *heap =
-      pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
-   int ret;
-
-   ret = pvr_drm_bo_create(screen->drm, size, alignment, flags, bo_out);
-   if (ret)
-      return false;
-
-   ret = pvr_drm_vma_alloc(heap, size, alignment, vma_out);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(*vma_out, *bo_out, 0, size, dev_addr_out);
-   if (ret)
-      goto err_vma;
-
-   if (cpu_map) {
-      void *map;
-
-      ret = pvr_drm_bo_map(*bo_out, NULL, &map);
-      if (ret)
-         goto err_unmap;
-
-      if (map_out)
-         *map_out = map;
+   if (upload->alloc.block) {
+      powervr_pool_alloc_unref(&upload->alloc);
+      *upload = (struct powervr_pds_upload){ 0 };
    }
-
-   return true;
-
-err_unmap:
-   pvr_drm_vma_unmap(*vma_out);
-
-err_vma:
-   pvr_drm_vma_free(*vma_out);
-
-err_bo:
-   pvr_drm_bo_unref(*bo_out);
-
-   return false;
 }
 
 static void
-powervr_bo_vma_destroy(struct pvr_drm_bo *bo,
-                      struct pvr_drm_vma *vma,
-                      bool mapped)
+powervr_job_programs_fini(struct powervr_job_programs *programs)
 {
-   if (mapped)
-      pvr_drm_bo_unmap(bo, false);
+   powervr_pds_upload_fini(&programs->pt_load_pds);
+   powervr_pds_upload_fini(&programs->pt_store_pds);
+   powervr_pds_upload_fini(&programs->sr_load_pds);
+   powervr_pds_upload_fini(&programs->sr_store_pds);
 
-   pvr_drm_vma_unmap(vma);
-   pvr_drm_vma_free(vma);
-   pvr_drm_bo_unref(bo);
+   powervr_local_bo_destroy(&programs->pt_state);
+   powervr_local_bo_destroy(&programs->sr_state);
 }
 
 static bool
@@ -136,7 +92,6 @@ powervr_job_programs_init(struct powervr_screen *screen,
                           struct powervr_job_programs *programs,
                           pdsc_program *sr_store,
                           pdsc_program *sr_load,
-                          uint32_t sr_code_offset,
                           uint32_t sr_usc_store_offset,
                           uint32_t sr_usc_load_offset,
                           uint32_t sr_store_temps,
@@ -144,36 +99,23 @@ powervr_job_programs_init(struct powervr_screen *screen,
 {
    const uint32_t sr_state_size =
       POWERVR_SR_STATE_SIZE + POWERVR_SR_RESERVE_SIZE;
-   pvr_dev_addr_t sr_addr, pt_addr;
    struct powervr_pds_upload pds;
    pdsc_program *pt_program;
-   uint32_t *data;
 
-   if (!powervr_bo_vma_create(screen,
-                              sr_state_size,
-                              64,
-                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                              true,
-                              &programs->sr_state_bo,
-                              &programs->sr_state_vma,
-                              (void **)&data,
-                              &sr_addr))
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL, sr_state_size,
+                                 64, DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
+                                 true, &programs->sr_state))
       return false;
 
-   memset(data, 0, sr_state_size);
+   memset(programs->sr_state.map, 0, sr_state_size);
 
-   if (!powervr_bo_vma_create(screen,
-                              POWERVR_PT_STATE_SIZE,
-                              16,
-                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                              true,
-                              &programs->pt_state_bo,
-                              &programs->pt_state_vma,
-                              (void **)&data,
-                              &pt_addr))
-      goto err_sr;
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 POWERVR_PT_STATE_SIZE, 16,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &programs->pt_state))
+      goto err;
 
-   memset(data, 0, POWERVR_PT_STATE_SIZE);
+   memset(programs->pt_state.map, 0, POWERVR_PT_STATE_SIZE);
 
    programs->usc_unified_size =
       DIV_ROUND_UP(64, ROGUE_VDMCTRL_PDS_STATE0_USC_UNIFIED_SIZE_UNIT_SIZE);
@@ -185,13 +127,14 @@ powervr_job_programs_init(struct powervr_screen *screen,
                            pdsc_program_data(sr_store),
                            pdsc_program_data_size(sr_store),
                            &pds))
-      goto err_pt;
+      goto err;
 
    programs->sr_store_pds = pds;
    pdsc_patch_shared_storing(
       sr_store,
       &(struct pdsc_shared_storing_arguments){
-         .values = { sr_addr.addr, sr_addr.addr + POWERVR_SR_RESERVE_SIZE },
+         .values = { programs->sr_state.addr.addr,
+                     programs->sr_state.addr.addr + POWERVR_SR_RESERVE_SIZE },
          .temps = sr_store_temps,
          .addr = sr_usc_store_offset,
       },
@@ -203,13 +146,14 @@ powervr_job_programs_init(struct powervr_screen *screen,
                            pdsc_program_data(sr_load),
                            pdsc_program_data_size(sr_load),
                            &pds))
-      goto err_sr_store;
+      goto err;
 
    programs->sr_load_pds = pds;
    pdsc_patch_shared_storing(
       sr_load,
       &(struct pdsc_shared_storing_arguments){
-         .values = { sr_addr.addr, sr_addr.addr + POWERVR_SR_RESERVE_SIZE },
+         .values = { programs->sr_state.addr.addr,
+                     programs->sr_state.addr.addr + POWERVR_SR_RESERVE_SIZE },
          .temps = sr_load_temps,
          .addr = sr_usc_load_offset,
       },
@@ -224,14 +168,14 @@ powervr_job_programs_init(struct powervr_screen *screen,
                            pdsc_program_data_size(pt_program),
                            &pds)) {
       ralloc_free(pt_program);
-      goto err_sr_load;
+      goto err;
    }
 
    programs->pt_store_pds = pds;
    pdsc_patch_pt_store(
       pt_program,
       &(struct pdsc_pt_arguments){
-         .buffer_addr = pt_addr.addr,
+         .buffer_addr = programs->pt_state.addr.addr,
          .buffer_count = POWERVR_PT_STATE_SIZE,
       },
       pds.map);
@@ -246,14 +190,14 @@ powervr_job_programs_init(struct powervr_screen *screen,
                            pdsc_program_data_size(pt_program),
                            &pds)) {
       ralloc_free(pt_program);
-      goto err_pt_store;
+      goto err;
    }
 
    programs->pt_load_pds = pds;
    pdsc_patch_pt_load(
       pt_program,
       &(struct pdsc_pt_arguments){
-         .buffer_addr = pt_addr.addr,
+         .buffer_addr = programs->pt_state.addr.addr,
          .buffer_count = POWERVR_PT_STATE_SIZE,
       },
       pds.map);
@@ -261,94 +205,53 @@ powervr_job_programs_init(struct powervr_screen *screen,
 
    return true;
 
-err_pt_store:
-   powervr_pool_alloc_unref(&programs->pt_store_pds.alloc);
-
-err_sr_load:
-   powervr_pool_alloc_unref(&programs->sr_load_pds.alloc);
-
-err_sr_store:
-   powervr_pool_alloc_unref(&programs->sr_store_pds.alloc);
-
-err_pt:
-   powervr_bo_vma_destroy(programs->pt_state_bo, programs->pt_state_vma, true);
-
-err_sr:
-   powervr_bo_vma_destroy(programs->sr_state_bo, programs->sr_state_vma, true);
-
+err:
+   powervr_job_programs_fini(programs);
    return false;
 }
 
 bool powervr_job_ctx_init(struct powervr_screen *screen,
                           struct powervr_job_ctx *job)
 {
-   const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct pvr_drm_ctx_desc desc;
    struct powervr_job_programs *programs;
    struct pvr_rogue_render_ctx_static_state static_state;
    struct pvr_rogue_render_ctx_static_state_params params = { 0 };
-   pdsc_program *shared_storing;
    struct powervr_pds_upload sr_code;
-   struct powervr_pool_alloc sr_store_usc, sr_load_usc;
+   pdsc_program *shared_storing;
    uint32_t sr_code_offset, sr_store_off, sr_load_off;
-   unsigned completed_programs = 0;
    uint8_t static_state_stream[192];
    const pco_precomp_data *precomp;
-   pvr_dev_addr_t addr;
    int ret;
 
    memset(job, 0, sizeof(*job));
 
-   if (!powervr_bo_vma_create(screen,
-                              POWERVR_VDM_CALLSTACK_SIZE,
-                              POWERVR_CONTEXT_ALIGNMENT,
-                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                              false,
-                              &job->callstack_bo,
-                              &job->callstack_vma,
-                              NULL,
-                              &addr))
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 POWERVR_VDM_CALLSTACK_SIZE,
+                                 POWERVR_CONTEXT_ALIGNMENT,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, false,
+                                 &job->callstack))
       return false;
 
-   if (!powervr_bo_vma_create(screen,
-                              POWERVR_VDM_STATE_SIZE,
-                              16,
-                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                              true,
-                              &job->vdm_state_bo,
-                              &job->vdm_state_vma,
-                              NULL,
-                              NULL))
-      goto err_callstack;
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 POWERVR_VDM_STATE_SIZE, 16,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &job->vdm_state))
+      goto err;
 
-   if (!powervr_bo_vma_create(screen,
-                              POWERVR_GEOM_STATE_SIZE,
-                              16,
-                              DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                              true,
-                              &job->geom_state_bo,
-                              &job->geom_state_vma,
-                              NULL,
-                              NULL))
-      goto err_vdm;
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 POWERVR_GEOM_STATE_SIZE, 16,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &job->geom_state))
+      goto err;
 
-   {
-      void *border_map;
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 POWERVR_BORDER_TABLE_SIZE, 64,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &job->border))
+      goto err;
 
-      if (!powervr_bo_vma_create(screen,
-                                 POWERVR_BORDER_TABLE_SIZE,
-                                 64,
-                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                                 true,
-                                 &job->border_bo,
-                                 &job->border_vma,
-                                 &border_map,
-                                 &addr))
-         goto err_geom;
-
-      job->border_map = border_map;
-      powervr_border_table_init(job, pvr_drm_info(screen->drm), addr);
-   }
+   powervr_border_table_init(job, pvr_drm_info(screen->drm));
 
    /* Shared storing PDS code, referenced by the static context state. */
    shared_storing = pdsc_precomp_shared_storing_variant(NULL, 0);
@@ -362,8 +265,9 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
    /* The upload copied the program; the context state references the copy. */
    ralloc_free(shared_storing);
    if (!sr_code_ok)
-      goto err_border;
+      goto err;
 
+   job->sr_code = sr_code.alloc;
    sr_code_offset = sr_code.code_offset;
 
    const pvr_dev_addr_t usc_base =
@@ -373,17 +277,17 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
    if (!powervr_pool_upload_usc(&screen->usc_pool,
                                 precomp->binary,
                                 precomp->size_dwords * sizeof(uint32_t),
-                                &sr_store_usc))
-      goto err_sr_code;
-   sr_store_off = sr_store_usc.dev_addr.addr - usc_base.addr;
+                                &job->sr_store_usc))
+      goto err;
+   sr_store_off = job->sr_store_usc.dev_addr.addr - usc_base.addr;
 
    precomp = (const pco_precomp_data *)pco_usclib_common[CS_LOAD_SR_256_COMMON];
    if (!powervr_pool_upload_usc(&screen->usc_pool,
                                 precomp->binary,
                                 precomp->size_dwords * sizeof(uint32_t),
-                                &sr_load_usc))
-      goto err_sr_store_usc;
-   sr_load_off = sr_load_usc.dev_addr.addr - usc_base.addr;
+                                &job->sr_load_usc))
+      goto err;
+   sr_load_off = job->sr_load_usc.dev_addr.addr - usc_base.addr;
 
    for (unsigned i = 0; i < ARRAY_SIZE(job->programs); i++) {
       programs = &job->programs[i];
@@ -394,7 +298,6 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
                                      programs,
                                      sr_program,
                                      sr_program,
-                                     sr_code_offset,
                                      sr_store_off,
                                      sr_load_off,
                                      precomp->temps,
@@ -402,10 +305,9 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
                                          pco_usclib_common[CS_LOAD_SR_256_COMMON])
                                         ->temps)) {
          ralloc_free(sr_program);
-         goto err_sr_load_usc;
+         goto err;
       }
       ralloc_free(sr_program);
-      completed_programs++;
 
       params.programs[i].store_pds = (struct pvr_rogue_pds_program_info){
          .data_size = programs->sr_store_pds.data_size,
@@ -426,8 +328,8 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
       params.programs[i].usc_unified_size = programs->usc_unified_size;
    }
 
-   params.vdm_ctx_state_base = pvr_drm_vma_addr(job->vdm_state_vma);
-   params.geom_ctx_state_base = pvr_drm_vma_addr(job->geom_state_vma);
+   params.vdm_ctx_state_base = job->vdm_state.addr;
+   params.geom_ctx_state_base = job->geom_state.addr;
    params.sr_code_addr = PVR_DEV_ADDR(sr_code_offset);
 
    pvr_rogue_render_ctx_static_state_init(&params, &static_state);
@@ -463,101 +365,49 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
       .priority = DRM_PVR_CTX_PRIORITY_NORMAL,
       .static_state = static_state_stream,
       .static_state_len = sizeof(static_state_stream),
-      .callstack = pvr_drm_vma_addr(job->callstack_vma),
+      .callstack = job->callstack.addr,
    };
 
    ret = pvr_drm_ctx_create(screen->drm, &desc, &job->ctx);
    if (ret)
-      goto err_programs;
-
-   /* The context state and the shared-storing PDS programs reference these
-    * allocations for their whole lifetime; hand them to the job so fini can
-    * release them.
-    */
-   job->sr_code = sr_code.alloc;
-   job->sr_store_usc = sr_store_usc;
-   job->sr_load_usc = sr_load_usc;
-
-   (void)dev_info;
+      goto err;
 
    return true;
 
-err_programs:
-   /* Only groups that powervr_job_programs_init() completed are fully
-    * initialized: a failed group already unwound its own allocations and
-    * must not be visited again.
-    */
-   for (unsigned i = 0; i < completed_programs; i++) {
-      powervr_pool_alloc_unref(&job->programs[i].pt_load_pds.alloc);
-      powervr_pool_alloc_unref(&job->programs[i].pt_store_pds.alloc);
-      powervr_pool_alloc_unref(&job->programs[i].sr_load_pds.alloc);
-      powervr_pool_alloc_unref(&job->programs[i].sr_store_pds.alloc);
-      powervr_bo_vma_destroy(job->programs[i].pt_state_bo,
-                             job->programs[i].pt_state_vma,
-                             true);
-      powervr_bo_vma_destroy(job->programs[i].sr_state_bo,
-                             job->programs[i].sr_state_vma,
-                             true);
-   }
-
-err_sr_load_usc:
-   powervr_pool_alloc_unref(&sr_load_usc);
-
-err_sr_store_usc:
-   powervr_pool_alloc_unref(&sr_store_usc);
-
-err_sr_code:
-   powervr_pool_alloc_unref(&sr_code.alloc);
-
-err_border:
-   powervr_bo_vma_destroy(job->border_bo, job->border_vma, true);
-
-err_geom:
-   powervr_bo_vma_destroy(job->geom_state_bo, job->geom_state_vma, true);
-
-err_vdm:
-   powervr_bo_vma_destroy(job->vdm_state_bo, job->vdm_state_vma, true);
-
-err_callstack:
-   powervr_bo_vma_destroy(job->callstack_bo, job->callstack_vma, false);
-
+err:
+   powervr_job_ctx_fini(job);
    return false;
 }
 
 void powervr_job_ctx_fini(struct powervr_job_ctx *job)
 {
-   if (job->ctx)
+   if (job->ctx) {
       pvr_drm_ctx_destroy(job->ctx);
-
-   for (unsigned i = 0; i < ARRAY_SIZE(job->programs); i++) {
-      struct powervr_job_programs *programs = &job->programs[i];
-
-      if (!programs->sr_state_bo)
-         continue;
-
-      powervr_pool_alloc_unref(&programs->pt_load_pds.alloc);
-      powervr_pool_alloc_unref(&programs->pt_store_pds.alloc);
-      powervr_pool_alloc_unref(&programs->sr_load_pds.alloc);
-      powervr_pool_alloc_unref(&programs->sr_store_pds.alloc);
-
-      powervr_bo_vma_destroy(programs->pt_state_bo,
-                             programs->pt_state_vma, true);
-      powervr_bo_vma_destroy(programs->sr_state_bo,
-                             programs->sr_state_vma, true);
+      job->ctx = NULL;
    }
 
-   if (job->sr_load_usc.block)
-      powervr_pool_alloc_unref(&job->sr_load_usc);
-   if (job->sr_store_usc.block)
-      powervr_pool_alloc_unref(&job->sr_store_usc);
-   if (job->sr_code.block)
-      powervr_pool_alloc_unref(&job->sr_code);
+   for (unsigned i = 0; i < ARRAY_SIZE(job->programs); i++)
+      powervr_job_programs_fini(&job->programs[i]);
 
-   powervr_bo_vma_destroy(job->border_bo, job->border_vma, true);
-   powervr_bo_vma_destroy(job->geom_state_bo, job->geom_state_vma, true);
-   powervr_bo_vma_destroy(job->vdm_state_bo, job->vdm_state_vma, true);
-   powervr_bo_vma_destroy(job->callstack_bo, job->callstack_vma, false);
+   if (job->sr_load_usc.block) {
+      powervr_pool_alloc_unref(&job->sr_load_usc);
+      job->sr_load_usc = (struct powervr_pool_alloc){ 0 };
+   }
+   if (job->sr_store_usc.block) {
+      powervr_pool_alloc_unref(&job->sr_store_usc);
+      job->sr_store_usc = (struct powervr_pool_alloc){ 0 };
+   }
+   if (job->sr_code.block) {
+      powervr_pool_alloc_unref(&job->sr_code);
+      job->sr_code = (struct powervr_pool_alloc){ 0 };
+   }
+
+   powervr_local_bo_destroy(&job->border);
+   powervr_local_bo_destroy(&job->geom_state);
+   powervr_local_bo_destroy(&job->vdm_state);
+   powervr_local_bo_destroy(&job->callstack);
 }
+
 /* ---------------------------------------------------------------------- */
 /* Compute (CDM)                                                           */
 /* ---------------------------------------------------------------------- */
@@ -589,73 +439,12 @@ powervr_cdm_pds_data_units(uint32_t data_dw)
            _once = NULL;                                                     \
         }))
 
-static bool
-powervr_compute_bo_create(struct powervr_screen *screen,
-                          uint64_t size,
-                          uint64_t alignment,
-                          struct pvr_drm_bo **bo_out,
-                          struct pvr_drm_vma **vma_out,
-                          pvr_dev_addr_t *addr_out)
-{
-   struct pvr_drm_heap *heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
-   struct pvr_drm_bo *bo = NULL;
-   struct pvr_drm_vma *vma = NULL;
-   pvr_dev_addr_t addr = PVR_DEV_ADDR_INVALID;
-   int ret;
-
-   /* Publish only fully created objects: a failed call leaves every
-    * out-parameter null so the caller's cleanup cannot revisit a release.
-    */
-   *bo_out = NULL;
-   *vma_out = NULL;
-   if (addr_out)
-      *addr_out = PVR_DEV_ADDR_INVALID;
-
-   ret = pvr_drm_bo_create(screen->drm,
-                           size,
-                           alignment,
-                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                           &bo);
-   if (ret)
-      return false;
-
-   ret = pvr_drm_vma_alloc(heap, size, alignment, &vma);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(vma, bo, 0, size, &addr);
-   if (ret)
-      goto err_vma;
-
-   *bo_out = bo;
-   *vma_out = vma;
-   if (addr_out)
-      *addr_out = addr;
-
-   return true;
-
-err_vma:
-   pvr_drm_vma_free(vma);
-
-err_bo:
-   pvr_drm_bo_unref(bo);
-   return false;
-}
-
 static void
 powervr_compute_sr_fini(struct powervr_compute_sr *sr)
 {
-   /* Idempotent: every field is cleared as soon as it is released, so a
-    * second fini (an error path followed by the context fini) is a no-op.
-    */
-   if (sr->load_pds.alloc.block) {
-      powervr_pool_alloc_unref(&sr->load_pds.alloc);
-      sr->load_pds = (struct powervr_pds_upload){ 0 };
-   }
-   if (sr->store_pds.alloc.block) {
-      powervr_pool_alloc_unref(&sr->store_pds.alloc);
-      sr->store_pds = (struct powervr_pds_upload){ 0 };
-   }
+   powervr_pds_upload_fini(&sr->load_pds);
+   powervr_pds_upload_fini(&sr->store_pds);
+
    if (sr->load_usc.block) {
       powervr_pool_alloc_unref(&sr->load_usc);
       sr->load_usc = (struct powervr_pool_alloc){ 0 };
@@ -665,16 +454,7 @@ powervr_compute_sr_fini(struct powervr_compute_sr *sr)
       sr->store_usc = (struct powervr_pool_alloc){ 0 };
    }
 
-   if (sr->state_vma) {
-      pvr_drm_vma_unmap(sr->state_vma);
-      pvr_drm_vma_free(sr->state_vma);
-      sr->state_vma = NULL;
-   }
-
-   if (sr->state_bo) {
-      pvr_drm_bo_unref(sr->state_bo);
-      sr->state_bo = NULL;
-   }
+   powervr_local_bo_destroy(&sr->state);
 }
 
 static bool
@@ -691,15 +471,13 @@ powervr_compute_sr_init(struct powervr_screen *screen,
    struct powervr_compute_sr s = { 0 };
    pdsc_program *store, *load;
    uint32_t store_off, load_off;
-   pvr_dev_addr_t state_addr;
 
-   if (!powervr_compute_bo_create(screen,
-                                  ROGUE_LLS_USC_SHARED_REGS_BUFFER_SIZE +
-                                     ROGUE_LLS_SHARED_REGS_RESERVE_SIZE,
-                                  64,
-                                  &s.state_bo,
-                                  &s.state_vma,
-                                  &state_addr))
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 ROGUE_LLS_USC_SHARED_REGS_BUFFER_SIZE +
+                                    ROGUE_LLS_SHARED_REGS_RESERVE_SIZE,
+                                 64,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, false,
+                                 &s.state))
       return false;
 
    if (!powervr_pool_upload_usc(&screen->usc_pool,
@@ -732,8 +510,8 @@ powervr_compute_sr_init(struct powervr_screen *screen,
    pdsc_patch_shared_storing(
       store,
       &(struct pdsc_shared_storing_arguments){
-         .values = { state_addr.addr,
-                     state_addr.addr + ROGUE_LLS_SHARED_REGS_RESERVE_SIZE },
+         .values = { s.state.addr.addr,
+                     s.state.addr.addr + ROGUE_LLS_SHARED_REGS_RESERVE_SIZE },
          .temps = store_precomp->temps,
          .addr = store_off,
       },
@@ -754,8 +532,8 @@ powervr_compute_sr_init(struct powervr_screen *screen,
    pdsc_patch_shared_storing(
       load,
       &(struct pdsc_shared_storing_arguments){
-         .values = { state_addr.addr,
-                     state_addr.addr + ROGUE_LLS_SHARED_REGS_RESERVE_SIZE },
+         .values = { s.state.addr.addr,
+                     s.state.addr.addr + ROGUE_LLS_SHARED_REGS_RESERVE_SIZE },
          .temps = load_precomp->temps,
          .addr = load_off,
       },
@@ -781,7 +559,6 @@ powervr_compute_ctx_init(struct powervr_screen *screen,
    uint64_t static_state[8] = { 0 };
    uint32_t *dw = (uint32_t *)&static_state[1];
    uint32_t store_data_size = 0;
-   pvr_dev_addr_t state_addr;
    int ret;
 
    memset(compute, 0, sizeof(*compute));
@@ -789,40 +566,37 @@ powervr_compute_ctx_init(struct powervr_screen *screen,
    compute->usc_unified_size =
       DIV_ROUND_UP(64, ROGUE_VDMCTRL_PDS_STATE0_USC_UNIFIED_SIZE_UNIT_SIZE);
 
-   if (!powervr_compute_bo_create(screen,
-                                  rogue_get_cdm_context_resume_buffer_size(
-                                     dev_info),
-                                  rogue_get_cdm_context_resume_buffer_alignment(
-                                     dev_info),
-                                  &compute->state_bo,
-                                  &compute->state_vma,
-                                  &state_addr))
+   if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                 rogue_get_cdm_context_resume_buffer_size(
+                                    dev_info),
+                                 rogue_get_cdm_context_resume_buffer_alignment(
+                                    dev_info),
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, false,
+                                 &compute->state))
       return false;
 
    for (unsigned i = 0; i < ARRAY_SIZE(compute->sr); i++) {
       if (!powervr_compute_sr_init(screen,
                                    &compute->sr[i],
                                    &store_data_size))
-         goto err_sr;
+         goto err;
    }
 
    /* A zero-filled source for shared-memory initialization. */
    {
       void *map;
 
-      if (!powervr_compute_bo_create(screen,
-                                     POWERVR_COMPUTE_ZERO_SIZE,
-                                     4096,
-                                     &compute->zero_bo,
-                                     &compute->zero_vma,
-                                     &compute->zero_addr))
-         goto err_sr;
+      if (!powervr_local_bo_create(screen, DRM_PVR_HEAP_GENERAL,
+                                    POWERVR_COMPUTE_ZERO_SIZE, 4096,
+                                    DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
+                                    false, &compute->zero))
+         goto err;
 
-      if (pvr_drm_bo_map(compute->zero_bo, NULL, &map))
-         goto err_zero;
+      if (pvr_drm_bo_map(compute->zero.bo, NULL, &map))
+         goto err;
 
       memset(map, 0, POWERVR_COMPUTE_ZERO_SIZE);
-      pvr_drm_bo_unmap(compute->zero_bo, false);
+      pvr_drm_bo_unmap(compute->zero.bo, false);
    }
 
    /* Fence terminate program: releases the shared partitions at the end of
@@ -838,7 +612,7 @@ powervr_compute_ctx_init(struct powervr_screen *screen,
                                    pdsc_program_data_size(p),
                                    &compute->fence_terminate_pds)) {
          ralloc_free(p);
-         goto err_zero;
+         goto err;
       }
 
       pdsc_patch_fence_terminate(p, compute->fence_terminate_pds.map);
@@ -940,70 +714,30 @@ powervr_compute_ctx_init(struct powervr_screen *screen,
 
    ret = pvr_drm_ctx_create(screen->drm, &desc, &compute->ctx);
    if (ret)
-      goto err_fence_terminate;
+      goto err;
 
    return true;
 
-err_fence_terminate:
-   powervr_pool_alloc_unref(&compute->fence_terminate_pds.alloc);
-
-err_zero:
-   if (compute->zero_vma) {
-      pvr_drm_vma_unmap(compute->zero_vma);
-      pvr_drm_vma_free(compute->zero_vma);
-      compute->zero_vma = NULL;
-   }
-
-   if (compute->zero_bo) {
-      pvr_drm_bo_unref(compute->zero_bo);
-      compute->zero_bo = NULL;
-   }
-
-err_sr:
-   for (unsigned i = 0; i < ARRAY_SIZE(compute->sr); i++)
-      powervr_compute_sr_fini(&compute->sr[i]);
-
-   if (compute->state_vma) {
-      pvr_drm_vma_unmap(compute->state_vma);
-      pvr_drm_vma_free(compute->state_vma);
-      compute->state_vma = NULL;
-   }
-
-   if (compute->state_bo) {
-      pvr_drm_bo_unref(compute->state_bo);
-      compute->state_bo = NULL;
-   }
-
+err:
+   powervr_compute_ctx_fini(compute);
    return false;
 }
 
 void
 powervr_compute_ctx_fini(struct powervr_compute_ctx *compute)
 {
-   if (compute->ctx)
+   if (compute->ctx) {
       pvr_drm_ctx_destroy(compute->ctx);
+      compute->ctx = NULL;
+   }
 
-   if (compute->fence_terminate_pds.alloc.block)
-      powervr_pool_alloc_unref(&compute->fence_terminate_pds.alloc);
+   powervr_pds_upload_fini(&compute->fence_terminate_pds);
 
    for (unsigned i = 0; i < ARRAY_SIZE(compute->sr); i++)
       powervr_compute_sr_fini(&compute->sr[i]);
 
-   if (compute->zero_vma) {
-      pvr_drm_vma_unmap(compute->zero_vma);
-      pvr_drm_vma_free(compute->zero_vma);
-   }
-
-   if (compute->zero_bo)
-      pvr_drm_bo_unref(compute->zero_bo);
-
-   if (compute->state_vma) {
-      pvr_drm_vma_unmap(compute->state_vma);
-      pvr_drm_vma_free(compute->state_vma);
-   }
-
-   if (compute->state_bo)
-      pvr_drm_bo_unref(compute->state_bo);
+   powervr_local_bo_destroy(&compute->zero);
+   powervr_local_bo_destroy(&compute->state);
 }
 
 /* Workgroup geometry. */
@@ -1184,7 +918,7 @@ powervr_compute_fw_stream(struct powervr_context *ctx,
          ROGUE_CR_TPU_BORDER_COLOUR_TABLE_CDM_header
       };
 
-      v.border_colour_table_address = PVR_DEV_ADDR(ctx->job.border_addr);
+      v.border_colour_table_address = ctx->job.border.addr;
       ROGUE_CR_TPU_BORDER_COLOUR_TABLE_CDM_pack(dw, &v);
       dw += ROGUE_CR_TPU_BORDER_COLOUR_TABLE_CDM_length;
    }
@@ -1204,7 +938,7 @@ powervr_compute_fw_stream(struct powervr_context *ctx,
          ROGUE_CR_CDM_CONTEXT_STATE_BASE_header
       };
 
-      v.addr = pvr_drm_vma_addr(compute->state_vma);
+      v.addr = compute->state.addr;
       ROGUE_CR_CDM_CONTEXT_STATE_BASE_pack(dw, &v);
       dw += ROGUE_CR_CDM_CONTEXT_STATE_BASE_length;
    }
@@ -1514,7 +1248,7 @@ powervr_launch_grid(struct pipe_context *pctx,
          .global_base_group = { info->grid_base[0],
                                 info->grid_base[1],
                                 info->grid_base[2] },
-         .zero_addr = compute->zero_addr.addr,
+         .zero_addr = compute->zero.addr.addr,
          .zero_start = cs_data->cs.shmem.start,
          .zero_count = (cs_data->cs.zero_shmem && !cs_data->cs.global_shmem)
                           ? cs_data->cs.shmem.count

@@ -1838,7 +1838,7 @@ powervr_batch_submit(struct powervr_batch *batch)
          (frag.zls.zstore_format == ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT ||
           frag.zls.zstore_format == ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT);
    }
-   frag.border_table_addr = PVR_DEV_ADDR(ctx->job.border_addr);
+   frag.border_table_addr = ctx->job.border.addr;
    frag.oclqry_addr = powervr_query_batch_has_visibility(batch)
                          ? powervr_query_vis_addr(ctx)
                          : PVR_DEV_ADDR_INVALID;
@@ -1933,7 +1933,7 @@ powervr_batch_submit(struct powervr_batch *batch)
                                     &(struct pvr_rogue_geom_state_params){
                                        .ctrl_stream_addr = vdm_alloc.dev_addr,
                                        .border_colour_table_addr =
-                                          PVR_DEV_ADDR(ctx->job.border_addr),
+                                          ctx->job.border.addr,
                                        .rgn_headers_stride = batch->rt->rgn_stride,
                                        .geometry_terminate = true,
                                        .force_new_state =
