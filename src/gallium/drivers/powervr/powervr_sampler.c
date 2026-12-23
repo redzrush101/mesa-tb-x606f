@@ -709,9 +709,6 @@ powervr_image_view_rebase(struct powervr_sampler_view *view,
    struct ROGUE_TEXSTATE_IMAGE_WORD0 word0;
    uint64_t texaddr;
 
-   if (!first_layer && layers <= 1)
-      return;
-
    memcpy(word0_dw, view->words, sizeof(word0_dw));
    memcpy(word1_dw, &view->words[1], sizeof(word1_dw));
    ROGUE_TEXSTATE_IMAGE_WORD0_unpack(word0_dw, &word0);
@@ -731,8 +728,7 @@ powervr_image_view_rebase(struct powervr_sampler_view *view,
       texaddr = word1.texaddr.addr;
       texaddr += (uint64_t)first_layer * layer_stride;
       word1.texaddr = PVR_DEV_ADDR(texaddr);
-      if (layers > 1)
-         word1.depth = layers - 1;
+      word1.depth = layers - 1;
       ROGUE_TEXSTATE_IMAGE_WORD1_pack(word1_dw, &word1);
    }
 
@@ -758,18 +754,59 @@ powervr_pack_image_record(uint32_t *dst,
    if (!iv->resource || iv->resource->target == PIPE_BUFFER)
       return false;
 
+   struct pipe_resource *tex = iv->resource;
+   const struct powervr_layout *layout = &powervr_resource(tex)->layout;
+   const unsigned level = iv->u.tex.level;
+   const unsigned first = iv->u.tex.first_layer;
+   const unsigned last = iv->u.tex.last_layer;
+   const bool volume = tex->target == PIPE_TEXTURE_3D;
+   const bool cube = tex->target == PIPE_TEXTURE_CUBE ||
+                     tex->target == PIPE_TEXTURE_CUBE_ARRAY;
+   const bool slice = iv->u.tex.is_2d_view_of_3d;
+   const struct pvr_format *fmt = powervr_rogue_format(iv->format);
+   if (!fmt || !(fmt->bind & PVR_BIND_STORAGE_IMAGE) ||
+       tex->nr_samples > 1 || level > tex->last_level || level >= layout->levels ||
+       layout->total_size > UINT32_MAX || !layout->layer_stride ||
+       util_format_get_blocksize(iv->format) != layout->block_bytes ||
+       layout->block_w != 1 || layout->block_h != 1 ||
+       tex->width0 > 16384 || tex->height0 > 16384 || tex->depth0 > 2048 ||
+       tex->array_size > 2048 || first > last ||
+       (iv->u.tex.single_layer_view && first != last) ||
+       (slice && (!volume || first != last)))
+      return false;
+
+   const unsigned limit = volume ? u_minify(tex->depth0, level) : tex->array_size;
+   if (last >= limit || (volume && !slice && (first || last + 1 != limit)))
+      return false;
+
+   const struct powervr_mip_level *mip = &layout->level[level];
+   if (!layout->twiddled &&
+       (tex->target != PIPE_TEXTURE_2D || !mip->pitch ||
+        mip->pitch % layout->block_bytes || mip->pitch / layout->block_bytes > 32768))
+      return false;
+
    templ.u.tex.first_level = iv->u.tex.level;
    templ.u.tex.last_level = iv->u.tex.level;
 
    if (!powervr_pack_image_view(&view, iv->resource, &templ, dev_info))
       return false;
 
-   if (iv->resource->target == PIPE_TEXTURE_2D_ARRAY ||
-       iv->resource->target == PIPE_TEXTURE_CUBE ||
-       iv->resource->target == PIPE_TEXTURE_CUBE_ARRAY) {
-      const unsigned layers = iv->u.tex.last_layer - iv->u.tex.first_layer + 1;
+   if (cube)
+      memcpy(view.words, view.face_words, sizeof(view.words));
+   if (!volume)
+      powervr_image_view_rebase(&view, first, last - first + 1);
 
-      powervr_image_view_rebase(&view, iv->u.tex.first_layer, layers);
+   /* Set 3 only. Physical dimensions are POT(base) >> level, which can
+    * differ from POT(base >> level). Keep logical bounds in the TPU state.
+    */
+   view.meta[PCO_IMAGE_META_BUFFER_ELEMS] = layout->twiddled
+      ? mip->offset - layout->level[0].offset : 0;
+   view.meta[PCO_IMAGE_META_Z_SLICE] = slice ? first : 0;
+   if (layout->twiddled) {
+      view.meta[PCO_IMAGE_META_Z_SLICE] |=
+         (util_logbase2(mip->width) << 11) |
+         (util_logbase2(mip->height) << 16) |
+         (util_logbase2(mip->depth) << 21);
    }
 
    powervr_fill_image_record(dst, &view);

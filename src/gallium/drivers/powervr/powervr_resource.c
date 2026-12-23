@@ -103,16 +103,12 @@ powervr_resource_layout(struct pipe_screen *pscreen,
                                      templat->nr_samples, templat->bind))
       return false;
 
-   if (!powervr_layout_init(&res->layout,
-                            templat->format,
-                            templat->width0,
-                            templat->height0,
-                            templat->depth0,
-                            templat->array_size,
-                            templat->last_level,
-                            twiddled,
-                            page_size,
-                            templat->nr_samples))
+   if (!powervr_layout_init_target(&res->layout, templat->format,
+                                   templat->width0, templat->height0,
+                                   templat->depth0, templat->array_size,
+                                   templat->last_level, twiddled, page_size,
+                                   templat->nr_samples,
+                                   templat->target == PIPE_TEXTURE_3D))
       return false;
 
    /* ZLS works on 32x32 pixel tiles, so depth/stencil storage must cover a

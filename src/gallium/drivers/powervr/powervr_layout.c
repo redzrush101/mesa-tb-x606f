@@ -225,6 +225,21 @@ powervr_layout_init(struct powervr_layout *layout,
                     unsigned layer_alignment,
                     unsigned samples)
 {
+   return powervr_layout_init_target(layout, format, width, height, depth,
+                                     array_size, last_level, twiddled,
+                                     layer_alignment, samples, depth > 1);
+}
+
+bool
+powervr_layout_init_target(struct powervr_layout *layout, enum pipe_format format,
+                           unsigned width, unsigned height, unsigned depth,
+                           unsigned array_size, unsigned last_level,
+                           bool twiddled, unsigned layer_alignment,
+                           unsigned samples, bool volume)
+{
+   if (!volume && depth > 1)
+      return false;
+
    const struct util_format_description *desc = util_format_description(format);
    const unsigned block_w = MAX2(desc->block.width, 1);
    const unsigned block_h = MAX2(desc->block.height, 1);
@@ -260,6 +275,7 @@ powervr_layout_init(struct powervr_layout *layout,
    memset(layout, 0, sizeof(*layout));
    layout->format = format;
    layout->twiddled = twiddled;
+   layout->volume = volume;
    layout->samples = MAX2(samples, 1);
    layout->block_w = block_w;
    layout->block_h = block_h;
@@ -273,7 +289,7 @@ powervr_layout_init(struct powervr_layout *layout,
       const unsigned pot_h = util_next_power_of_two(base_h);
       const unsigned pot_d = util_next_power_of_two(base_d);
       /* 3D textures tile in 4x4x4 elements; everything else is packed. */
-      const unsigned a = depth > 1 ? 4 : 1;
+      const unsigned a = volume ? 4 : 1;
 
       unsigned level = 0;
       unsigned ew = pot_w, eh = pot_h, ed = pot_d;
@@ -434,7 +450,7 @@ powervr_layout_element_offset(const struct powervr_layout *layout,
 
    uint64_t index;
 
-   if (lvl->depth > 1)
+   if (layout->volume)
       index = powervr_twiddle3d(x, y, z, lvl->width, lvl->height, lvl->depth);
    else
       index = powervr_twiddle2d(x, y, lvl->width, lvl->height);
@@ -461,7 +477,7 @@ powervr_layout_copy_in(const struct powervr_layout *layout,
    const unsigned bb = layout->block_bytes;
    const unsigned lvl_index = layout->levels ? MIN2(level, layout->levels - 1)
                                              : 0;
-   const bool is_3d = layout->level[lvl_index].depth > 1;
+   const bool is_3d = layout->volume;
    const bool scalar_only =
       is_3d || util_format_is_compressed(layout->format);
 
@@ -683,7 +699,7 @@ powervr_layout_copy_out(const struct powervr_layout *layout,
                                                 : 0;
       const struct powervr_mip_level *lvl = &layout->level[lvl_index];
 
-      if (lvl->depth <= 1) {
+      if (!layout->volume) {
          const uint64_t base =
             lvl->offset + (uint64_t)elem_layer * layout->layer_stride;
          struct powervr_twiddle2d_ctx tc;

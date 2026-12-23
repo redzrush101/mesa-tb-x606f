@@ -553,8 +553,8 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
    struct powervr_context *ctx = batch->ctx;
    struct powervr_screen *screen = ctx->screen;
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
-   pco_descriptor_set_data *set =
-      &powervr_stage_data(variant, stage)->common.desc_sets[3];
+   const pco_common_data *common = &powervr_stage_data(variant, stage)->common;
+   const pco_descriptor_set_data *set = &common->desc_sets[3];
    struct powervr_stage_state *st = &ctx->stage[stage];
    struct powervr_pool_alloc alloc;
    uint32_t *map;
@@ -587,11 +587,12 @@ powervr_emit_desc_set3(struct powervr_batch *batch,
       const struct pipe_image_view *iv = &st->images[i];
       struct powervr_resource *res;
 
-      if (!iv->resource)
+      /* A sparse bank can include stale bindings below the highest unit. */
+      if (!(common->native_image_mask & BITFIELD_BIT(i)) || !iv->resource)
          continue;
 
       if (!powervr_pack_image_record(map + base + 12 * i, iv, dev_info))
-         continue;
+         return false;
 
       res = powervr_resource(iv->resource);
       powervr_batch_add_bo(batch,

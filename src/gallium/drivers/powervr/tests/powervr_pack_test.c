@@ -43,6 +43,7 @@
 #include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_nir.h"
+#include "powervr_resource.h"
 #include "powervr_shader.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
@@ -609,6 +610,103 @@ test_tiles_in_flight(const struct pvr_device_info *info)
    CHECK(isp.pipe_enable != 0);
 }
 
+static void
+test_image_records(const struct pvr_device_info *info)
+{
+   struct powervr_resource res = {
+      .base = {
+         .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R32_UINT,
+         .width0 = 33, .height0 = 9, .depth0 = 1, .array_size = 3, .last_level = 1,
+      },
+      .dev_addr = PVR_DEV_ADDR(0x100000),
+   };
+   struct pipe_image_view iv = {
+      .resource = &res.base, .format = PIPE_FORMAT_R32_UINT,
+      .u.tex = { .level = 1, .single_layer_view = true },
+   };
+   uint32_t record[13] = { [12] = 0xfeedface };
+   bool ok = powervr_layout_init_target(&res.layout, res.base.format, 33, 9, 1,
+                                         3, 1, true, 4096, 1, false);
+   CHECK(ok);
+   if (!ok)
+      return;
+
+   for (unsigned layer = 0; layer < 3; layer += 2) {
+      iv.u.tex.first_layer = iv.u.tex.last_layer = layer;
+      ok = powervr_pack_image_record(record, &iv, info);
+      CHECK(ok);
+      if (!ok)
+         return;
+      struct ROGUE_TEXSTATE_IMAGE_WORD1 w;
+      ROGUE_TEXSTATE_IMAGE_WORD1_unpack(record + 2, &w);
+      CHECK_EQ(w.texaddr.addr, 0x100000 + layer * 8192);
+      CHECK_EQ(w.depth, 0);
+      CHECK_EQ(w.baselevel, 1);
+      CHECK_EQ(record[4 + PCO_IMAGE_META_LAYER_SIZE], 8192);
+      CHECK_EQ(record[4 + PCO_IMAGE_META_BUFFER_ELEMS], 4096);
+      CHECK_EQ(record[4 + PCO_IMAGE_META_Z_SLICE], (5u << 11) | (3u << 16));
+      CHECK_EQ(record[12], 0xfeedface);
+   }
+   iv.u.tex.first_layer = iv.u.tex.last_layer = 3;
+   CHECK(!powervr_pack_image_record(record, &iv, info));
+
+   ok = powervr_layout_init_target(&res.layout, res.base.format, 8, 4, 1,
+                                    1, 0, true, 4096, 1, true);
+   CHECK(ok);
+   if (!ok)
+      return;
+   CHECK_EQ(res.layout.total_size, 512);
+   CHECK_EQ(powervr_layout_element_offset(&res.layout, 0, 0, 0, 4, 0), 256);
+
+   res.base.target = PIPE_TEXTURE_3D;
+   res.base.width0 = 8;
+   res.base.height0 = 4;
+   res.base.depth0 = 2;
+   res.base.array_size = 1;
+   res.base.last_level = 0;
+   iv.u.tex.level = 0;
+   iv.u.tex.first_layer = iv.u.tex.last_layer = 1;
+   iv.u.tex.is_2d_view_of_3d = true;
+   ok = powervr_layout_init_target(&res.layout, res.base.format, 8, 4, 2,
+                                    1, 0, true, 4096, 1, true) &&
+        powervr_pack_image_record(record, &iv, info);
+   CHECK(ok);
+   if (!ok)
+      return;
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 word0;
+   struct ROGUE_TEXSTATE_IMAGE_WORD1 word1;
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(record, &word0);
+   ROGUE_TEXSTATE_IMAGE_WORD1_unpack(record + 2, &word1);
+   CHECK_EQ(word0.textype, ROGUE_TEXSTATE_TEXTYPE_3D);
+   CHECK_EQ(word1.texaddr.addr, 0x100000);
+   CHECK_EQ(word1.depth, 1);
+   CHECK_EQ(record[4 + PCO_IMAGE_META_Z_SLICE], 1 | (3u << 11) | (2u << 16) | (1u << 21));
+
+   res.base.target = PIPE_TEXTURE_2D;
+   res.base.width0 = 37;
+   res.base.height0 = 19;
+   res.base.depth0 = 1;
+   iv.u.tex.first_layer = iv.u.tex.last_layer = 0;
+   iv.u.tex.is_2d_view_of_3d = false;
+   ok = powervr_layout_init(&res.layout, res.base.format, 37, 19, 1,
+                             1, 0, false, 4096, 1) &&
+        powervr_layout_set_linear_2d_pitch(&res.layout, 192, 19) &&
+        powervr_pack_image_record(record, &iv, info);
+   CHECK(ok);
+   if (!ok)
+      return;
+   struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 stride;
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(record, &word0);
+   ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(record + 2, &stride);
+   CHECK_EQ(word0.textype, ROGUE_TEXSTATE_TEXTYPE_STRIDE);
+   CHECK_EQ(word0.width, 36);
+   CHECK_EQ(word0.height, 18);
+   CHECK_EQ(stride.stride, 47);
+   CHECK_EQ(stride.num_mip_levels, 1);
+   CHECK_EQ(stride.texaddr.addr, 0x100000);
+   CHECK_EQ(record[4 + PCO_IMAGE_META_BUFFER_ELEMS], 0);
+   CHECK_EQ(record[12], 0xfeedface);
+}
 
 static void
 test_layout(void)
@@ -2038,6 +2136,7 @@ int main(void)
    test_vs_limits(&info);
    test_tiles_in_flight(&info);
    test_layout();
+   test_image_records(&info);
    test_layout_external_pitch();
    test_transfer_sync_flags();
    test_xfb_counts();

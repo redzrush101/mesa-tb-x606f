@@ -280,6 +280,10 @@ typedef struct _pco_common_data {
    bool image_2d_view_of_3d;
    bool sampler_2d_view_of_3d;
    bool image_sliced_view_of_3d;
+   /* Native set 3: byte mip delta in BUFFER_ELEMS; Z_SLICE is 11 bits
+    * followed by three 5-bit log2 physical extents. Zero for Vulkan. */
+   unsigned native_image_slots;
+   uint32_t native_image_mask;
    bool multiview;
 } pco_common_data;
 

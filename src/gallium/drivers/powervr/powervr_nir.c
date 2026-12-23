@@ -384,9 +384,9 @@ powervr_lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          stride *= glsl_get_length(nir_deref_instr_parent(d)->type);
       }
 
-      if (!const_unit)
+      if (!const_unit || unit >= lower->image_binding_count)
          lower->image_used_mask = (1u << lower->image_binding_count) - 1;
-      else if (unit < lower->image_binding_count)
+      else
          lower->image_used_mask |= 1u << unit;
    }
 
@@ -560,6 +560,9 @@ bool powervr_lower_nir_resources(nir_shader *nir,
    }
 
    if (lower->image_used_mask) {
+      data->common.native_image_slots = lower->image_binding_count;
+      data->common.native_image_mask = lower->image_used_mask;
+      data->common.image_2d_view_of_3d = true;
       pco_descriptor_set_data *set =
          &data->common.desc_sets[POWERVR_DESC_SET_IMAGE];
 

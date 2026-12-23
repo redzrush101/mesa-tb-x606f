@@ -36,6 +36,7 @@ struct powervr_mip_level {
 struct powervr_layout {
    enum pipe_format format;
    bool twiddled;
+   bool volume;
    unsigned samples;
 
    unsigned block_w;
@@ -68,6 +69,14 @@ bool powervr_layout_init(struct powervr_layout *layout,
                          bool twiddled,
                          unsigned layer_alignment,
                          unsigned samples);
+
+/* An actual 3D resource remains tiled in 4x4x4 blocks at depth one. */
+bool powervr_layout_init_target(struct powervr_layout *layout,
+                                enum pipe_format format,
+                                unsigned width, unsigned height, unsigned depth,
+                                unsigned array_size, unsigned last_level,
+                                bool twiddled, unsigned layer_alignment,
+                                unsigned samples, bool volume);
 
 /* Row pitch in bytes of a level for reporting. Twiddled layouts have no CPU
  * stride; the returned value is the packed row width, not an address step.

@@ -38,6 +38,7 @@ struct state {
    pco_ctx *ctx;
    pco_skip_tex_fixup_cb skip_fixup;
    void *fixup_cb_data;
+   bool native_nonatomic_io;
 };
 
 static struct pco_tex_ref
@@ -109,6 +110,8 @@ static bool lower_tex_query_basic(nir_builder *b,
       nir_def *is_array = nir_imm_bool(b, tex->is_array);
       nir_def *is_image = nir_imm_bool(b, false);
       nir_def *lod = get_src_def(tex, nir_tex_src_lod);
+      if (!lod)
+         lod = nir_imm_int(b, 0);
       nir_def *size_comps = usclib_tex_state_size(b,
                                                   tex_state,
                                                   num_comps,
@@ -1924,6 +1927,36 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
 }
 
 static bool
+needs_image_flush(struct state *state, nir_shader *nir, unsigned set, unsigned binding)
+{
+   if (state->data->common.native_image_slots)
+      return state->native_nonatomic_io;
+   return image_desc_has_nonatomic_io(nir, set, binding);
+}
+
+static nir_def *
+finish_image_access(nir_builder *b, nir_if *guard, nir_def *result)
+{
+   if (!guard)
+      return result;
+   if (!result) {
+      nir_pop_if(b, guard);
+      return NULL;
+   }
+   nir_push_else(b, guard);
+   nir_def *zero = nir_imm_zero(b, result->num_components, result->bit_size);
+   nir_pop_if(b, guard);
+   return nir_if_phi(b, result, zero);
+}
+
+static nir_def *
+native_image_extent(nir_builder *b, nir_def *packed, unsigned axis)
+{
+   nir_def *log2_size = nir_ubitfield_extract_imm(b, packed, 11 + 5 * axis, 5);
+   return nir_ishl(b, nir_imm_int(b, 1), log2_size);
+}
+
+static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
    struct state *state = cb_data;
@@ -1975,6 +2008,20 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned binding = nir_scalar_as_uint(scalar);
 
    nir_def *elem = nir_channel(b, intr->src[0].ssa, 2);
+   const bool native = data->common.native_image_slots && !ia &&
+                       image_dim != GLSL_SAMPLER_DIM_BUF;
+   nir_def *valid = NULL;
+   if (native) {
+      /* Constant valid slots have a sufficient prefix; dynamic/invalid
+       * indices reserve the entire bank. Never read an out-of-bank record. */
+      valid = nir_ult(b, elem, nir_imm_int(b, data->common.native_image_slots));
+      elem = nir_bcsel(b, valid, elem, nir_imm_int(b, 0));
+      nir_def *stride = nir_load_tex_meta_pco(b, 1, elem,
+                                              .desc_set = desc_set,
+                                              .binding = binding,
+                                              .component = PCO_IMAGE_META_LAYER_SIZE);
+      valid = nir_iand(b, valid, nir_ine_imm(b, stride, 0));
+   }
 
    if (intr->intrinsic == nir_intrinsic_image_deref_size) {
       if (image_dim == GLSL_SAMPLER_DIM_BUF) {
@@ -2032,6 +2079,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          image_size = nir_vector_insert_imm(b, image_size, z_count, 2);
       }
 
+      if (native)
+         image_size = nir_bcsel(b, valid, image_size,
+                                nir_imm_zero(b, intr->def.num_components, 32));
       nir_def_rewrite_uses(&intr->def, image_size);
       nir_instr_remove(&intr->instr);
       return true;
@@ -2250,6 +2300,22 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (coords)
       coords = nir_trim_vector(b, coords, num_coord_comps);
 
+   nir_if *guard = NULL;
+   if (native) {
+      /* Cube image coordinates count faces, not cubes. A 2D view of 3D
+       * is checked in XY only; its Z was validated while packing. */
+      bool faces = image_dim == GLSL_SAMPLER_DIM_CUBE;
+      nir_def *size = usclib_tex_state_size(
+         b, tex_state, nir_imm_int(b, num_coord_comps),
+         nir_imm_int(b, faces ? GLSL_SAMPLER_DIM_2D : image_dim),
+         nir_imm_bool(b, faces || is_array), nir_imm_bool(b, true), lod);
+      data->common.uses.usclib = true;
+      for (unsigned c = 0; c < num_coord_comps; c++)
+         valid = nir_iand(b, valid, nir_ult(b, nir_channel(b, coords, c),
+                                            nir_channel(b, size, c)));
+      guard = nir_push_if(b, valid);
+   }
+
    if (intr->intrinsic == nir_intrinsic_image_deref_atomic ||
        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
       nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
@@ -2275,7 +2341,42 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       nir_def *twiddled_offset = NULL;
       nir_def *array_index = NULL;
-      switch (image_dim) {
+      if (native) {
+         nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                               .desc_set = desc_set, .binding = binding);
+         nir_def *packed = nir_channel(b, meta, PCO_IMAGE_META_Z_SLICE);
+         nir_def *extent = nir_vec3(b, native_image_extent(b, packed, 0),
+                                    native_image_extent(b, packed, 1),
+                                    native_image_extent(b, packed, 2));
+         nir_def *kind = nir_iand_imm(b, nir_channel(b, tex_state, 0), 7);
+         nir_def *index;
+         if (image_dim == GLSL_SAMPLER_DIM_3D) {
+            index = usclib_twiddle3d(b, coords, extent);
+         } else {
+            nir_def *xy = nir_channels(b, coords, 3);
+            index = usclib_twiddle2d(b, xy, nir_channels(b, extent, 3));
+            if (is_array) {
+               array_index = nir_channel(b, coords, 2);
+            } else {
+               nir_def *pitch = nir_iadd_imm(b,
+                  nir_iand_imm(b, nir_channel(b, tex_state, 2), 0x7fff), 1);
+               nir_def *linear = nir_iadd(b, nir_channel(b, xy, 0),
+                  nir_imul(b, nir_channel(b, xy, 1), pitch));
+               index = nir_bcsel(b, nir_ieq_imm(b, kind, ROGUE_TEXSTATE_TEXTYPE_STRIDE),
+                                  linear, index);
+               nir_if *volume = nir_push_if(b, nir_ieq_imm(b, kind, ROGUE_TEXSTATE_TEXTYPE_3D));
+               nir_def *xyz = nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                                       nir_iand_imm(b, packed, 0x7ff));
+               nir_def *slice = usclib_twiddle3d(b, xyz, extent);
+               nir_pop_if(b, volume);
+               index = nir_if_phi(b, slice, index);
+            }
+         }
+         twiddled_offset = nir_iadd(b, nir_ishl_imm(b, index, 2),
+                                    nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      } else switch (image_dim) {
+      /* Other frontends keep their original descriptor layout. */
+
       case GLSL_SAMPLER_DIM_1D: {
          twiddled_offset = nir_channel(b, coords, 0);
          twiddled_offset =
@@ -2385,12 +2486,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             addr_data,
             .access = nir_intrinsic_access(intr),
             .atomic_op = atomic_op);
+         if (needs_image_flush(state, b->shader, desc_set, binding))
+            nir_dma_flush_pco(b, addr);
+         atomic_swap = finish_image_access(b, guard, atomic_swap);
          nir_def_rewrite_uses(&intr->def, atomic_swap);
          nir_instr_remove(&intr->instr);
-
-         if (image_desc_has_nonatomic_io(b->shader, desc_set, binding))
-            nir_dma_flush_pco(b, addr);
-
          return true;
       }
 
@@ -2406,12 +2506,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                addr_data,
                                .access = nir_intrinsic_access(intr),
                                .atomic_op = atomic_op);
+      if (needs_image_flush(state, b->shader, desc_set, binding))
+         nir_dma_flush_pco(b, addr);
+      atomic = finish_image_access(b, guard, atomic);
       nir_def_rewrite_uses(&intr->def, atomic);
       nir_instr_remove(&intr->instr);
-
-      if (image_desc_has_nonatomic_io(b->shader, desc_set, binding))
-         nir_dma_flush_pco(b, addr);
-
       return true;
    }
 
@@ -2481,7 +2580,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       coords = nir_pad_vector(b, coords, 3);
       coords = nir_vector_insert_imm(b, coords, layer, 2);
       is_array = true;
-   } else if (data->common.image_2d_view_of_3d &&
+   } else if (!native && data->common.image_2d_view_of_3d &&
               image_dim == GLSL_SAMPLER_DIM_2D && !is_array) {
       image_dim = GLSL_SAMPLER_DIM_3D;
 
@@ -2567,15 +2666,44 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       }
    }
 
-   nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
-
-   nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
-
-   if (is_load) {
-      nir_def_rewrite_uses(&intr->def, &smp->def);
-      nir_instr_remove(&intr->instr);
-      return true;
+   /* The GL image2D unit may be rebound between a real 2D image and a
+    * single slice of a volume without changing the shader. Keep the 2D
+    * SMP encoding for ordinary 2D descriptors (including STRIDE).
+    */
+   nir_if *slice_view = NULL;
+   nir_def *slice_result = NULL;
+   if (native && image_dim == GLSL_SAMPLER_DIM_2D && !is_array) {
+      nir_def *kind = nir_iand_imm(b, nir_channel(b, tex_state, 0), 7);
+      slice_view = nir_push_if(b, nir_ieq_imm(b, kind, ROGUE_TEXSTATE_TEXTYPE_3D));
+      nir_def *packed = nir_load_tex_meta_pco(b, 1, elem,
+                                              .desc_set = desc_set,
+                                              .binding = binding,
+                                              .component = PCO_IMAGE_META_Z_SLICE);
+      nir_def *z = nir_iand_imm(b, packed, 0x7ff);
+      pco_smp_params slice = params;
+      slice.sampler_dim = GLSL_SAMPLER_DIM_3D;
+      slice.coords = nir_vec3(b, nir_channel(b, params.coords, 0),
+                              nir_channel(b, params.coords, 1),
+                              hw_int_support ? z : nir_u2f32(b, z));
+      nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &slice);
+      nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
+      if (is_load)
+         slice_result = &smp->def;
+      nir_push_else(b, slice_view);
    }
+
+   nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
+   nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
+   nir_def *result = is_load ? &smp->def : NULL;
+   if (slice_view) {
+      nir_pop_if(b, slice_view);
+      if (is_load)
+         result = nir_if_phi(b, slice_result, result);
+   }
+
+   result = finish_image_access(b, guard, result);
+   if (is_load)
+      nir_def_rewrite_uses(&intr->def, result);
 
    nir_instr_remove(&intr->instr);
    return true;
@@ -2587,6 +2715,10 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx)
       .data = data,
       .ctx = ctx,
    };
+
+   /* Native storage images all share set 3 binding 0. Scan before mutation. */
+   if (data->common.native_image_slots)
+      state.native_nonatomic_io = image_desc_has_nonatomic_io(shader, 3, 0);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_image,
