@@ -54,13 +54,7 @@ struct pvr_descriptor_set_layout {
    uint32_t stage_flags; /** Which stages can use this binding. */
 
    unsigned size; /** Size in bytes. */
-
-   /** Whether the layout can be represented in a compiled-pipeline key. */
-   bool cache_key_supported;
 };
-
-bool pvr_descriptor_type_supported(VkDescriptorType type);
-unsigned pvr_descriptor_size(VkDescriptorType type);
 
 struct pvr_descriptor_pool {
    struct vk_object_base base;

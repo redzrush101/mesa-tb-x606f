@@ -35,7 +35,6 @@
 #include "pvr_entrypoints.h"
 #include "pvr_instance.h"
 #include "pvr_macros.h"
-#include "pvr_pipeline_cache_version.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
 
@@ -1117,24 +1116,15 @@ pvr_get_device_uuid(const struct pvr_device_info *dev_info,
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 
-void
+static void
 pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                    uint8_t uuid_out[const static BLAKE3_KEY_LEN])
 {
-   /* Fixed-width little-endian revisions keep the UUID stable on every host
-    * byte order and change the Vulkan cache UUID and the Mesa disk namespace
-    * together.
+   /* A distinct version tag keeps the Vulkan cache UUID and the Mesa disk
+    * namespace from reusing entries written for the removed compiled-pipeline
+    * cache.
     */
-   const uint8_t revisions[8] = {
-      PVR_PIPELINE_CACHE_VERSION & 0xff,
-      (PVR_PIPELINE_CACHE_VERSION >> 8) & 0xff,
-      (PVR_PIPELINE_CACHE_VERSION >> 16) & 0xff,
-      PVR_PIPELINE_CACHE_VERSION >> 24,
-      PVR_PIPELINE_CACHE_WIRE_VERSION & 0xff,
-      (PVR_PIPELINE_CACHE_WIRE_VERSION >> 8) & 0xff,
-      (PVR_PIPELINE_CACHE_WIRE_VERSION >> 16) & 0xff,
-      PVR_PIPELINE_CACHE_WIRE_VERSION >> 24,
-   };
+   static const char cache_version[] = "pvr-vk-cache-2";
    static const char *cache_str = "cache";
    blake3_hasher blake3_ctx;
 
@@ -1143,7 +1133,9 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
    _mesa_blake3_update(&blake3_ctx,
                      pdevice->device_uuid,
                      sizeof(pdevice->device_uuid));
-   _mesa_blake3_update(&blake3_ctx, revisions, sizeof(revisions));
+   _mesa_blake3_update(&blake3_ctx,
+                     cache_version,
+                     sizeof(cache_version) - 1);
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 
