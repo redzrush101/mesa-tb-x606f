@@ -362,8 +362,22 @@ test_completion(struct powervr_screen *screen)
    CHECK(!live_handles);
 }
 
+static void
+test_internal_draw_visibility(void)
+{
+   struct powervr_query q = { 0 };
+   struct powervr_context ctx = { .query.active = &q, .internal_draw = true };
+   struct powervr_batch batch = { .vis_slot = 7 };
+   uint32_t slot;
+
+   CHECK(powervr_query_prepare_batch(&ctx, &batch, &slot) && slot == UINT32_MAX);
+   ctx.internal_draw = false;
+   CHECK(powervr_query_prepare_batch(&ctx, &batch, &slot) && slot == 7);
+}
+
 int main(void)
 {
+   test_internal_draw_visibility();
    static struct powervr_screen screen;
    static struct powervr_context ctx;
    static nir_shader nir;

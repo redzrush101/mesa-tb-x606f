@@ -532,7 +532,7 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
 
    *slot_out = UINT32_MAX;
 
-   if (!q || qs->paused)
+   if (!q || qs->paused || ctx->internal_draw)
       return true;
 
    if (batch->vis_slot != UINT32_MAX) {
