@@ -931,6 +931,17 @@ int main(void)
    screen.base.fence_reference(&screen.base, &ctx.last_submit, NULL);
    CHECK(!live_handles);
 
+   /* A vertex shader without attributes needs only a small PDS program. */
+   shader.vs_data.vs.attribs[VERT_ATTRIB_GENERIC0].count = 0;
+   shader.vs_data.common.vtxins = 0;
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
+   const unsigned before_attribless = batch.vdm.size;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size > before_attribless);
+   shader.vs_data.vs.attribs[VERT_ATTRIB_GENERIC0].count = 4;
+   shader.vs_data.common.vtxins = 4;
+   powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
+
    test_stencil_facing(&ctx, &batch);
    test_late_clear(&ctx, &batch);
    test_xfb_packets(&ctx, &batch, &res);

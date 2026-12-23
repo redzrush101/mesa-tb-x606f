@@ -690,10 +690,10 @@ powervr_vs_pds_upload(struct powervr_batch *batch,
                                      raw))
       return false;
 
-   /* Recheck the layout rather than trusting that the pool rounded the same
-    * way.
+   /* The data section is padded to its 16-byte granule. Programs without
+    * vertex attributes are smaller than that.
     */
-   if (raw->data_dwords != t->data_dwords ||
+   if (raw->data_dwords < t->data_dwords ||
        raw->code_dwords != t->code_dwords ||
        raw->code_offset % sizeof(uint32_t) != 0 ||
        raw->code_offset < raw->data_offset ||
