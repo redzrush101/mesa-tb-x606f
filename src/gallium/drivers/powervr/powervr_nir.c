@@ -211,17 +211,6 @@ powervr_lower_load_ubo(nir_builder *b,
       elem = nir_iadd_imm(b, intr->src[0].ssa, -1);
    }
 
-   /* Track the highest constant access so the inline bank can cover reads
-    * that cross the declared block size (e.g. the tail of a vec3).
-    */
-   if (nir_src_is_const(intr->src[1])) {
-      const unsigned end = (nir_src_as_uint(intr->src[1]) +
-                            intr->num_components * (intr->def.bit_size / 8) + 3) /
-                           4;
-
-      lower->max_ubo_dword = MAX2(lower->max_ubo_dword, end);
-   }
-
    /* PCO expects {packed descriptor, element}. The buffer byte offset stays
     * in source 1 and is added by the translator.
     */

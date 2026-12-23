@@ -173,7 +173,10 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
       nir_def *uniform = nir_load_ubo(&b, 4, 32, zero, zero, .align_mul = 16, .range = 16);
-      nir_store_output(&b, nir_fadd(&b, &tex->def, uniform), zero, .src_type = nir_type_float32,
+      nir_def *block = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 16368),
+                                   .align_mul = 16, .range_base = 16368, .range = 16);
+      nir_def *color = nir_fadd(&b, &tex->def, nir_fmul(&b, block, uniform));
+      nir_store_output(&b, color, zero, .src_type = nir_type_float32,
          .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
       if (depth)
          nir_store_output(&b, nir_channel(&b, val, 0), zero, .src_type = nir_type_float32,
@@ -303,6 +306,7 @@ int main(int argc, char **argv)
    const pco_descriptor_set_data *sets = gfx->fs_data.common.desc_sets;
    CHECK(sets[0].used && sets[0].bindings[0].no_ubo_vectorize == address);
    CHECK(sets[0].bindings[0].is_inline_ubo == !address);
+   CHECK(sets[0].bindings[1].used && sets[0].range.count < 128);
    CHECK(sets[2].used && sets[2].bindings[2].range.count == 12 &&
          sets[2].bindings[POWERVR_MAX_TEXTURE_UNITS + (tex ? 2 : 1)].range.count == 16);
    CHECK(gfx->vs_data.vs.xfb_info && gfx->vs_data.vs.xfb_info->output_count == 1);

@@ -282,7 +282,7 @@ powervr_setup_fs_sysvals(pco_data *data, nir_shader *nir)
  * a mis-sized default block must not make PCO index past the allocated bank.
  */
 static unsigned
-powervr_max_ubo_dword(nir_shader *nir)
+powervr_max_cb0_dword(nir_shader *nir)
 {
    unsigned max = 0;
 
@@ -298,8 +298,15 @@ powervr_max_ubo_dword(nir_shader *nir)
                 !nir_src_is_const(intr->src[1]))
                continue;
 
+            /* Set 0, binding 0 has packed descriptor zero. Offsets in
+             * other buffers are unrelated to the inline constant bank.
+             */
+            if (!nir_src_is_const(intr->src[0]) ||
+                nir_src_comp_as_uint(intr->src[0], 0) != 0)
+               continue;
+
             const unsigned end =
-               (nir_src_as_uint(intr->src[1]) +
+               ((uint64_t)nir_src_as_uint(intr->src[1]) +
                 intr->num_components * (intr->def.bit_size / 8) + 3) / 4;
 
             max = MAX2(max, end);
@@ -363,9 +370,7 @@ powervr_setup_descriptors(pco_data *data,
              * zeroed vec4 so the shader never addresses past the range.
              */
             unsigned n = inline_ubo
-                            ? MAX2(MAX2(MAX2(inline_dwords,
-                                             lower->max_ubo_dword),
-                                        powervr_max_ubo_dword(nir)),
+                            ? MAX2(MAX2(inline_dwords, powervr_max_cb0_dword(nir)),
                                    POWERVR_UBO_INLINE_MIN_DWORDS) + 4
                             : 4;
 
