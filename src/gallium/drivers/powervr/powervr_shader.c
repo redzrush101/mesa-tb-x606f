@@ -30,13 +30,19 @@
  */
 static uint_least64_t powervr_shader_serial;
 
+DEBUG_GET_ONCE_BOOL_OPTION(vs_tex_proof, "POWERVR_VS_TEX_PROOF", false)
+
 static uint32_t
-powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
+powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir,
+                       mesa_shader_stage stage)
 {
+   const bool vs = stage == MESA_SHADER_VERTEX;
+
    /* Internal shaders and non-GE8320 parts, or any texture that the proof
-    * below cannot cover, keep the full correction path.
+    * below cannot cover, keep the full correction path. The fragment proof is
+    * unconditional; the vertex one stays opt-in until measured.
     */
-   if (nir->info.internal)
+   if (nir->info.internal || (vs && !debug_get_option_vs_tex_proof()))
       return 0;
 
    const struct pvr_device_info *dev = pvr_drm_info(ctx->screen->drm);
@@ -50,10 +56,15 @@ powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
             if (instr->type != nir_instr_type_tex)
                continue;
             const nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->op == nir_texop_tex && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+            /* VS texture() can arrive as either tex or explicit LOD 0. */
+            const bool coord_only = tex->op == nir_texop_tex && tex->num_srcs == 1 &&
+                                    tex->src[0].src_type == nir_tex_src_coord;
+            const bool coord_lod = vs && tex->op == nir_texop_txl && tex->num_srcs == 2 &&
+                                   nir_tex_instr_src_index(tex, nir_tex_src_coord) >= 0 &&
+                                   nir_tex_instr_src_index(tex, nir_tex_src_lod) >= 0;
+            if ((coord_only || coord_lod) && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
                 !tex->is_array && !tex->is_shadow &&
                 !tex->texture_non_uniform && !tex->sampler_non_uniform &&
-                tex->num_srcs == 1 && tex->src[0].src_type == nir_tex_src_coord &&
                 tex->texture_index < POWERVR_MAX_TEXTURE_UNITS &&
                 tex->texture_index == tex->sampler_index &&
                 (pco_tex_possible_fixups(tex, dev) & PCO_TEX_FIXUP_FILTERED))
@@ -65,14 +76,15 @@ powervr_filtered_units(struct powervr_context *ctx, nir_shader *nir)
 }
 
 static bool
-powervr_can_skip_filtered(const struct powervr_context *ctx, uint32_t units)
+powervr_can_skip_filtered(const struct powervr_context *ctx,
+                         mesa_shader_stage stage, uint32_t units)
 {
    if (!units || ctx->internal_draw)
       return false;
 
    u_foreach_bit (i, units) {
-      const struct pipe_sampler_view *pv = ctx->sampler_views[MESA_SHADER_FRAGMENT][i];
-      const struct powervr_sampler_state *s = ctx->sampler_states[MESA_SHADER_FRAGMENT][i];
+      const struct pipe_sampler_view *pv = ctx->sampler_views[stage][i];
+      const struct powervr_sampler_state *s = ctx->sampler_states[stage][i];
       if (!pv || pv == ctx->dummy_view || !pv->texture ||
           pv->target != PIPE_TEXTURE_2D || pv->texture->target != PIPE_TEXTURE_2D ||
           pv->format != pv->texture->format || pv->texture->nr_samples > 1 ||
@@ -113,8 +125,8 @@ powervr_create_shader_state(struct pipe_context *pctx,
       return NULL;
    }
 
-   if (stage == MESA_SHADER_FRAGMENT)
-      shader->filtered_units = powervr_filtered_units(powervr_context(pctx), shader->nir);
+   if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX)
+      shader->filtered_units = powervr_filtered_units(powervr_context(pctx), shader->nir, stage);
    powervr_shader_digest(powervr_context(pctx)->screen, shader);
    return shader;
 }
@@ -236,7 +248,10 @@ powervr_variant_key_init(struct powervr_context *ctx,
    key->fs_serial = fs ? p_atomic_read(&fs->serial) : 0;
    key->clip_halfz = clip_halfz;
    key->perf_options = pco_ctx_perf_options(ctx->screen->pco);
-   key->fs_skip_filtered = fs && powervr_can_skip_filtered(ctx, fs->filtered_units);
+   key->vs_skip_filtered = vs &&
+      powervr_can_skip_filtered(ctx, MESA_SHADER_VERTEX, vs->filtered_units);
+   key->fs_skip_filtered = fs &&
+      powervr_can_skip_filtered(ctx, MESA_SHADER_FRAGMENT, fs->filtered_units);
    key->fs_1x_no_a2c = fs && ctx->fb && ctx->fb->base.samples <= 1 &&
                        (!ctx->blend || !ctx->blend->base.alpha_to_coverage);
 
@@ -426,7 +441,8 @@ powervr_variant_get(struct powervr_context *ctx,
    powervr_variant_key_init(ctx, vs, fs, clip_halfz, &key);
 
    struct powervr_variant *variant = powervr_variant_lookup(ctx, vs, fs, NULL, &key);
-   if (!variant && key.fs_skip_filtered) {
+   if (!variant && (key.vs_skip_filtered || key.fs_skip_filtered)) {
+      key.vs_skip_filtered = false;
       key.fs_skip_filtered = false;
       variant = powervr_variant_lookup(ctx, vs, fs, NULL, &key);
    }

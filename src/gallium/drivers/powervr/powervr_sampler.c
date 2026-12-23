@@ -844,7 +844,9 @@ static void
 powervr_sampler_binding_dirty(struct powervr_context *ctx, mesa_shader_stage stage)
 {
    powervr_dirty_descriptor(ctx, stage);
-   if (stage == MESA_SHADER_FRAGMENT && ctx->fs && ctx->fs->filtered_units)
+   const struct powervr_shader_state *shader = stage == MESA_SHADER_VERTEX ? ctx->vs :
+                                               stage == MESA_SHADER_FRAGMENT ? ctx->fs : NULL;
+   if (shader && shader->filtered_units)
       powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
 }
 

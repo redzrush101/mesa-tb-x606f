@@ -158,6 +158,19 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
          .io_semantics = { .location = VERT_ATTRIB_GENERIC0, .num_slots = 1 });
       nir_store_output(&b, attr, zero, .src_type = nir_type_float32,
          .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
+      if (direct_tex) {
+         nir_tex_instr *tex = nir_tex_instr_create(nir, 2);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->texture_index = tex->sampler_index = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, attr, 2));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         attr = &tex->def;
+      }
       nir_store_output(&b, attr, zero, .base = 1, .src_type = nir_type_float32,
          .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 },
          .io_xfb = { .out = { { .num_components = 4 } } });
@@ -288,7 +301,10 @@ int main(int argc, char **argv)
    const bool truncate = !strcmp(mode, "truncate");
    const bool badslot = !strcmp(mode, "badslot");
    const bool tex = !strncmp(mode, "tex-", 4);
-   const bool prove = tex;
+   const bool tex_vs = !strncmp(mode, "tex-vs-", 7);
+   const mesa_shader_stage tex_stage = tex_vs ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+   /* The fragment proof is unconditional; the vertex proof has a switch. */
+   const bool prove = tex && (!tex_vs || !strstr(mode, "-off"));
    const bool image_bit = tex && (strstr(mode, "-10") || strstr(mode, "-11"));
    const bool sampler_bit = tex && (strstr(mode, "-01") || strstr(mode, "-11"));
    const bool warm = !strcmp(mode, "warm") || !strcmp(mode, "alias") ||
@@ -349,7 +365,7 @@ int main(int argc, char **argv)
       return 0;
    }
    struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
-   state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex);
+   state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex_vs);
    ctx.vs = p->create_vs_state(p, &state);
    state.ir.nir = make_shader(s, MESA_SHADER_FRAGMENT, seed, depth, tex);
    ctx.fs = p->create_fs_state(p, &state);
@@ -368,24 +384,27 @@ int main(int argc, char **argv)
    } };
    struct powervr_sampler_state sampler = { 0 };
    if (tex) {
-      CHECK(ctx.fs->filtered_units == (prove ? BITFIELD_BIT(2) : 0));
+      const struct powervr_shader_state *shader = tex_vs ? ctx.vs : ctx.fs;
+      CHECK(shader->filtered_units == (prove ? BITFIELD_BIT(2) : 0));
       pipe_reference_init(&view.base.reference, 1);
       view.meta[PCO_IMAGE_META_PCK_INFO] = image_bit ? PCO_GE8320_TEX_FIXUP : 0;
       sampler.meta[PCO_SAMPLER_META_COMPARE_OP] = sampler_bit ? PCO_GE8320_TEX_FIXUP : 0;
       powervr_sampler_init(p);
       ctx.draw_dirty = 0;
-      p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 2, 1, 0,
+      p->set_sampler_views(p, tex_stage, 2, 1, 0,
                             (struct pipe_sampler_view *[]){ &view.base });
       CHECK(!!(ctx.draw_dirty & POWERVR_DIRTY_KEY) == prove);
       ctx.draw_dirty = 0;
-      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 2, 1, (void *[]){ &sampler });
+      p->bind_sampler_states(p, tex_stage, 2, 1, (void *[]){ &sampler });
       CHECK(!!(ctx.draw_dirty & POWERVR_DIRTY_KEY) == prove);
    }
    if (retry)
       fail_upload = 2;
    struct powervr_variant *gfx = powervr_variant_get(&ctx, ctx.vs, ctx.fs, true);
    CHECK(gfx && gfx->fs_data.fs.uses.depth_feedback == depth && gfx->fs_data.fs.uses.fbfetch);
-   CHECK(!!gfx->key.fs_skip_filtered == (prove && !(image_bit && sampler_bit)));
+   const bool skipped = prove && !(image_bit && sampler_bit);
+   CHECK(!!gfx->key.fs_skip_filtered == (skipped && !tex_vs));
+   CHECK(!!gfx->key.vs_skip_filtered == (skipped && tex_vs));
    const pco_descriptor_set_data *sets = gfx->fs_data.common.desc_sets;
    CHECK(sets[0].used && sets[0].bindings[0].no_ubo_vectorize == address);
    CHECK(sets[0].bindings[0].is_inline_ubo == !address);
@@ -414,7 +433,7 @@ int main(int argc, char **argv)
    fflush(stdout);
    CHECK(installs == 2 && backend == (disabled ? 0 : 2));
    const bool gfx_miss = changed || new_format || address || new_size || !depth ||
-                         corrupt || !strcmp(mode, "tex-cold-11");
+                         corrupt || (tex && !warm && image_bit && sampler_bit);
    CHECK(hits == (warm || retry ? 2 : gfx_miss ? 1 : 0));
    CHECK(compiles == (warm ? 0 : retry || gfx_miss ? 1 : 2));
    CHECK(processes == (warm ? 0 : retry || gfx_miss ? 2 : 3));
@@ -458,11 +477,11 @@ int main(int argc, char **argv)
 #endif
    if (tex) {
       ctx.draw_dirty = 0;
-      p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 2, 0, 1, NULL);
+      p->set_sampler_views(p, tex_stage, 2, 0, 1, NULL);
       CHECK(!!(ctx.draw_dirty & POWERVR_DIRTY_KEY) == prove);
-      CHECK(!ctx.sampler_views[MESA_SHADER_FRAGMENT][2]);
+      CHECK(!ctx.sampler_views[tex_stage][2]);
       ctx.draw_dirty = 0;
-      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 2, 1, NULL);
+      p->bind_sampler_states(p, tex_stage, 2, 1, NULL);
       CHECK(!!(ctx.draw_dirty & POWERVR_DIRTY_KEY) == prove);
    }
    powervr_variant_unref(&ctx, gfx);

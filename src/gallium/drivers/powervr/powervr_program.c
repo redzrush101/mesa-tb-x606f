@@ -733,7 +733,7 @@ static bool
 powervr_skip_filtered(void *opaque, struct pco_tex_ref image,
                       struct pco_tex_ref sampler, unsigned fixup)
 {
-   const struct powervr_shader_state *fs = opaque;
+   const struct powervr_shader_state *shader = opaque;
 
    /* The proof is of this exact descriptor pair, regardless of which
     * filtered opcode uses it. No other fixup is covered by this bit.
@@ -743,7 +743,7 @@ powervr_skip_filtered(void *opaque, struct pco_tex_ref image,
           image.binding < POWERVR_MAX_TEXTURE_UNITS &&
           sampler.binding == POWERVR_MAX_TEXTURE_UNITS + image.binding &&
           image.element == 0 && sampler.element == 0 &&
-          (fs->filtered_units & BITFIELD_BIT(image.binding));
+          (shader->filtered_units & BITFIELD_BIT(image.binding));
 }
 
 struct powervr_artifact *
@@ -800,12 +800,14 @@ powervr_compile_artifact(struct powervr_screen *screen,
       pco_rev_link_nir(screen->pco, vs_nir, fs_nir);
    }
    for (unsigned i = 0; i < 3; i++) {
+      const bool skip_filtered = (i == 0 && key->vs_skip_filtered) ||
+                                 (i == 1 && key->fs_skip_filtered);
       const struct pco_lower_nir_opts opts = {
          .is_vulkan = false,
          .fs_1x_no_a2c = i == 1 && key->fs_1x_no_a2c,
          .lower_resources = powervr_lower_nir_resources,
          .resource_data = &lower[i],
-         .skip_fixup = i == 1 && key->fs_skip_filtered ? powervr_skip_filtered : NULL,
+         .skip_fixup = skip_filtered ? powervr_skip_filtered : NULL,
          .fixup_data = link->stages[i],
       };
       if (nir[i] && !pco_lower_nir_with_abi(screen->pco, nir[i], &a->data[i], &opts))
