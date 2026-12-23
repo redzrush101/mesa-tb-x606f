@@ -607,24 +607,49 @@ bool
 powervr_vs_pds_key_equal(const struct powervr_vs_pds_key *a,
                          const struct powervr_vs_pds_key *b)
 {
-   return memcmp(a, b, sizeof(*a)) == 0;
+   if (a->doutu_control != b->doutu_control ||
+       a->flags != b->flags ||
+       a->dma_count != b->dma_count ||
+       a->vertex_id_register != b->vertex_id_register ||
+       a->instance_id_register != b->instance_id_register ||
+       a->base_instance_register != b->base_instance_register ||
+       a->base_vertex_register != b->base_vertex_register ||
+       a->draw_index_register != b->draw_index_register ||
+       a->view_index_register != b->view_index_register)
+      return false;
+
+   for (uint32_t i = 0; i < a->dma_count; i++) {
+      const struct powervr_vs_pds_dma *da = &a->dma[i];
+      const struct powervr_vs_pds_dma *db = &b->dma[i];
+
+      if (da->offset != db->offset || da->stride != db->stride ||
+          da->flags != db->flags ||
+          da->size_in_dwords != db->size_in_dwords ||
+          da->attrib_size_in_bytes != db->attrib_size_in_bytes ||
+          da->destination != db->destination ||
+          da->binding_index != db->binding_index ||
+          da->divisor != db->divisor)
+         return false;
+   }
+
+   return true;
 }
 
-struct powervr_vs_pds_recipe *
+struct powervr_vs_pds_entry *
 powervr_vs_pds_cache_find(struct powervr_vs_pds_cache *cache,
                           const struct powervr_vs_pds_key *key)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(cache->recipe); i++) {
-      struct powervr_vs_pds_recipe *recipe = &cache->recipe[i];
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entry); i++) {
+      struct powervr_vs_pds_entry *entry = &cache->entry[i];
 
-      if (!recipe->valid)
+      if (!entry->valid)
          continue;
 
-      if (!powervr_vs_pds_key_equal(&recipe->key, key))
+      if (!powervr_vs_pds_key_equal(&entry->key, key))
          continue;
 
-      recipe->last_use = ++cache->clock;
-      return recipe;
+      entry->last_use = ++cache->clock;
+      return entry;
    }
 
    return NULL;
@@ -633,307 +658,82 @@ powervr_vs_pds_cache_find(struct powervr_vs_pds_cache *cache,
 void
 powervr_vs_pds_cache_fini(struct powervr_vs_pds_cache *cache)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(cache->recipe); i++) {
-      struct powervr_vs_pds_recipe *recipe = &cache->recipe[i];
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entry); i++) {
+      struct powervr_vs_pds_entry *entry = &cache->entry[i];
 
-      FREE(recipe->code);
-      FREE(recipe->data);
-      memset(recipe, 0, sizeof(*recipe));
+      FREE(entry->t);
+      FREE(entry->code);
+      memset(entry, 0, sizeof(*entry));
    }
 }
 
-struct powervr_vs_pds_recipe *
+struct powervr_vs_pds_entry *
 powervr_vs_pds_cache_insert(struct powervr_vs_pds_cache *cache,
                             const struct powervr_vs_pds_key *key,
-                            uint32_t data_dwords,
-                            uint32_t code_dwords,
-                            uint32_t temps,
-                            const uint32_t *code,
-                            const uint32_t *data,
-                            const struct powervr_vs_pds_recipe_entry *entries,
-                            uint32_t entry_count)
+                            struct pvr_vs_template *t,
+                            uint32_t *code)
 {
-   struct powervr_vs_pds_recipe *slot = NULL;
+   struct powervr_vs_pds_entry *slot = NULL;
 
-   if (!data_dwords || !code_dwords || !code || !data ||
-       data_dwords > POWERVR_VS_PDS_MAX_DATA_DWORDS ||
-       code_dwords > POWERVR_VS_PDS_MAX_CODE_DWORDS ||
-       entry_count > POWERVR_VS_PDS_MAX_RECIPE_ENTRIES)
+   if (!t || !code)
       return NULL;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(cache->recipe); i++) {
-      if (!cache->recipe[i].valid) {
-         slot = &cache->recipe[i];
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->entry); i++) {
+      if (!cache->entry[i].valid) {
+         slot = &cache->entry[i];
          break;
       }
 
-      if (!slot || cache->recipe[i].last_use < slot->last_use)
-         slot = &cache->recipe[i];
+      if (!slot || cache->entry[i].last_use < slot->last_use)
+         slot = &cache->entry[i];
    }
 
    if (!slot)
       return NULL;
 
-   uint32_t *code_copy = MALLOC(code_dwords * sizeof(uint32_t));
-   uint32_t *data_copy = MALLOC(data_dwords * sizeof(uint32_t));
-
-   if (!code_copy || !data_copy) {
-      FREE(code_copy);
-      FREE(data_copy);
-      return NULL;
-   }
-
-   /* Evict only now that the replacement is fully allocated: a failed insert
-    * must leave the previous entry usable.
-    */
+   /* The replacement is already fully constructed: eviction cannot fail. */
+   FREE(slot->t);
    FREE(slot->code);
-   FREE(slot->data);
    memset(slot, 0, sizeof(*slot));
-
-   memcpy(code_copy, code, code_dwords * sizeof(uint32_t));
-   memcpy(data_copy, data, data_dwords * sizeof(uint32_t));
-   memcpy(&slot->entries, entries,
-          entry_count * sizeof(slot->entries[0]));
 
    slot->key = *key;
    slot->last_use = ++cache->clock;
-   slot->data_dwords = data_dwords;
-   slot->code_dwords = code_dwords;
-   slot->temps = temps;
-   slot->entry_count = entry_count;
-   slot->code = code_copy;
-   slot->data = data_copy;
+   slot->t = t;
+   slot->code = code;
    slot->valid = true;
 
    return slot;
 }
 
-/* 32- and 64-bit checked writers. const_offset is in dwords and comes from a
- * generated (or cached) recipe, so it is validated, not trusted.
- */
 static bool
-powervr_vs_pds_write_dword(uint32_t *data_map, uint32_t data_dwords,
-                           uint32_t const_offset, uint32_t value)
+powervr_vs_pds_upload(struct powervr_batch *batch,
+                      const struct pvr_vs_template *t,
+                      const uint32_t *code,
+                      struct powervr_pds_raw *raw)
 {
-   if (const_offset >= data_dwords)
+   if (!powervr_batch_pds_raw_upload(batch,
+                                     NULL,
+                                     PVR_DW_TO_BYTES(t->data_dwords),
+                                     NULL,
+                                     PVR_DW_TO_BYTES(t->code_dwords),
+                                     raw))
       return false;
 
-   data_map[const_offset] = value;
-   return true;
-}
-
-static bool
-powervr_vs_pds_write_qword(uint32_t *data_map, uint32_t data_dwords,
-                           uint32_t const_offset, uint64_t value)
-{
-   if (const_offset >= data_dwords || data_dwords - const_offset < 2)
+   /* Recheck the layout rather than trusting that the pool rounded the same
+    * way.
+    */
+   if (raw->data_dwords != t->data_dwords ||
+       raw->code_dwords != t->code_dwords ||
+       raw->code_offset % sizeof(uint32_t) != 0 ||
+       raw->code_offset < raw->data_offset ||
+       raw->code_offset - raw->data_offset +
+             PVR_DW_TO_BYTES(raw->code_dwords) >
+          raw->total_bytes)
       return false;
 
-   memcpy(&data_map[const_offset], &value, sizeof(value));
-   return true;
-}
+   memcpy((uint8_t *)raw->map + PVR_DW_TO_BYTES(raw->data_dwords), code,
+          PVR_DW_TO_BYTES(t->code_dwords));
 
-bool
-powervr_vs_pds_patch(uint32_t *data_map,
-                     uint32_t data_dwords,
-                     const struct powervr_vs_pds_recipe_entry *entries,
-                     uint32_t entry_count,
-                     const pvr_dev_addr_t *vb_addrs,
-                     unsigned vb_count,
-                     uint32_t base_instance,
-                     uint32_t base_vertex,
-                     uint64_t usc_addr)
-{
-   if (!data_map || (entry_count && !entries))
-      return false;
-
-   for (uint32_t i = 0; i < entry_count; i++) {
-      const struct powervr_vs_pds_recipe_entry *entry = &entries[i];
-
-      switch (entry->kind) {
-      case POWERVR_VS_PDS_ENTRY_LITERAL32:
-         if (!powervr_vs_pds_write_dword(data_map, data_dwords,
-                                         entry->const_offset,
-                                         entry->u.literal))
-            return false;
-         break;
-
-      case POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS: {
-         uint64_t addr = 0;
-
-         pvr_set_usc_execution_address64(&addr, usc_addr);
-         if (!powervr_vs_pds_write_qword(data_map, data_dwords,
-                                         entry->const_offset,
-                                         addr | entry->u.doutu_control))
-            return false;
-         break;
-      }
-
-      case POWERVR_VS_PDS_ENTRY_BASE_INSTANCE:
-         if (!powervr_vs_pds_write_dword(data_map, data_dwords,
-                                         entry->const_offset,
-                                         base_instance))
-            return false;
-         break;
-
-      case POWERVR_VS_PDS_ENTRY_BASE_VERTEX:
-         if (!powervr_vs_pds_write_dword(data_map, data_dwords,
-                                         entry->const_offset,
-                                         base_vertex))
-            return false;
-         break;
-
-      case POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS: {
-         const uint32_t binding = entry->u.attrib.binding_index;
-         pvr_dev_addr_t addr;
-
-         if (binding >= vb_count || binding >= PIPE_MAX_ATTRIBS)
-            return false;
-
-         addr = PVR_DEV_ADDR_OFFSET(vb_addrs[binding],
-                                    entry->u.attrib.offset);
-         if (!powervr_vs_pds_write_qword(data_map, data_dwords,
-                                         entry->const_offset, addr.addr))
-            return false;
-         break;
-      }
-
-      case POWERVR_VS_PDS_ENTRY_ATTRIB_STRIDE:
-         if (!powervr_vs_pds_write_dword(data_map, data_dwords,
-                                         entry->const_offset,
-                                         entry->u.stride))
-            return false;
-         break;
-
-      default:
-         return false;
-      }
-   }
-
-   return true;
-}
-
-/* Upper bound for the generator's packed constant-map buffer. Each DMA can
- * emit its address, a stride and a few literals; fixed entries cover DOUTU,
- * base vertex/instance and the id DOUTWs. The 4096-byte floor is the size the
- * driver has always used, so the bound can only grow, never under-allocate.
- */
-#define POWERVR_VS_PDS_FIXED_ENTRIES 16
-#define POWERVR_VS_PDS_ENTRIES_PER_DMA 8
-#define POWERVR_VS_PDS_MAX_ENTRY_BYTES 16
-
-static uint32_t
-powervr_vs_pds_entry_capacity(uint32_t dma_count)
-{
-   return POWERVR_VS_PDS_FIXED_ENTRIES +
-          POWERVR_VS_PDS_ENTRIES_PER_DMA * dma_count;
-}
-
-/* Translate the generator's packed entry list into fixed recipe entries.
- * Unknown entry kinds fail the draw instead of being silently dropped.
- */
-static bool
-powervr_vs_pds_build_entries(const struct pvr_pds_info *info,
-                             const struct pvr_pds_vertex_dma *dmas,
-                             uint32_t dma_count,
-                             struct powervr_vs_pds_recipe_entry *entries,
-                             uint32_t capacity,
-                             uint32_t *count_out)
-{
-   const uint8_t *entry_ptr = (const uint8_t *)info->entries;
-   uint32_t count = 0;
-
-   for (uint32_t i = 0; i < info->entry_count; i++) {
-      const struct pvr_const_map_entry *header =
-         (const struct pvr_const_map_entry *)entry_ptr;
-      struct powervr_vs_pds_recipe_entry *entry;
-
-      if (count >= capacity)
-         return false;
-
-      entry = &entries[count++];
-      entry->const_offset = header->const_offset;
-
-      switch (header->type) {
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32: {
-         const struct pvr_const_map_entry_literal32 *literal =
-            (const struct pvr_const_map_entry_literal32 *)entry_ptr;
-
-         entry->kind = POWERVR_VS_PDS_ENTRY_LITERAL32;
-         entry->u.literal = literal->literal_value;
-         entry_ptr += sizeof(*literal);
-         break;
-      }
-
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_DOUTU_ADDRESS: {
-         const struct pvr_const_map_entry_doutu_address *doutu =
-            (const struct pvr_const_map_entry_doutu_address *)entry_ptr;
-
-         entry->kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS;
-         entry->u.doutu_control = doutu->doutu_control;
-         entry_ptr += sizeof(*doutu);
-         break;
-      }
-
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_INSTANCE: {
-         const struct pvr_const_map_entry_base_instance *base_instance_entry =
-            (const struct pvr_const_map_entry_base_instance *)entry_ptr;
-
-         entry->kind = POWERVR_VS_PDS_ENTRY_BASE_INSTANCE;
-         entry_ptr += sizeof(*base_instance_entry);
-         break;
-      }
-
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_VERTEX: {
-         const struct pvr_const_map_entry_base_vertex *base_vertex_entry =
-            (const struct pvr_const_map_entry_base_vertex *)entry_ptr;
-
-         entry->kind = POWERVR_VS_PDS_ENTRY_BASE_VERTEX;
-         entry_ptr += sizeof(*base_vertex_entry);
-         break;
-      }
-
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_ADDRESS: {
-         const struct pvr_const_map_entry_vertex_attribute_address *attribute =
-            (const struct pvr_const_map_entry_vertex_attribute_address *)
-               entry_ptr;
-
-         entry->kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS;
-         entry->u.attrib.offset = attribute->offset;
-         entry->u.attrib.binding_index = attribute->binding_index;
-         entry_ptr += sizeof(*attribute);
-         break;
-      }
-
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_STRIDE: {
-         const struct pvr_const_map_entry_vertex_attribute_stride *attribute =
-            (const struct pvr_const_map_entry_vertex_attribute_stride *)
-               entry_ptr;
-         uint32_t stride = 0;
-
-         /* binding_index is the vertex buffer binding while elements are
-          * indexed by attribute: many attributes can share one binding, so
-          * resolve the stride through the DMA actually built for it.
-          */
-         for (uint32_t d = 0; d < dma_count; d++) {
-            if (dmas[d].binding_index == attribute->binding_index) {
-               stride = dmas[d].stride;
-               break;
-            }
-         }
-
-         entry->kind = POWERVR_VS_PDS_ENTRY_ATTRIB_STRIDE;
-         entry->u.stride = stride;
-         entry_ptr += sizeof(*attribute);
-         break;
-      }
-
-      default:
-         return false;
-      }
-   }
-
-   *count_out = count;
    return true;
 }
 
@@ -950,25 +750,35 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct pvr_pds_vertex_primary_program_input input = { 0 };
    struct pvr_pds_vertex_dma dmas[PIPE_MAX_ATTRIBS];
-   struct pvr_pds_info info = { 0 };
    struct powervr_vs_pds_key key = { 0 };
-   struct powervr_vs_pds_recipe *recipe;
-   struct powervr_vs_pds_recipe_entry *entries;
+   struct powervr_vs_pds_entry *entry;
+   struct pvr_vs_binding bindings[PIPE_MAX_ATTRIBS];
+   struct pvr_vs_template_sizes sizes;
+   struct pvr_vs_template *t;
+   uint32_t *code;
    struct powervr_pds_raw raw;
    pco_vs_data *vs_data = &variant->vs_data.vs;
    pco_common_data *common = &variant->vs_data.common;
    const uint64_t usc_addr =
       variant->vs_usc.dev_addr.addr + variant->vs_entry;
+   struct pvr_drm_heap *usc_heap =
+      pvr_drm_heap(screen->drm, DRM_PVR_HEAP_USC_CODE);
+   struct pvr_vs_patch_args args = {
+      .bindings = bindings,
+      .base_instance = base_instance,
+      .base_vertex = base_vertex,
+      .usc_addr = usc_addr,
+      .usc_heap_base = pvr_drm_heap_base_addr(usc_heap).addr,
+      .usc_heap_size = pvr_drm_heap_size(usc_heap),
+   };
    uint32_t dma_count = 0;
-   uint32_t entry_capacity;
-   uint32_t entry_count = 0;
-   uint32_t *data_map, *code_map;
+   uint32_t binding_count = 0;
 
    pvr_pds_setup_doutu(&input.usc_task_control,
-                       0,
-                       common->temps,
-                       ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
-                       false);
+                        0,
+                        common->temps,
+                        ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
+                        false);
 
    for (unsigned i = 0; ctx->velems && i < ctx->velems->count; i++) {
       const struct pipe_vertex_element *elem = &ctx->velems->elements[i];
@@ -1029,19 +839,15 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    }
 
    key = (struct powervr_vs_pds_key){
-      .vs_serial = variant->key.vs_serial,
-      .dev_info = (uint64_t)(uintptr_t)dev_info,
-      .usc_task_control = input.usc_task_control.src0,
+      .doutu_control = input.usc_task_control.src0,
       .flags = input.flags,
-      .temps = common->temps,
-      .shareds = common->shareds,
-      .vtxins = common->vtxins,
-      .vtxouts = variant->vs_data.vs.vtxouts,
       .dma_count = dma_count,
       .vertex_id_register = input.vertex_id_register,
       .instance_id_register = input.instance_id_register,
       .base_instance_register = input.base_instance_register,
       .base_vertex_register = input.base_vertex_register,
+      .draw_index_register = input.draw_index_register,
+      .view_index_register = input.view_index_register,
    };
 
    for (uint32_t i = 0; i < dma_count; i++) {
@@ -1055,133 +861,68 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
          .binding_index = dmas[i].binding_index,
          .divisor = dmas[i].divisor,
       };
+
+      binding_count = MAX2(binding_count, (uint32_t)dmas[i].binding_index + 1);
    }
 
-   entry_capacity = powervr_vs_pds_entry_capacity(dma_count);
-
-   recipe = powervr_vs_pds_cache_find(&ctx->vs_pds_cache, &key);
-   if (recipe) {
-      if (!powervr_batch_pds_raw_upload(batch,
-                                        NULL,
-                                        PVR_DW_TO_BYTES(recipe->data_dwords),
-                                        NULL,
-                                        PVR_DW_TO_BYTES(recipe->code_dwords),
-                                        &raw))
-         return false;
-
-      /* The upload layout is derived from the cached sizes: recheck it rather
-       * than trusting that the pool rounded the same way.
+   for (uint32_t i = 0; i < binding_count; i++) {
+      /* GL keeps its null-binding base semantics: a null buffer is address
+       * zero and the attribute offset is still applied.
        */
-      if (raw.data_dwords != recipe->data_dwords ||
-          raw.code_dwords != recipe->code_dwords ||
-          raw.code_offset % sizeof(uint32_t) != 0 ||
-          raw.code_offset < raw.data_offset ||
-          raw.code_offset - raw.data_offset +
-                PVR_DW_TO_BYTES(raw.code_dwords) >
-             raw.total_bytes)
+      bindings[i] = (struct pvr_vs_binding){
+         .addr = vb_addrs[i],
+         .bound = true,
+      };
+   }
+
+   args.binding_count = binding_count;
+
+   entry = powervr_vs_pds_cache_find(&ctx->vs_pds_cache, &key);
+   if (entry) {
+      t = entry->t;
+      code = entry->code;
+   } else {
+      if (!pvr_vs_template_measure(&input, false, false, binding_count,
+                                   dev_info, &sizes))
          return false;
 
-      data_map = raw.map;
-      code_map =
-         (uint32_t *)((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_dwords));
+      t = MALLOC(sizes.template_bytes);
+      code = MALLOC(PVR_DW_TO_BYTES(sizes.code_dwords));
+      if (!t || !code) {
+         FREE(t);
+         FREE(code);
+         return false;
+      }
 
-      /* Fresh upload: the cached bytes are copied again, never reusing the
-       * address of an upload that may already have been retired.
+      if (!pvr_vs_template_emit(&input, false, false, binding_count, dev_info,
+                                &sizes, t, sizes.template_bytes, code,
+                                sizes.code_dwords)) {
+         FREE(t);
+         FREE(code);
+         return false;
+      }
+
+      /* Pin the template first: a later failure leaves it owned by the
+       * cache, not by this draw.
        */
-      memcpy(data_map, recipe->data, PVR_DW_TO_BYTES(recipe->data_dwords));
-      memcpy(code_map, recipe->code, PVR_DW_TO_BYTES(recipe->code_dwords));
-
-      if (!powervr_vs_pds_patch(data_map, raw.data_dwords, recipe->entries,
-                                recipe->entry_count, vb_addrs,
-                                PIPE_MAX_ATTRIBS, base_instance,
-                                base_vertex, usc_addr))
+      if (!powervr_vs_pds_cache_insert(&ctx->vs_pds_cache, &key, t, code)) {
+         FREE(t);
+         FREE(code);
          return false;
-
-      out->data_offset = raw.data_offset;
-      out->code_offset = raw.code_offset;
-      out->data_dwords = raw.data_dwords;
-      out->temps = recipe->temps;
-      return true;
+      }
    }
 
-   entries =
-      ralloc_array(NULL, struct powervr_vs_pds_recipe_entry, entry_capacity);
-   if (!entries)
+   if (!powervr_vs_pds_upload(batch, t, code, &raw))
       return false;
 
-   /* Size pass. The generator writes const-map entries even when only
-    * counting, so it needs a valid upper-bound buffer up front.
-    */
-   info.entries_size_in_bytes =
-      MAX2(4096, entry_capacity * POWERVR_VS_PDS_MAX_ENTRY_BYTES);
-   info.entries = ralloc_size(NULL, info.entries_size_in_bytes);
-   if (!info.entries) {
-      ralloc_free(entries);
+   if (!pvr_vs_template_patch(t, &args, raw.map, raw.data_dwords))
       return false;
-   }
-
-   pvr_pds_generate_vertex_primary_program(&input, NULL, &info, false, dev_info);
-
-   /* Release-build checks, not assertions: the generator only asserts its own
-    * entry-buffer bound, so reject implausible output before using it.
-    */
-   if (info.entries_written_size_in_bytes > info.entries_size_in_bytes ||
-       info.entry_count > entry_capacity ||
-       info.data_size_in_dwords == 0 ||
-       info.data_size_in_dwords > POWERVR_VS_PDS_MAX_DATA_DWORDS ||
-       info.code_size_in_dwords == 0 ||
-       info.code_size_in_dwords > POWERVR_VS_PDS_MAX_CODE_DWORDS) {
-      ralloc_free(info.entries);
-      ralloc_free(entries);
-      return false;
-   }
-
-   if (!powervr_batch_pds_raw_upload(batch,
-                                     NULL,
-                                     PVR_DW_TO_BYTES(info.data_size_in_dwords),
-                                     NULL,
-                                     PVR_DW_TO_BYTES(info.code_size_in_dwords),
-                                     &raw)) {
-      ralloc_free(info.entries);
-      ralloc_free(entries);
-      return false;
-   }
-
-   data_map = raw.map;
-   code_map = (uint32_t *)((uint8_t *)raw.map + PVR_DW_TO_BYTES(raw.data_dwords));
-
-   /* Emit pass. */
-   pvr_pds_generate_vertex_primary_program(&input, code_map, &info, false,
-                                           dev_info);
-
-   if (info.entries_written_size_in_bytes > info.entries_size_in_bytes ||
-       info.entry_count > entry_capacity ||
-       !powervr_vs_pds_build_entries(&info, dmas, dma_count, entries,
-                                      entry_capacity, &entry_count) ||
-       !powervr_vs_pds_patch(data_map, raw.data_dwords, entries, entry_count,
-                             vb_addrs, PIPE_MAX_ATTRIBS, base_instance,
-                             base_vertex, usc_addr)) {
-      ralloc_free(info.entries);
-      ralloc_free(entries);
-      return false;
-   }
-
-   /* Cache the aligned data section (padding included) and the code. A
-    * failed insert only loses the reuse, not the draw.
-    */
-   powervr_vs_pds_cache_insert(&ctx->vs_pds_cache, &key, raw.data_dwords,
-                                raw.code_dwords, info.temps_required,
-                                code_map, data_map, entries, entry_count);
 
    out->data_offset = raw.data_offset;
    out->code_offset = raw.code_offset;
    out->data_dwords = raw.data_dwords;
-   out->temps = info.temps_required;
-
-   ralloc_free(info.entries);
-   ralloc_free(entries);
+   out->temps = t->temps;
    return true;
-
 }
 
 /* Descriptor DMA program for the vertex stage (UBO0).

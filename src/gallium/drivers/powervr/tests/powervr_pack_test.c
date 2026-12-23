@@ -961,14 +961,8 @@ vs_pds_key(void)
 {
    struct powervr_vs_pds_key key = { 0 };
 
-   key.vs_serial = 7;
-   key.dev_info = 0x1234;
-   key.usc_task_control = 0xabcd;
+   key.doutu_control = 0xabcd;
    key.flags = 3;
-   key.temps = 5;
-   key.shareds = 6;
-   key.vtxins = 2;
-   key.vtxouts = 4;
    key.dma_count = 2;
    key.vertex_id_register = 1;
    key.instance_id_register = 2;
@@ -1025,48 +1019,57 @@ test_vs_pds_key(void)
    CHECK(!powervr_vs_pds_key_equal(&a, &b));
 
    b = base;
-   b.usc_task_control++;
+   b.doutu_control++;
    CHECK(!powervr_vs_pds_key_equal(&a, &b));
 
    b = base;
    b.dma_count = 1;
    CHECK(!powervr_vs_pds_key_equal(&a, &b));
+
+   b = base;
+   b.view_index_register = 5;
+   CHECK(!powervr_vs_pds_key_equal(&a, &b));
+}
+
+static struct pvr_vs_template *
+vs_template(uint32_t data_dwords, uint32_t code_dwords, uint32_t reloc_count)
+{
+   const size_t bytes =
+      pvr_vs_template_header_bytes(reloc_count) + data_dwords * 4;
+   struct pvr_vs_template *t = MALLOC(bytes);
+
+   CHECK(t != NULL);
+   memset(t, 0, bytes);
+   t->data_dwords = data_dwords;
+   t->code_dwords = code_dwords;
+   t->reloc_count = reloc_count;
+
+   return t;
 }
 
 static void
 test_vs_pds_cache(void)
 {
    struct powervr_vs_pds_cache cache = { 0 };
-   uint32_t code[2] = { 0x11111111, 0x22222222 };
-   uint32_t data[3] = { 0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc };
-   struct powervr_vs_pds_recipe_entry entry = {
-      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
-      .const_offset = 1,
-      .u.literal = 0x12345678,
-   };
+   uint32_t *code = MALLOC(2 * sizeof(uint32_t));
    struct powervr_vs_pds_key key = vs_pds_key();
+
+   code[0] = 0x11111111;
+   code[1] = 0x22222222;
 
    CHECK(powervr_vs_pds_cache_find(&cache, &key) == NULL);
 
-   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
-                                      &entry, 1) != NULL);
+   CHECK(powervr_vs_pds_cache_insert(&cache, &key, vs_template(3, 2, 0),
+                                      code) != NULL);
    CHECK(powervr_vs_pds_cache_find(&cache, &key) != NULL);
-
-   /* Too many entries or an empty section is not cached. */
-   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
-                                      &entry,
-                                      POWERVR_VS_PDS_MAX_RECIPE_ENTRIES + 1) ==
-         NULL);
-   CHECK(powervr_vs_pds_cache_insert(&cache, &key, 0, 2, 5, code, data,
-                                      &entry, 1) == NULL);
 
    /* Fill every slot, then one more: the least recently used key is evicted
     * and the rest still hit.
     */
    for (unsigned i = 0; i < POWERVR_VS_PDS_CACHE_ENTRIES; i++) {
       key.dma[0].divisor = 100 + i;
-      CHECK(powervr_vs_pds_cache_insert(&cache, &key, 3, 2, 5, code, data,
-                                         &entry, 1) != NULL);
+      CHECK(powervr_vs_pds_cache_insert(&cache, &key, vs_template(3, 2, 0),
+                                         MALLOC(2 * sizeof(uint32_t))) != NULL);
    }
 
    /* The original entry was the least recently used one. */
@@ -1078,88 +1081,131 @@ test_vs_pds_cache(void)
    powervr_vs_pds_cache_fini(&cache);
 }
 
-/* Every offset is validated in release builds: a bad recipe must not write
- * past the uploaded data section.
+/* Every offset is validated in release builds: a bad relocation must not
+ * write past the uploaded data section.
  */
 static void
 test_vs_pds_patch(void)
 {
-   uint32_t data[8] = { 0 };
-   pvr_dev_addr_t vb[2] = { PVR_DEV_ADDR(0x1000), PVR_DEV_ADDR(0x2000) };
-   struct powervr_vs_pds_recipe_entry entries[8];
-   unsigned n = 0;
-   uint64_t doutu = 0;
+   struct pvr_vs_template *t = vs_template(8, 1, 4);
+   uint32_t *data = pvr_vs_template_data(t);
+   struct pvr_vs_binding bindings[2] = {
+      { .addr = PVR_DEV_ADDR(0x1000), .bound = true },
+      { .addr = PVR_DEV_ADDR(0x2000), .bound = true, .stride = 32 },
+   };
+   struct pvr_vs_patch_args args = {
+      .bindings = bindings,
+      .binding_count = 2,
+      .base_instance = 9,
+      .base_vertex = 0,
+      .usc_addr = 0x4000,
+      .usc_heap_base = 0x1000,
+      .usc_heap_size = 0x10000,
+   };
+   uint32_t out[8] = { 0 };
 
-   entries[n++] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
-      .const_offset = 0,
-      .u.literal = 0xdeadbeef,
+   t->doutu_control = 1;
+   data[0] = 0xdeadbeef;
+   t->relocs[0] = (struct pvr_vs_reloc){
+      .dw = 1, .kind = PVR_VS_BASE_INSTANCE,
    };
-   entries[n++] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_BASE_INSTANCE,
-      .const_offset = 1,
+   t->relocs[1] = (struct pvr_vs_reloc){
+      .dw = 2, .kind = PVR_VS_VB_ADDR, .binding = 1, .addend = 4,
    };
-   entries[n++] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS,
-      .const_offset = 2,
-      .u.attrib = { .offset = 4, .binding_index = 1 },
+   t->relocs[2] = (struct pvr_vs_reloc){
+      .dw = 4, .kind = PVR_VS_VB_STRIDE, .binding = 1,
    };
-   entries[n++] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_STRIDE,
-      .const_offset = 4,
-      .u.stride = 32,
-   };
-   entries[n++] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS,
-      .const_offset = 6,
-      .u.doutu_control = 1,
+   t->relocs[3] = (struct pvr_vs_reloc){
+      .dw = 6, .kind = PVR_VS_DOUTU,
    };
 
-   CHECK(powervr_vs_pds_patch(data, 8, entries, n, vb, 2, 9, 0, 0x4000));
-   CHECK_EQ(data[0], 0xdeadbeef);
-   CHECK_EQ(data[1], 9);
-   CHECK_EQ(data[2], 0x2004);
-   CHECK_EQ(data[3], 0);
-   pvr_set_usc_execution_address64(&doutu, 0x4000);
-   CHECK_EQ(data[6], (uint32_t)(doutu | 1));
-   CHECK_EQ(data[7], (uint32_t)((doutu | 1) >> 32));
+   CHECK(pvr_vs_template_patch(t, &args, out, 8));
+   CHECK_EQ(out[0], 0xdeadbeef);
+   CHECK_EQ(out[1], 9);
+   CHECK_EQ(out[2], 0x2004);
+   CHECK_EQ(out[3], 0);
+   CHECK_EQ(out[4], 32);
+   CHECK_EQ(out[6], 0x4001);
+   CHECK_EQ(out[7], 0);
+
+   /* Upper-address bits above 4 GiB are preserved for both VAs. */
+   bindings[1].addr = PVR_DEV_ADDR(0x123450000);
+   args.usc_addr = 0x1000000400;
+   args.usc_heap_base = 0x1000000000;
+   CHECK(pvr_vs_template_patch(t, &args, out, 8));
+   CHECK_EQ(out[2], 0x23450004);
+   CHECK_EQ(out[3], 0x1);
+   CHECK_EQ(out[6], 0x401);
+
+   /* Same low bits in an unrelated 4 GiB window: rejected. */
+   args.usc_addr = 0x2000000400;
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
+
+   /* Unaligned USC entry: rejected. */
+   args.usc_addr = 0x1000000402;
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
 
    /* 32-bit write past the end. */
-   entries[0] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_LITERAL32,
-      .const_offset = 8,
-      .u.literal = 1,
-   };
-   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   t->relocs[0] = (struct pvr_vs_reloc){ .dw = 8, .kind = PVR_VS_BASE_VERTEX };
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
    /* 64-bit write that would cross the end. */
-   entries[0] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_DOUTU_ADDRESS,
-      .const_offset = 7,
-   };
-   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
-   entries[0].const_offset = 6;
-   CHECK(powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   t->relocs[0] = (struct pvr_vs_reloc){ .dw = 7, .kind = PVR_VS_DOUTU };
+   args.usc_addr = 0x4000;
+   args.usc_heap_base = 0x1000;
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
+   t->relocs[0] = (struct pvr_vs_reloc){ .dw = 6, .kind = PVR_VS_DOUTU };
+   CHECK(pvr_vs_template_patch(t, &args, out, 8));
    /* 32-bit base vertex at the same offset only touches one dword. */
-   data[7] = 0x55;
-   entries[0] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_BASE_VERTEX,
-      .const_offset = 7,
-      .u.literal = 0,
-   };
-   CHECK(powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 1, 0));
-   CHECK_EQ(data[7], 1);
+   t->reloc_count = 1;
+   out[7] = 0x55;
+   t->relocs[0] = (struct pvr_vs_reloc){ .dw = 7, .kind = PVR_VS_BASE_VERTEX };
+   args.base_vertex = 1;
+   CHECK(pvr_vs_template_patch(t, &args, out, 8));
+   CHECK_EQ(out[7], 1);
+   t->reloc_count = 4;
 
    /* Binding index outside the bound vertex buffer set. */
-   entries[0] = (struct powervr_vs_pds_recipe_entry){
-      .kind = POWERVR_VS_PDS_ENTRY_ATTRIB_ADDRESS,
-      .const_offset = 0,
-      .u.attrib = { .offset = 0, .binding_index = 2 },
+   t->relocs[0] = (struct pvr_vs_reloc){
+      .dw = 0, .kind = PVR_VS_VB_ADDR, .binding = 2,
    };
-   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
 
-   /* Unknown entry kind. */
-   entries[0].kind = 0;
-   CHECK(!powervr_vs_pds_patch(data, 8, entries, 1, vb, 2, 0, 0, 0));
+   /* Unknown relocation kind. */
+   t->relocs[0].kind = 0xff;
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
+
+   /* Robust fetch falls back when the attribute does not fit, and the
+    * DDMADT msize covers the last whole stride.
+    */
+   t->relocs[0] = (struct pvr_vs_reloc){
+      .dw = 0, .kind = PVR_VS_ROBUST_ADDR, .binding = 1, .addend = 0,
+      .attrib_bytes = 4, .dma_dwords = 1, .fallback_offset = 16,
+   };
+   t->relocs[1] = (struct pvr_vs_reloc){
+      .dw = 2, .kind = PVR_VS_DDMADT_MSIZE, .binding = 1, .addend = 0,
+      .attrib_bytes = 4, .dma_dwords = 1,
+   };
+   args.robust_addr = PVR_DEV_ADDR(0x8000);
+   args.robust_size = 64;
+   bindings[1].addr = PVR_DEV_ADDR(0x2000);
+   bindings[1].size = 64;
+   bindings[1].stride = 16;
+   CHECK(pvr_vs_template_patch(t, &args, out, 8));
+   CHECK_EQ(out[0], 0x2000);
+   /* last = ((64 - 0 - 4) / 16) * 16 = 48; msize = 48 + 4 = 52. */
+   CHECK_EQ(out[3], (1U | (52U << 1)));
+
+   /* Attribute outside the effective bound: robust address is used. */
+   bindings[1].size = 2;
+   CHECK(pvr_vs_template_patch(t, &args, out, 8));
+   CHECK_EQ(out[0], 0x8000 + 16);
+   CHECK_EQ(out[3], (1U | (4U << 1)));
+
+   /* Fallback outside the robustness buffer allocation: rejected. */
+   args.robust_size = 8;
+   CHECK(!pvr_vs_template_patch(t, &args, out, 8));
+
+   FREE(t);
 }
 
 

@@ -23,8 +23,10 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/pvr_iface.h"
@@ -1522,6 +1524,714 @@ void pvr_pds_generate_vertex_primary_program(
    info->code_size_in_dwords = instruction;
 
    pvr_debug("=================================================\n");
+}
+
+/* Shared immutable vertex PDS template.
+ *
+ * The generator above is the single instruction source. It is run once to
+ * measure and once to emit; its typed constant-map entries are translated
+ * into the compact relocation list of the template at emit time, so per-draw
+ * code only patches typed values instead of interpreting a map.
+ */
+
+static_assert(sizeof(struct pvr_vs_reloc) == 12,
+              "vertex PDS relocation must stay compact");
+static_assert(_Alignof(struct pvr_vs_template) <= _Alignof(uint64_t),
+              "template header keeps the data tail 32-bit aligned");
+
+#define PVR_VS_MAX_DATA_DWORDS 4096U
+#define PVR_VS_MAX_CODE_DWORDS 16384U
+
+/* One const-map entry is at most 16 bytes, and the generator appends at most
+ * eight entries per DMA plus a fixed tail.
+ */
+#define PVR_VS_FIXED_ENTRIES 16U
+#define PVR_VS_ENTRIES_PER_DMA 8U
+#define PVR_VS_MAX_ENTRY_BYTES 16U
+#define PVR_VS_MIN_ENTRY_BYTES 4096U
+
+static uint32_t pvr_vs_entry_capacity(uint32_t dma_count)
+{
+   return PVR_VS_FIXED_ENTRIES + PVR_VS_ENTRIES_PER_DMA * dma_count;
+}
+
+static size_t pvr_vs_entry_bytes(uint32_t dma_count)
+{
+   return MAX2((size_t)PVR_VS_MIN_ENTRY_BYTES,
+               (size_t)pvr_vs_entry_capacity(dma_count) *
+                  PVR_VS_MAX_ENTRY_BYTES);
+}
+
+static bool
+pvr_vs_template_input_valid(const struct pvr_pds_vertex_primary_program_input *input,
+                            uint32_t binding_count)
+{
+   if (!input || (input->dma_count && !input->dma_list))
+      return false;
+
+   if (input->dma_count > PVR_MAX_VERTEX_ATTRIB_DMAS)
+      return false;
+
+   if (binding_count > PVR_VS_MAX_BINDINGS)
+      return false;
+
+   for (uint32_t dma = 0; dma < input->dma_count; dma++) {
+      const struct pvr_pds_vertex_dma *d = &input->dma_list[dma];
+
+      if (d->binding_index >= binding_count)
+         return false;
+
+      if ((d->flags & PVR_PDS_VERTEX_DMA_FLAGS_INSTANCE_RATE) && !d->divisor)
+         return false;
+
+      if (d->size_in_dwords == 0)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+pvr_vs_stride_for_binding(const struct pvr_pds_vertex_dma *dmas,
+                          uint32_t dma_count,
+                          uint8_t binding,
+                          uint32_t *stride_out)
+{
+   bool found = false;
+   uint32_t stride = 0;
+
+   for (uint32_t d = 0; d < dma_count; d++) {
+      if (dmas[d].binding_index != binding)
+         continue;
+
+      if (found && dmas[d].stride != stride)
+         return false;
+
+      stride = dmas[d].stride;
+      found = true;
+   }
+
+   if (!found)
+      return false;
+
+   *stride_out = stride;
+   return true;
+}
+
+/* Walk the generator's packed entry list. In measure mode only the relocation
+ * count is derived (literal entries are not emitted by the count pass), in
+ * emit mode the template data and relocation array are filled.
+ */
+static bool
+pvr_vs_template_scan(const struct pvr_pds_info *info,
+                     const struct pvr_pds_vertex_dma *dmas,
+                     uint32_t dma_count,
+                     bool dynamic_stride,
+                     uint32_t binding_count,
+                     struct pvr_vs_template *t,
+                     uint32_t *reloc_count_out,
+                     uint64_t *doutu_control_out,
+                     bool *saw_doutu_out)
+{
+   const uint8_t *const entry_base = (const uint8_t *)info->entries;
+   const uint8_t *entry_ptr = entry_base;
+   const uint32_t data_dwords =
+      t ? t->data_dwords : info->data_size_in_dwords;
+   uint32_t reloc_count = 0;
+   uint64_t doutu_control = 0;
+   bool saw_doutu = false;
+   uint32_t *data = t ? pvr_vs_template_data(t) : NULL;
+
+#define PVR_VS_ENTRY_BOUNDS(bytes)                                  \
+   do {                                                             \
+      size_t _used = (size_t)(entry_ptr - entry_base);               \
+      if (_used > info->entries_written_size_in_bytes ||             \
+          (bytes) > info->entries_written_size_in_bytes - _used)     \
+         return false;                                              \
+   } while (0)
+
+   for (uint32_t i = 0; i < info->entry_count; i++) {
+      const struct pvr_const_map_entry *header =
+         (const struct pvr_const_map_entry *)entry_ptr;
+      const uint32_t dw = header->const_offset;
+
+      PVR_VS_ENTRY_BOUNDS(sizeof(*header));
+
+      if (dw >= data_dwords)
+         return false;
+
+      switch (header->type) {
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32: {
+         const struct pvr_const_map_entry_literal32 *literal =
+            (const struct pvr_const_map_entry_literal32 *)entry_ptr;
+
+         if (t)
+            data[dw] = literal->literal_value;
+
+         PVR_VS_ENTRY_BOUNDS(sizeof(*literal));
+         entry_ptr += sizeof(*literal);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_DOUTU_ADDRESS: {
+         const struct pvr_const_map_entry_doutu_address *doutu =
+            (const struct pvr_const_map_entry_doutu_address *)entry_ptr;
+
+         if ((dw & 1) || data_dwords - dw < 2 || saw_doutu)
+            return false;
+
+         saw_doutu = true;
+         doutu_control = doutu->doutu_control;
+
+         if (t) {
+            t->relocs[reloc_count] = (struct pvr_vs_reloc){
+               .dw = dw,
+               .kind = PVR_VS_DOUTU,
+            };
+         }
+         reloc_count++;
+         PVR_VS_ENTRY_BOUNDS(sizeof(*doutu));
+         entry_ptr += sizeof(*doutu);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_INSTANCE:
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_VERTEX: {
+         const struct pvr_const_map_entry_base_instance *base =
+            (const struct pvr_const_map_entry_base_instance *)entry_ptr;
+
+         if (t) {
+            t->relocs[reloc_count] = (struct pvr_vs_reloc){
+               .dw = dw,
+               .kind = header->type == PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_INSTANCE
+                          ? PVR_VS_BASE_INSTANCE
+                          : PVR_VS_BASE_VERTEX,
+            };
+         }
+         reloc_count++;
+         PVR_VS_ENTRY_BOUNDS(sizeof(*base));
+         entry_ptr += sizeof(*base);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_ADDRESS: {
+         const struct pvr_const_map_entry_vertex_attribute_address *attribute =
+            (const struct pvr_const_map_entry_vertex_attribute_address *)
+               entry_ptr;
+
+         if (attribute->binding_index >= binding_count || data_dwords - dw < 2)
+            return false;
+
+         if (t) {
+            t->relocs[reloc_count] = (struct pvr_vs_reloc){
+               .dw = dw,
+               .kind = PVR_VS_VB_ADDR,
+               .binding = attribute->binding_index,
+               .addend = attribute->offset,
+            };
+         }
+         reloc_count++;
+         PVR_VS_ENTRY_BOUNDS(sizeof(*attribute));
+         entry_ptr += sizeof(*attribute);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUST_VERTEX_ATTRIBUTE_ADDRESS: {
+         const struct pvr_const_map_entry_robust_vertex_attribute_address
+            *attribute =
+               (const struct pvr_const_map_entry_robust_vertex_attribute_address
+                   *)entry_ptr;
+
+         if (attribute->binding_index >= binding_count || data_dwords - dw < 2)
+            return false;
+
+         if (t) {
+            t->relocs[reloc_count] = (struct pvr_vs_reloc){
+               .dw = dw,
+               .kind = PVR_VS_ROBUST_ADDR,
+               .binding = attribute->binding_index,
+               .addend = attribute->offset,
+               .fallback_offset = attribute->robustness_buffer_offset,
+               .attrib_bytes = attribute->attrib_size_in_bytes,
+               .dma_dwords = attribute->size_in_dwords,
+            };
+         }
+         reloc_count++;
+         PVR_VS_ENTRY_BOUNDS(sizeof(*attribute));
+         entry_ptr += sizeof(*attribute);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTR_DDMADT_OOB_BUFFER_SIZE: {
+         const struct pvr_pds_const_map_entry_vertex_attr_ddmadt_oob_buffer_size
+            *oob =
+               (const struct pvr_pds_const_map_entry_vertex_attr_ddmadt_oob_buffer_size
+                   *)entry_ptr;
+
+         if (oob->binding_index >= binding_count || data_dwords - dw < 2)
+            return false;
+
+         if (t) {
+            t->relocs[reloc_count] = (struct pvr_vs_reloc){
+               .dw = dw,
+               .kind = PVR_VS_DDMADT_MSIZE,
+               .binding = oob->binding_index,
+               .addend = oob->offset,
+               .attrib_bytes = oob->attrib_size_in_bytes,
+               .dma_dwords = oob->size_in_dwords,
+            };
+         }
+         reloc_count++;
+         PVR_VS_ENTRY_BOUNDS(sizeof(*oob));
+         entry_ptr += sizeof(*oob);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_MAX_INDEX: {
+         const struct pvr_const_map_entry_vertex_attribute_max_index *attribute =
+            (const struct pvr_const_map_entry_vertex_attribute_max_index *)
+               entry_ptr;
+
+         if (attribute->binding_index >= binding_count)
+            return false;
+
+         if (t) {
+            t->relocs[reloc_count] = (struct pvr_vs_reloc){
+               .dw = dw,
+               .kind = PVR_VS_MAX_INDEX,
+               .binding = attribute->binding_index,
+               .addend = attribute->offset,
+               .attrib_bytes = attribute->attrib_size_in_bytes,
+            };
+         }
+         reloc_count++;
+         PVR_VS_ENTRY_BOUNDS(sizeof(*attribute));
+         entry_ptr += sizeof(*attribute);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_STRIDE: {
+         const struct pvr_const_map_entry_vertex_attribute_stride *attribute =
+            (const struct pvr_const_map_entry_vertex_attribute_stride *)
+               entry_ptr;
+         uint32_t stride;
+
+         if (attribute->binding_index >= binding_count)
+            return false;
+
+         if (!pvr_vs_stride_for_binding(dmas, dma_count,
+                                        attribute->binding_index, &stride))
+            return false;
+
+         if (t) {
+            if (dynamic_stride) {
+               t->relocs[reloc_count] = (struct pvr_vs_reloc){
+                  .dw = dw,
+                  .kind = PVR_VS_VB_STRIDE,
+                  .binding = attribute->binding_index,
+               };
+               reloc_count++;
+            } else {
+               /* The static stride is an immutable literal. */
+               data[dw] = stride;
+            }
+         } else if (dynamic_stride) {
+            reloc_count++;
+         }
+
+         PVR_VS_ENTRY_BOUNDS(sizeof(*attribute));
+         entry_ptr += sizeof(*attribute);
+         break;
+      }
+
+      default:
+         return false;
+      }
+   }
+
+   *reloc_count_out = reloc_count;
+   *doutu_control_out = doutu_control;
+   *saw_doutu_out = saw_doutu;
+   return saw_doutu;
+}
+
+#undef PVR_VS_ENTRY_BOUNDS
+
+bool pvr_vs_template_measure(
+   const struct pvr_pds_vertex_primary_program_input *input,
+   bool robust,
+   bool dynamic_stride,
+   uint32_t binding_count,
+   const struct pvr_device_info *dev_info,
+   struct pvr_vs_template_sizes *sizes)
+{
+   struct pvr_pds_vertex_primary_program_input in;
+   struct pvr_pds_info info = { 0 };
+   uint64_t doutu_control;
+   uint32_t reloc_count;
+   bool saw_doutu;
+   bool ok = false;
+
+   if (!sizes || !dev_info ||
+       !pvr_vs_template_input_valid(input, binding_count))
+      return false;
+
+   in = *input;
+   info.entries = calloc(1, pvr_vs_entry_bytes(input->dma_count));
+   if (!info.entries)
+      return false;
+   info.entries_size_in_bytes = pvr_vs_entry_bytes(input->dma_count);
+
+   pvr_pds_generate_vertex_primary_program(&in, NULL, &info, robust, dev_info);
+
+   if (info.entries_written_size_in_bytes > info.entries_size_in_bytes ||
+       info.entry_count > pvr_vs_entry_capacity(input->dma_count) ||
+       info.code_size_in_dwords == 0 ||
+       info.code_size_in_dwords > PVR_VS_MAX_CODE_DWORDS ||
+       info.data_size_in_dwords == 0 ||
+       info.data_size_in_dwords > PVR_VS_MAX_DATA_DWORDS)
+      goto out;
+
+   if (!pvr_vs_template_scan(&info, input->dma_list, input->dma_count,
+                            dynamic_stride, binding_count, NULL,
+                            &reloc_count, &doutu_control, &saw_doutu))
+      goto out;
+
+   if (reloc_count > info.data_size_in_dwords)
+      goto out;
+
+   /* No DOUTU address bits may live in the control word. */
+   if (doutu_control &
+       ~PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_EXE_OFF_CLRMSK)
+      goto out;
+
+   sizes->code_dwords = info.code_size_in_dwords;
+   sizes->data_dwords = info.data_size_in_dwords;
+   sizes->temps = info.temps_required;
+   sizes->reloc_count = reloc_count;
+   sizes->template_bytes = pvr_vs_template_header_bytes(reloc_count) +
+                           (size_t)info.data_size_in_dwords * sizeof(uint32_t);
+   ok = true;
+
+out:
+   free(info.entries);
+   return ok;
+}
+
+bool pvr_vs_template_emit(
+   const struct pvr_pds_vertex_primary_program_input *input,
+   bool robust,
+   bool dynamic_stride,
+   uint32_t binding_count,
+   const struct pvr_device_info *dev_info,
+   const struct pvr_vs_template_sizes *sizes,
+   struct pvr_vs_template *t,
+   size_t template_bytes,
+   uint32_t *code,
+   uint32_t code_dwords)
+{
+   struct pvr_pds_vertex_primary_program_input in;
+   struct pvr_pds_info info = { 0 };
+   uint64_t doutu_control = 0;
+   uint32_t reloc_count = 0;
+   bool saw_doutu = false;
+   bool ok = false;
+
+   if (!sizes || !t || !code || !dev_info ||
+       !pvr_vs_template_input_valid(input, binding_count))
+      return false;
+
+   if (sizes->code_dwords != code_dwords ||
+       sizes->code_dwords == 0 || sizes->code_dwords > PVR_VS_MAX_CODE_DWORDS ||
+       sizes->data_dwords == 0 || sizes->data_dwords > PVR_VS_MAX_DATA_DWORDS ||
+       sizes->reloc_count > sizes->data_dwords ||
+       template_bytes != pvr_vs_template_header_bytes(sizes->reloc_count) +
+                             (size_t)sizes->data_dwords * sizeof(uint32_t))
+      return false;
+
+   in = *input;
+   info.entries_size_in_bytes = pvr_vs_entry_bytes(input->dma_count);
+   info.entries = calloc(1, info.entries_size_in_bytes);
+   if (!info.entries)
+      return false;
+
+   pvr_pds_generate_vertex_primary_program(&in, code, &info, robust, dev_info);
+
+   if (info.entries_written_size_in_bytes > info.entries_size_in_bytes ||
+       info.entry_count > pvr_vs_entry_capacity(input->dma_count) ||
+       info.code_size_in_dwords != sizes->code_dwords ||
+       info.data_size_in_dwords != sizes->data_dwords ||
+       info.temps_required != sizes->temps ||
+       info.data_size_in_dwords > sizes->data_dwords)
+      goto out;
+
+   t->code_dwords = sizes->code_dwords;
+   t->data_dwords = sizes->data_dwords;
+   t->temps = sizes->temps;
+   t->reloc_count = sizes->reloc_count;
+   t->doutu_control = 0;
+   memset(pvr_vs_template_data(t), 0,
+          (size_t)t->data_dwords * sizeof(uint32_t));
+
+   if (!pvr_vs_template_scan(&info, input->dma_list, input->dma_count,
+                            dynamic_stride, binding_count, t, &reloc_count,
+                            &doutu_control, &saw_doutu))
+      goto out;
+
+   if (reloc_count != sizes->reloc_count)
+      goto out;
+
+   t->doutu_control = doutu_control;
+   ok = true;
+
+out:
+   free(info.entries);
+   return ok;
+}
+
+static bool
+pvr_vs_patch_doutu(const struct pvr_vs_template *t,
+                   const struct pvr_vs_patch_args *args,
+                   uint32_t dw,
+                   uint32_t *dst,
+                   uint32_t dst_dwords)
+{
+   const uint64_t sr_mask =
+      ~PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_CLRMSK;
+   const uint64_t sr = t->doutu_control & sr_mask;
+   uint64_t control, addr;
+
+   if ((dw & 1) || dst_dwords - dw < 2)
+      return false;
+
+   if (t->doutu_control &
+       ~PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_EXE_OFF_CLRMSK)
+      return false;
+
+   if (sr != PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_INSTANCE &&
+       sr != PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_SELECTIVE &&
+       sr != PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_FULL)
+      return false;
+
+   if (!args->usc_heap_size)
+      return false;
+
+   if (args->usc_heap_base > UINT64_MAX - args->usc_heap_size)
+      return false;
+
+   if (args->usc_addr < args->usc_heap_base ||
+       args->usc_addr - args->usc_heap_base >= args->usc_heap_size)
+      return false;
+
+   if (args->usc_addr &
+       (PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_EXE_OFF_ALIGNSIZE - 1))
+      return false;
+
+   /* The hardware adds an implicit 4 GiB window around the heap base; the
+    * entry must be in that same window for the encoded low bits to address it.
+    */
+   if ((args->usc_addr >> 32) != (args->usc_heap_base >> 32))
+      return false;
+
+   control = t->doutu_control;
+   addr = control;
+   pvr_set_usc_execution_address64(&addr, args->usc_addr);
+
+   dst[dw] = (uint32_t)addr;
+   dst[dw + 1] = (uint32_t)(addr >> 32);
+   return true;
+}
+
+static bool
+pvr_vs_write_qword(uint32_t *dst, uint32_t dst_dwords, uint32_t dw, uint64_t value)
+{
+   if (dw >= dst_dwords || dst_dwords - dw < 2)
+      return false;
+
+   dst[dw] = (uint32_t)value;
+   dst[dw + 1] = (uint32_t)(value >> 32);
+   return true;
+}
+
+static bool
+pvr_vs_write_dword(uint32_t *dst, uint32_t dst_dwords, uint32_t dw, uint32_t value)
+{
+   if (dw >= dst_dwords)
+      return false;
+
+   dst[dw] = value;
+   return true;
+}
+
+bool pvr_vs_template_patch(const struct pvr_vs_template *t,
+                           const struct pvr_vs_patch_args *args,
+                           uint32_t *dst,
+                           uint32_t dst_dwords)
+{
+   if (!t || !args || !dst)
+      return false;
+
+   if (t->reloc_count > t->data_dwords || dst_dwords < t->data_dwords)
+      return false;
+
+   if (t->reloc_count && !args->bindings && args->binding_count)
+      return false;
+
+   memcpy(dst, pvr_vs_template_data_const(t),
+          (size_t)t->data_dwords * sizeof(uint32_t));
+
+   for (uint32_t i = 0; i < t->reloc_count; i++) {
+      const struct pvr_vs_reloc *r = &t->relocs[i];
+
+      if (r->reserved)
+         return false;
+
+      switch (r->kind) {
+      case PVR_VS_DOUTU:
+         if (!pvr_vs_patch_doutu(t, args, r->dw, dst, dst_dwords))
+            return false;
+         break;
+
+      case PVR_VS_BASE_INSTANCE:
+         if (!pvr_vs_write_dword(dst, dst_dwords, r->dw,
+                                 args->base_instance))
+            return false;
+         break;
+
+      case PVR_VS_BASE_VERTEX:
+         if (!pvr_vs_write_dword(dst, dst_dwords, r->dw, args->base_vertex))
+            return false;
+         break;
+
+      case PVR_VS_VB_ADDR: {
+         const struct pvr_vs_binding *binding;
+         uint64_t addr;
+
+         if (r->binding >= args->binding_count || !args->bindings)
+            return false;
+
+         binding = &args->bindings[r->binding];
+         if (!binding->bound)
+            return false;
+
+         if (binding->addr.addr > UINT64_MAX - r->addend)
+            return false;
+
+         addr = binding->addr.addr + r->addend;
+         if (!pvr_vs_write_qword(dst, dst_dwords, r->dw, addr))
+            return false;
+         break;
+      }
+
+      case PVR_VS_VB_STRIDE: {
+         if (r->binding >= args->binding_count || !args->bindings)
+            return false;
+
+         if (!pvr_vs_write_dword(dst, dst_dwords, r->dw,
+                                 args->bindings[r->binding].stride))
+            return false;
+         break;
+      }
+
+      case PVR_VS_ROBUST_ADDR: {
+         const struct pvr_vs_binding *binding;
+         uint64_t addr;
+         bool fits;
+
+         if (r->binding >= args->binding_count || !args->bindings)
+            return false;
+
+         binding = &args->bindings[r->binding];
+         fits = binding->bound && r->addend <= binding->size &&
+                r->attrib_bytes <= binding->size - r->addend;
+
+         if (fits) {
+            if (binding->addr.addr > UINT64_MAX - r->addend)
+               return false;
+            addr = binding->addr.addr + r->addend;
+         } else {
+            const uint64_t dma_bytes = (uint64_t)r->dma_dwords * 4;
+
+            if (!args->robust_size ||
+                r->fallback_offset > args->robust_size ||
+                dma_bytes > args->robust_size - r->fallback_offset)
+               return false;
+
+            if (args->robust_addr.addr > UINT64_MAX - r->fallback_offset)
+               return false;
+
+            addr = args->robust_addr.addr + r->fallback_offset;
+         }
+
+         if (!pvr_vs_write_qword(dst, dst_dwords, r->dw, addr))
+            return false;
+         break;
+      }
+
+      case PVR_VS_DDMADT_MSIZE: {
+         const struct pvr_vs_binding *binding;
+         const uint64_t dma_bytes = (uint64_t)r->dma_dwords * 4;
+         uint64_t last = 0;
+         uint64_t msize;
+         bool fits;
+
+         if (r->binding >= args->binding_count || !args->bindings)
+            return false;
+
+         binding = &args->bindings[r->binding];
+         fits = binding->bound && r->addend <= binding->size &&
+                r->attrib_bytes <= binding->size - r->addend;
+
+         if (r->attrib_bytes > dma_bytes ||
+             dma_bytes > (uint64_t)r->attrib_bytes +
+                             PVR_VS_DMA_PADDING_SIZE)
+            return false;
+
+         if (fits && binding->stride) {
+            last = ((binding->size - r->addend - r->attrib_bytes) /
+                    binding->stride) *
+                   binding->stride;
+         }
+
+         msize = last + dma_bytes;
+         if (msize > 0x7FFFFFFFU ||
+             r->dw >= dst_dwords || dst_dwords - r->dw < 2)
+            return false;
+
+         /* Test bit and the 31-bit msize occupy the upper dword. */
+         dst[r->dw + 1] = 1U | ((uint32_t)msize << 1);
+         break;
+      }
+
+      case PVR_VS_MAX_INDEX: {
+         const struct pvr_vs_binding *binding;
+         uint64_t max_index = 0;
+         bool fits;
+
+         if (r->binding >= args->binding_count || !args->bindings)
+            return false;
+
+         binding = &args->bindings[r->binding];
+         fits = binding->bound && r->addend <= binding->size &&
+                r->attrib_bytes <= binding->size - r->addend;
+
+         if (fits && binding->stride) {
+            max_index = (binding->size - r->addend - r->attrib_bytes) /
+                        binding->stride;
+         }
+
+         if (max_index > UINT32_MAX ||
+             !pvr_vs_write_dword(dst, dst_dwords, r->dw,
+                                 (uint32_t)max_index))
+            return false;
+         break;
+      }
+
+      default:
+         return false;
+      }
+   }
+   return true;
 }
 
 void pvr_pds_generate_descriptor_upload_program(

@@ -29,6 +29,7 @@
 
 #include "pvr_device_info.h"
 #include "pvr_limits.h"
+#include "pvr_types.h"
 #include "pds/pvr_rogue_pds_defs.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -503,6 +504,131 @@ struct pvr_pds_vertex_primary_program_input {
    uint16_t draw_index_register;
    uint16_t view_index_register;
 };
+
+/* Highest vertex-binding index the shared template accepts. Vulkan uses
+ * PVR_MAX_VERTEX_INPUT_BINDINGS, Gallium PIPE_MAX_ATTRIBS; the binding field of
+ * a relocation is a byte, so the wider Gallium limit fits.
+ */
+#define PVR_VS_MAX_BINDINGS 32U
+
+/* Hardware attribute DMAs may overread the declared attribute by up to one
+ * dword. This mirrors the Vulkan buffer padding constant without pulling a
+ * frontend header into shared code.
+ */
+#define PVR_VS_DMA_PADDING_SIZE 4U
+
+/* A vertex PDS template is an immutable, exact-sized image of the generated
+ * code plus the initial data section, with the dynamic data words described by
+ * typed relocations. Layout is CPU-private, not a wire format.
+ */
+enum pvr_vs_reloc_kind {
+   PVR_VS_DOUTU,
+   PVR_VS_BASE_INSTANCE,
+   PVR_VS_BASE_VERTEX,
+   PVR_VS_VB_ADDR,
+   PVR_VS_VB_STRIDE,
+   PVR_VS_ROBUST_ADDR,
+   PVR_VS_DDMADT_MSIZE,
+   PVR_VS_MAX_INDEX,
+};
+
+struct pvr_vs_reloc {
+   /* Destination dword offset in the data section. */
+   uint16_t dw;
+   uint8_t kind, binding;
+   /* VB byte offset for address relocations, byte offset for robust
+    * fallback and DDMADT/max-index computations.
+    */
+   uint16_t addend, fallback_offset;
+   uint8_t attrib_bytes, dma_dwords;
+   /* Zero; keeps the data tail 32-bit aligned. */
+   uint16_t reserved;
+};
+
+struct pvr_vs_template {
+   uint32_t code_dwords, data_dwords, temps, reloc_count;
+   /* Full 64-bit DOUTU control word, address bits clear. */
+   uint64_t doutu_control;
+   struct pvr_vs_reloc relocs[];
+   /* exact uint32_t data[data_dwords] immediately after relocs[] */
+};
+
+struct pvr_vs_template_sizes {
+   uint32_t code_dwords, data_dwords, temps, reloc_count;
+   size_t template_bytes;
+};
+
+struct pvr_vs_binding {
+   /* Already includes the binding offset. */
+   pvr_dev_addr_t addr;
+   /* Effective bound bytes (Vulkan only). */
+   uint64_t size;
+   /* Effective dynamic stride (Vulkan only). */
+   uint32_t stride;
+   bool bound;
+};
+
+struct pvr_vs_patch_args {
+   const struct pvr_vs_binding *bindings;
+   uint32_t binding_count, base_instance, base_vertex;
+   /* Full USC VA, including the entry byte offset. */
+   uint64_t usc_addr;
+   uint64_t usc_heap_base, usc_heap_size;
+   pvr_dev_addr_t robust_addr;
+   uint64_t robust_size;
+};
+
+static inline size_t
+pvr_vs_template_header_bytes(uint32_t reloc_count)
+{
+   return offsetof(struct pvr_vs_template, relocs) +
+          (size_t)reloc_count * sizeof(struct pvr_vs_reloc);
+}
+
+static inline uint32_t *
+pvr_vs_template_data(struct pvr_vs_template *t)
+{
+   return (uint32_t *)((uint8_t *)t + pvr_vs_template_header_bytes(t->reloc_count));
+}
+
+static inline const uint32_t *
+pvr_vs_template_data_const(const struct pvr_vs_template *t)
+{
+   return (const uint32_t *)((const uint8_t *)t +
+                             pvr_vs_template_header_bytes(t->reloc_count));
+}
+
+/* Both producers run the same bounded generator: measure counts instructions,
+ * constants and relocations without writing code, emit fills a caller-provided
+ * template and code buffer of exactly the measured shape.
+ */
+bool pvr_vs_template_measure(
+   const struct pvr_pds_vertex_primary_program_input *input,
+   bool robust,
+   bool dynamic_stride,
+   uint32_t binding_count,
+   const struct pvr_device_info *dev_info,
+   struct pvr_vs_template_sizes *sizes);
+
+bool pvr_vs_template_emit(
+   const struct pvr_pds_vertex_primary_program_input *input,
+   bool robust,
+   bool dynamic_stride,
+   uint32_t binding_count,
+   const struct pvr_device_info *dev_info,
+   const struct pvr_vs_template_sizes *sizes,
+   struct pvr_vs_template *t,
+   size_t template_bytes,
+   uint32_t *code,
+   uint32_t code_dwords);
+
+/* Copies the immutable data section then patches only typed relocations into
+ * unpublished scratch. On false the destination must not be published.
+ */
+bool pvr_vs_template_patch(const struct pvr_vs_template *t,
+                           const struct pvr_vs_patch_args *args,
+                           uint32_t *dst,
+                           uint32_t dst_dwords);
 
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_NULL (0)
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL64 (1)
