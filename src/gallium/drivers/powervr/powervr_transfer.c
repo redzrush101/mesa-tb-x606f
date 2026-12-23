@@ -1539,10 +1539,10 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
       return;
    }
 
-   if (powervr_resolve_ms(pctx, info))
-      return;
-
-   if (powervr_blit_gpu(pctx, info))
+   /* The GPU also handles ordinary flipped color blits. Only map the
+    * resources if it declines (e.g. depth/stencil or a linear readback).
+    */
+   if (powervr_blit_gpu(pctx, info) || powervr_resolve_ms(pctx, info))
       return;
 
    if (powervr_blit_integer_convert(pctx, info))
