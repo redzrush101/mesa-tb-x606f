@@ -11,6 +11,6 @@
 #define PVR_PIPELINE_CACHE_VERSION 6u
 
 /* Bump this whenever the serialized pipeline-cache object format changes. */
-#define PVR_PIPELINE_CACHE_WIRE_VERSION 0u
+#define PVR_PIPELINE_CACHE_WIRE_VERSION 1u
 
 #endif /* PVR_PIPELINE_CACHE_VERSION_H */

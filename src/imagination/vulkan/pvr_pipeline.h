@@ -24,6 +24,7 @@
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_isa_pack.h"
+#include "pvr_varying.h"
 
 struct pvr_suballoc_bo;
 
@@ -72,14 +73,6 @@ struct pvr_vertex_shader_state {
 
 typedef struct _pdsc_program pdsc_program;
 
-struct pvr_varying_state {
-   pdsc_program *p;
-   unsigned num_iterations;
-   struct pdsc_douti_src0 douti[PVR_MAXIMUM_ITERATIONS];
-   bool has_z;
-   bool has_w;
-   bool has_pntc;
-};
 
 struct pvr_fragment_shader_state {
    /* Pointer to a buffer object that contains the shader binary. */
@@ -134,26 +127,6 @@ struct pvr_compute_pipeline {
    /* Debug Info */
    struct pvr_stats *cs_stats;
    const char *cs_nir_str;
-};
-
-/* Bound the per-bind proof cost. More complex shaders stay generic. */
-#define PVR_MAX_TEX_FASTPATH_REFS 8
-
-struct pvr_tex_fastpath_ref {
-   unsigned set, binding, element, offset;
-   unsigned fixups; /* union of enum pco_tex_fixup for this pair */
-};
-
-struct pvr_tex_fastpath_checks {
-   uint32_t set_mask;
-   unsigned count;
-   struct pvr_tex_fastpath_ref refs[PVR_MAX_TEX_FASTPATH_REFS];
-};
-
-enum pvr_native_fs_variant {
-   PVR_NATIVE_FS_UNORM, /* Also used when no Dref specialization is needed. */
-   PVR_NATIVE_FS_FLOAT,
-   PVR_NATIVE_FS_COUNT,
 };
 
 struct pvr_native_fragment_shader {

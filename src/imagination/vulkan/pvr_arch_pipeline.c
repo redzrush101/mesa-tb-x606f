@@ -51,6 +51,7 @@
 #include "pvr_nir_lower_ycbcr.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
+#include "pvr_pipeline_cache.h"
 #include "pvr_pipeline_cache_key.h"
 #include "pvr_pipeline_cache_version.h"
 #include "pvr_robustness.h"
@@ -576,13 +577,6 @@ err_free:
 }
 
 /* The compiler and cache both lend their artifacts to the installer. */
-struct pvr_stage_view {
-   const pco_data *data;
-   const void *binary;
-   size_t binary_size;
-   const struct pvr_stats *stats;
-};
-
 static struct pvr_stage_view
 pvr_stage_view_from_shader(pco_shader *shader, struct pvr_stats *stats)
 {
@@ -594,24 +588,6 @@ pvr_stage_view_from_shader(pco_shader *shader, struct pvr_stats *stats)
       .binary = pco_shader_binary_data(shader),
       .binary_size = pco_shader_binary_size(shader),
       .stats = stats,
-   };
-}
-
-struct pvr_stage_payload {
-   pco_data data;
-   const void *binary;
-   size_t binary_size;
-   struct pvr_stats stats;
-};
-
-static struct pvr_stage_view
-pvr_stage_payload_view(const struct pvr_stage_payload *payload)
-{
-   return (struct pvr_stage_view){
-      .data = &payload->data,
-      .binary = payload->binary,
-      .binary_size = payload->binary_size,
-      .stats = &payload->stats,
    };
 }
 
@@ -643,235 +619,6 @@ static VkResult pvr_pipeline_install_stage(
 
    return pvr_gpu_upload_usc(device, view.binary, view.binary_size,
                              cache_line_size, bo_out);
-}
-
-enum pvr_cache_domain {
-   PVR_CACHE_CS,
-   PVR_CACHE_GFX,
-};
-
-enum pvr_cache_slot {
-   PVR_CACHE_CS_SLOT = 0,
-   PVR_CACHE_VS_SLOT = 0,
-   PVR_CACHE_FS_SLOT = 1,
-   PVR_CACHE_NATIVE_SLOT = 2,
-   PVR_CACHE_GFX_SLOTS = PVR_CACHE_NATIVE_SLOT + PVR_NATIVE_FS_COUNT,
-};
-
-struct pvr_native_fs_info {
-   struct pvr_varying_state varyings;
-   struct pvr_tex_fastpath_checks checks;
-};
-
-struct pvr_cache_fs_info {
-   struct pvr_varying_state varyings;
-   bool is_passthrough;
-   struct pvr_native_fs_info native[];
-};
-
-struct pvr_pipeline_cache_entry {
-   struct vk_pipeline_cache_object base;
-   blake3_hash key;
-   enum pvr_cache_domain domain;
-   unsigned mask;
-   struct pvr_cache_fs_info *fs;
-   struct pvr_stage_payload stages[];
-};
-
-static bool
-pvr_cache_is_vertex(enum pvr_cache_domain domain, unsigned slot)
-{
-   return domain == PVR_CACHE_GFX && slot == PVR_CACHE_VS_SLOT;
-}
-
-static void
-pvr_pipeline_cache_destroy(UNUSED struct vk_device *device,
-                           struct vk_pipeline_cache_object *object)
-{
-   struct pvr_pipeline_cache_entry *entry =
-      container_of(object, struct pvr_pipeline_cache_entry, base);
-
-   vk_free(&device->alloc, entry);
-}
-
-static const struct vk_pipeline_cache_object_ops pvr_pipeline_cache_ops = {
-   .destroy = pvr_pipeline_cache_destroy,
-};
-
-static unsigned
-pvr_cache_slot_index(unsigned mask, unsigned slot)
-{
-   return util_bitcount(mask & BITFIELD_MASK(slot));
-}
-
-static struct pvr_stage_view
-pvr_pipeline_cache_stage(const struct pvr_pipeline_cache_entry *entry,
-                         unsigned slot)
-{
-   if (!(entry->mask & BITFIELD_BIT(slot)))
-      return (struct pvr_stage_view){ 0 };
-   return pvr_stage_payload_view(
-      &entry->stages[pvr_cache_slot_index(entry->mask, slot)]);
-}
-
-struct pvr_cache_stage_tail {
-   size_t binary, bindings, xfb;
-};
-
-/* The entry owns all variable-length data, with offsets calculated before
- * allocating. The packed descriptor sets all have the same element alignment.
- */
-static bool
-pvr_cache_reserve(size_t *end, size_t count, size_t size, size_t align,
-                  size_t *offset)
-{
-   size_t padded, bytes;
-   if (__builtin_add_overflow(*end, align - 1, &padded) ||
-       __builtin_mul_overflow(count, size, &bytes))
-      return false;
-
-   *offset = padded & ~(align - 1);
-   return !__builtin_add_overflow(*offset, bytes, end);
-}
-
-static bool
-pvr_cache_plan_stage(size_t *end, struct pvr_cache_stage_tail *tail,
-                     struct pvr_stage_view view, bool is_vertex)
-{
-   size_t bindings = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(view.data->common.desc_sets); i++) {
-      if (__builtin_add_overflow(bindings,
-                                 view.data->common.desc_sets[i].binding_count,
-                                 &bindings))
-         return false;
-   }
-
-   const nir_xfb_info *xfb = is_vertex ? view.data->vs.xfb_info : NULL;
-   return pvr_cache_reserve(end, view.binary_size, 1, 8, &tail->binary) &&
-          pvr_cache_reserve(end, bindings, sizeof(pco_binding_data),
-                            alignof(pco_binding_data), &tail->bindings) &&
-          (!xfb || pvr_cache_reserve(end, nir_xfb_info_size(xfb->output_count),
-                                     1, alignof(nir_xfb_info), &tail->xfb));
-}
-
-static void
-pvr_cache_pack_stage(uint8_t *base, struct pvr_stage_payload *payload,
-                     const struct pvr_cache_stage_tail *tail,
-                     struct pvr_stage_view view, bool is_vertex)
-{
-   payload->data = *view.data;
-   payload->binary = memcpy(base + tail->binary, view.binary, view.binary_size);
-   payload->binary_size = view.binary_size;
-   payload->stats = view.stats ? *view.stats : (struct pvr_stats){ 0 };
-
-   pco_binding_data *bindings = (void *)(base + tail->bindings);
-   for (unsigned i = 0; i < ARRAY_SIZE(payload->data.common.desc_sets); i++) {
-      pco_descriptor_set_data *set = &payload->data.common.desc_sets[i];
-      if (!set->binding_count) {
-         set->bindings = NULL;
-         continue;
-      }
-      set->bindings = memcpy(bindings, set->bindings,
-                             set->binding_count * sizeof(*bindings));
-      bindings += set->binding_count;
-   }
-
-   if (is_vertex && view.data->vs.xfb_info) {
-      const nir_xfb_info *xfb = view.data->vs.xfb_info;
-      payload->data.vs.xfb_info = memcpy(base + tail->xfb, xfb,
-                                        nir_xfb_info_size(xfb->output_count));
-   }
-}
-
-static void
-pvr_pipeline_cache_insert(struct pvr_device *device,
-                          struct vk_pipeline_cache *cache,
-                          const blake3_hash *key,
-                          enum pvr_cache_domain domain,
-                          const struct pvr_stage_view *stages,
-                          const struct pvr_cache_fs_info *fs,
-                          const struct pvr_native_fs_info *native)
-{
-   const unsigned count = domain == PVR_CACHE_CS ? 1 : PVR_CACHE_GFX_SLOTS;
-   unsigned mask = 0;
-   for (unsigned slot = 0; slot < count; slot++) {
-      if (stages[slot].data)
-         mask |= BITFIELD_BIT(slot);
-   }
-
-   const unsigned native_mask = mask >> PVR_CACHE_NATIVE_SLOT;
-   size_t size = sizeof(struct pvr_pipeline_cache_entry) +
-                 util_bitcount(mask) * sizeof(struct pvr_stage_payload);
-   size_t fs_offset;
-   if (fs && !pvr_cache_reserve(&size, 1,
-                                sizeof(*fs) + util_bitcount(native_mask) *
-                                                 sizeof(*fs->native),
-                                alignof(struct pvr_cache_fs_info), &fs_offset))
-      return;
-
-   struct pvr_cache_stage_tail tails[PVR_CACHE_GFX_SLOTS];
-   u_foreach_bit(slot, mask) {
-      if (!pvr_cache_plan_stage(&size, &tails[slot], stages[slot],
-                                pvr_cache_is_vertex(domain, slot)))
-         return;
-   }
-
-   struct vk_device *vk = &device->vk;
-   struct pvr_pipeline_cache_entry *entry =
-      vk_alloc(&vk->alloc, size, MAX2(8, alignof(struct pvr_pipeline_cache_entry)),
-               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!entry)
-      return;
-
-   uint8_t *base = (void *)entry;
-   entry->domain = domain;
-   entry->mask = mask;
-   entry->fs = NULL;
-   unsigned i = 0;
-   u_foreach_bit(slot, mask) {
-      pvr_cache_pack_stage(base, &entry->stages[i++], &tails[slot], stages[slot],
-                           pvr_cache_is_vertex(domain, slot));
-   }
-
-   if (fs) {
-      entry->fs = (void *)(base + fs_offset);
-      *entry->fs = *fs;
-      /* Coefficient program instances and patching scratch stay private. */
-      entry->fs->varyings.p = NULL;
-      unsigned j = 0;
-      u_foreach_bit(slot, native_mask) {
-         entry->fs->native[j] = native[slot];
-         entry->fs->native[j++].varyings.p = NULL;
-      }
-   }
-
-   memcpy(entry->key, *key, sizeof(entry->key));
-   vk_pipeline_cache_object_init(vk, &entry->base, &pvr_pipeline_cache_ops,
-                                 entry->key, sizeof(entry->key));
-
-   /* A concurrent insertion can replace our object with the existing winner. */
-   struct vk_pipeline_cache_object *winner =
-      vk_pipeline_cache_add_object(cache, &entry->base);
-   vk_pipeline_cache_object_unref(vk, winner);
-}
-
-static struct pvr_pipeline_cache_entry *
-pvr_pipeline_cache_lookup(struct pvr_device *device,
-                          struct vk_pipeline_cache *cache,
-                          const blake3_hash *key,
-                          enum pvr_cache_domain domain)
-{
-   struct vk_pipeline_cache_object *object = vk_pipeline_cache_lookup_object(
-      cache, key, sizeof(*key), &pvr_pipeline_cache_ops, NULL);
-   if (!object)
-      return NULL;
-
-   struct pvr_pipeline_cache_entry *entry =
-      container_of(object, struct pvr_pipeline_cache_entry, base);
-   if (entry->domain == domain)
-      return entry;
-   vk_pipeline_cache_object_unref(&device->vk, object);
-   return NULL;
 }
 
 /* Append explicit key fields through the canonical writer.  The temporary
@@ -1128,7 +875,8 @@ static VkResult pvr_compute_pipeline_compile(
    const VkAllocationCallbacks *const allocator,
    struct pvr_compute_pipeline *const compute_pipeline,
    const blake3_hash *const cache_key,
-   bool cacheable)
+   bool cacheable,
+   bool portable_blocked)
 {
    struct vk_pipeline_layout *layout = compute_pipeline->base.layout;
    const VkPipelineCreateFlags2KHR pipeline_flags =
@@ -1199,7 +947,7 @@ static VkResult pvr_compute_pipeline_compile(
 
    if (cacheable)
       pvr_pipeline_cache_insert(device, cache, cache_key, PVR_CACHE_CS, &view,
-                                 NULL, NULL);
+                                 NULL, NULL, portable_blocked);
 
 cleanup:
    pvr_pipeline_destroy_shader_data(&shader_data, false);
@@ -1218,6 +966,7 @@ pvr_compute_pipeline_init(struct pvr_device *device,
    struct pvr_pipeline_cache_entry *entry;
    blake3_hash cache_key;
    bool cacheable;
+   bool portable_blocked = false;
    VkResult result;
 
    compute_pipeline->base.pipeline_flags =
@@ -1239,8 +988,13 @@ pvr_compute_pipeline_init(struct pvr_device *device,
                                      &cache_key);
 
    entry = NULL;
-   if (cacheable)
-      entry = pvr_pipeline_cache_lookup(device, cache, &cache_key, PVR_CACHE_CS);
+   if (cacheable) {
+      entry = pvr_pipeline_cache_lookup(
+         device, cache, &cache_key, PVR_CACHE_CS, compute_pipeline->base.layout,
+         pvr_pipeline_create_captures_stats(
+            compute_pipeline->base.pipeline_flags),
+         &portable_blocked);
+   }
    if (entry) {
       result = pvr_compute_pipeline_install_stage(
          device, allocator, pvr_pipeline_cache_stage(entry, PVR_CACHE_CS_SLOT),
@@ -1260,7 +1014,8 @@ pvr_compute_pipeline_init(struct pvr_device *device,
                                          allocator,
                                          compute_pipeline,
                                          &cache_key,
-                                         cacheable);
+                                         cacheable,
+                                         portable_blocked);
 
 done:
    if (result != VK_SUCCESS) {
@@ -3919,7 +3674,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                               struct pvr_graphics_pipeline *const gfx_pipeline,
                               const struct vk_graphics_pipeline_state *state,
                               const blake3_hash *const cache_key,
-                              bool cacheable)
+                              bool cacheable,
+                              bool portable_blocked)
 {
    struct vk_pipeline_layout *layout = gfx_pipeline->base.layout;
    const VkPipelineCreateFlags2KHR pipeline_flags =
@@ -4190,7 +3946,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
    if (cacheable)
       pvr_pipeline_cache_insert(device, cache, cache_key, PVR_CACHE_GFX,
-                                 stages, *fs ? &fs_info : NULL, native);
+                                 stages, *fs ? &fs_info : NULL, native,
+                                 portable_blocked);
 
 cleanup:
    pvr_pipeline_destroy_shader_data(&native_copy, false);
@@ -4308,6 +4065,7 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    struct pvr_pipeline_cache_entry *entry;
    blake3_hash cache_key;
    bool cacheable;
+   bool portable_blocked = false;
    VkResult result;
 
    gfx_pipeline->base.pipeline_flags =
@@ -4385,8 +4143,12 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
                                       &cache_key);
 
    entry = NULL;
-   if (cacheable)
-      entry = pvr_pipeline_cache_lookup(device, cache, &cache_key, PVR_CACHE_GFX);
+   if (cacheable) {
+      entry = pvr_pipeline_cache_lookup(
+         device, cache, &cache_key, PVR_CACHE_GFX, gfx_pipeline->base.layout,
+         pvr_pipeline_create_captures_stats(gfx_pipeline->base.pipeline_flags),
+         &portable_blocked);
+   }
    if (entry) {
       result = pvr_graphics_pipeline_apply_cache_entry(device,
                                                        pCreateInfo,
@@ -4414,7 +4176,8 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
                                           gfx_pipeline,
                                           &state,
                                           &cache_key,
-                                          cacheable);
+                                          cacheable,
+                                          portable_blocked);
    if (result != VK_SUCCESS)
       goto err_pipeline_finish;
 
