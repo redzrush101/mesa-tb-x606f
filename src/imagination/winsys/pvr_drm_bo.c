@@ -628,12 +628,19 @@ int pvr_drm_vma_alloc_carveout(struct pvr_drm_heap *const heap,
 
    rounded_size = ALIGN_POT(size, heap->page_size);
 
-   /* Validate the carveout range by subtraction, alignment and page size
-    * before marking the VMA as carveout-backed.
+   /* The kernel reports raw static-data byte size (e.g. 0x480), while VM
+    * mappings are always page-rounded (0x1000). Check the raw request against
+    * carveout_size and the rounded mapping against the page-rounded carveout
+    * and heap bounds.
     */
-   if (!carveout_size || base < carveout_base ||
-       base - carveout_base > carveout_size ||
-       rounded_size > carveout_size - (base - carveout_base) ||
+   if (!carveout_size || carveout_size > UINT64_MAX - (heap->page_size - 1) ||
+       base < carveout_base || base - carveout_base > carveout_size ||
+       size > carveout_size - (base - carveout_base) ||
+       rounded_size > ALIGN_POT(carveout_size, heap->page_size) -
+                         (base - carveout_base) ||
+       base < heap->base_addr.addr ||
+       base - heap->base_addr.addr > heap->size ||
+       rounded_size > heap->size - (base - heap->base_addr.addr) ||
        base % effective_alignment || rounded_size % heap->page_size)
       return -EINVAL;
 
