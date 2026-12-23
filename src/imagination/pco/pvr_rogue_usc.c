@@ -175,11 +175,20 @@ bool pvr_rogue_uscgen_background_load_multi(
       return false;
 
    for (unsigned i = 0; i < count; i++) {
+      const struct glsl_type *type = util_format_is_pure_sint(rts[i].format)
+                                        ? glsl_ivec4_type()
+                                     : util_format_is_pure_uint(rts[i].format)
+                                        ? glsl_uvec4_type()
+                                        : glsl_vec4_type();
       data.fs.output_formats[FRAG_RESULT_DATA0 + i] = rts[i].format;
       data.fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
          .start = rts[i].reg,
          .count = MAX2(rts[i].dwords, 1),
       };
+      nir_create_variable_with_location(b.shader,
+                                        nir_var_shader_out,
+                                        FRAG_RESULT_DATA0 + i,
+                                        type);
    }
 
    /* The x/y fragment position comes from the ISP special registers, so the
