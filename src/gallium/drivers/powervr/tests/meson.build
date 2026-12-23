@@ -32,6 +32,8 @@ powervr_prepared_test = executable(
     '-Wl,--wrap=pvr_drm_info,--wrap=pvr_drm_heap,--wrap=pvr_drm_heap_size',
     '-Wl,--wrap=pvr_drm_heap_base_addr,--wrap=pvr_drm_bo_ref,--wrap=pvr_drm_bo_unref',
     '-Wl,--wrap=powervr_batch_arena_alloc,--wrap=powervr_variant_get',
+    '-Wl,--wrap=powervr_batch_submit,--wrap=powervr_batch_destroy',
+    '-Wl,--wrap=pvr_drm_render_submit_once,--wrap=pvr_drm_submit_once',
     '-Wl,--wrap=pvr_drm_fd,--wrap=drmGetCap,--wrap=drmSyncobjCreate',
     '-Wl,--wrap=drmSyncobjDestroy,--wrap=drmSyncobjTimelineWait,--wrap=drmSyncobjWait',
   ],

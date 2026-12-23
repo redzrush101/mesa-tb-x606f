@@ -252,8 +252,9 @@ bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          unsigned slot);
 
-/* Seal a nonempty render batch and submit it. On acceptance it moves to
- * submitted; on unproven acceptance it is quarantined instead.
+/* Seal a nonempty render batch and submit it. Acceptance moves it to the
+ * submitted list; uncertain acceptance quarantines it. Otherwise a false
+ * return leaves it for the caller to destroy.
  */
 bool powervr_batch_submit(struct powervr_batch *batch);
 

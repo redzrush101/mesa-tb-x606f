@@ -151,11 +151,11 @@ powervr_context_flush_recording(struct powervr_context *ctx)
       return true;
    }
 
-   /* Submit always consumes the batch: accepted, destroyed on a definite
-    * reject, or retained by quarantine when the ioctl outcome is unknown.
-    */
-   if (!powervr_batch_submit(batch))
+   if (!powervr_batch_submit(batch)) {
+      if (ctx->unproven != batch)
+         powervr_batch_destroy(batch);
       return false;
+   }
 
    powervr_context_reap_completed(ctx);
    return !ctx->sync_failed;

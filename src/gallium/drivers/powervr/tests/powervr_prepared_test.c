@@ -12,6 +12,7 @@
 #include <xf86drm.h>
 
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "common/pvr_device_info.h"
 #include "nir_xfb_info.h"
 #include "pdsc/pdsc_isa_pack.h"
@@ -144,6 +145,113 @@ __wrap_powervr_variant_get(struct powervr_context *ctx,
    probes++;
    powervr_variant_ref(&shader);
    return &shader;
+}
+
+/* Submission ownership: a definite reject leaves the batch to its caller, an
+ * unclear ioctl quarantines it, and an accepted one is never destroyed here.
+ */
+static bool mock_submit_ok;
+static int mock_submit_ret;
+static bool mock_submit_uncertain;
+static unsigned batch_destroys;
+
+WRAP(powervr_batch_submit);
+bool __wrap_powervr_batch_submit(struct powervr_batch *batch)
+{
+   return mock_submit_ok;
+}
+void __wrap_powervr_batch_destroy(struct powervr_batch *batch);
+extern void __real_powervr_batch_destroy(struct powervr_batch *batch);
+void __wrap_powervr_batch_destroy(struct powervr_batch *batch)
+{
+   batch_destroys++;
+   __real_powervr_batch_destroy(batch);
+}
+WRAP(pvr_drm_render_submit_once);
+int __wrap_pvr_drm_render_submit_once(struct pvr_drm_ctx *ctx,
+                                     const struct pvr_drm_render_submit *submit,
+                                     bool *uncertain)
+{
+   *uncertain = mock_submit_uncertain;
+   return mock_submit_ret;
+}
+WRAP(pvr_drm_submit_once);
+int __wrap_pvr_drm_submit_once(struct pvr_drm_ctx *ctx,
+                              const struct pvr_drm_stream *stream,
+                              const struct pvr_drm_syncs *syncs,
+                              bool *uncertain)
+{
+   *uncertain = mock_submit_uncertain;
+   return mock_submit_ret;
+}
+
+static void
+test_submit_ownership(struct powervr_screen *screen)
+{
+   struct powervr_context ctx = { .screen = screen };
+   const struct pvr_drm_render_submit render = { 0 };
+   const struct pvr_drm_stream stream = { 0 };
+   const struct pvr_drm_syncs syncs = { 0 };
+   const struct powervr_submit_payload payloads[] = {
+      { .engine = POWERVR_SUBMIT_RENDER, .render = &render },
+      { .engine = POWERVR_SUBMIT_CDM, .cdm = &stream, .cdm_syncs = &syncs },
+   };
+   struct powervr_batch batch = { .ctx = &ctx, .vis_slot = UINT32_MAX };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(payloads); i++) {
+      /* The shared screen gate rejects without an ioctl. */
+      p_atomic_set(&screen->submit_unproven, 1);
+      CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payloads[i]) ==
+            POWERVR_SUBMIT_REJECTED);
+      CHECK(!ctx.unproven);
+      p_atomic_set(&screen->submit_unproven, 0);
+
+      /* A definite ioctl reject does not quarantine either. */
+      mock_submit_ret = -EIO;
+      mock_submit_uncertain = false;
+      CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payloads[i]) ==
+            POWERVR_SUBMIT_REJECTED);
+      CHECK(!ctx.unproven);
+
+      /* An unclear outcome keeps the batch for quarantine. */
+      mock_submit_uncertain = true;
+      CHECK(powervr_submit_batch(&ctx, &batch, NULL, &payloads[i]) ==
+            POWERVR_SUBMIT_UNCERTAIN);
+      CHECK(ctx.unproven == &batch);
+      ctx.unproven = NULL;
+      ctx.sync_failed = false;
+      p_atomic_set(&screen->submit_unproven, 0);
+      p_atomic_set(&screen->retain_on_teardown, 0);
+   }
+
+   /* A failed render preparation leaves the detached batch to the flush
+    * caller, which destroys it exactly once.
+    */
+   struct powervr_batch *recording = CALLOC_STRUCT(powervr_batch);
+   CHECK(recording);
+   recording->ctx = &ctx;
+   recording->vis_slot = UINT32_MAX;
+   recording->has_draws = true;
+   powervr_batch_refs_init(recording);
+   ctx.recording = recording;
+   mock_submit_ok = false;
+   unsigned destroys = batch_destroys;
+   CHECK(!powervr_context_flush_recording(&ctx));
+   CHECK(batch_destroys == destroys + 1);
+
+   /* A quarantined batch is retained, not destroyed by the caller. */
+   recording = CALLOC_STRUCT(powervr_batch);
+   CHECK(recording);
+   recording->ctx = &ctx;
+   recording->vis_slot = UINT32_MAX;
+   recording->has_draws = true;
+   powervr_batch_refs_init(recording);
+   ctx.recording = recording;
+   ctx.unproven = recording;
+   CHECK(!powervr_context_flush_recording(&ctx));
+   CHECK(batch_destroys == destroys + 1);
+   ctx.unproven = NULL;
+   __real_powervr_batch_destroy(recording);
 }
 
 static const uint32_t *
@@ -594,6 +702,7 @@ int main(void)
    powervr_fence_screen_init(&screen.base);
    test_completion(&screen);
    test_geom_overlap_waits(&screen);
+   test_submit_ownership(&screen);
    ctx.screen = &screen;
    list_inithead(&ctx.submitted);
    ctx.recording = &batch;

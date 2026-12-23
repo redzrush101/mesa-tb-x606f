@@ -2012,18 +2012,9 @@ powervr_batch_submit(struct powervr_batch *batch)
       .render = &submit,
    };
 
-   switch (powervr_submit_batch(ctx, batch, writer, &payload)) {
-   case POWERVR_SUBMIT_ACCEPTED:
-      break;
-   case POWERVR_SUBMIT_UNCERTAIN:
-      /* Quarantine retained the batch; the caller must not destroy it. */
+   if (powervr_submit_batch(ctx, batch, writer, &payload) !=
+       POWERVR_SUBMIT_ACCEPTED)
       return false;
-   case POWERVR_SUBMIT_REJECTED:
-   default:
-      /* A definite reject consumes the batch. */
-      powervr_batch_destroy(batch);
-      return false;
-   }
 
    batch->rt->rt_data_index = (batch->rt_data_index + 1) % 2;
 

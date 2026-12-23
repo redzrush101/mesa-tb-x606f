@@ -1500,10 +1500,11 @@ powervr_launch_grid(struct pipe_context *pctx,
       .cdm_syncs = &syncs,
    };
 
-   if (powervr_submit_batch(ctx, batch, writer, &payload) !=
-       POWERVR_SUBMIT_ACCEPTED) {
-      /* Retained by quarantine or consumed by a definite reject. */
-      batch = NULL;
+   const enum powervr_submit_result result =
+      powervr_submit_batch(ctx, batch, writer, &payload);
+   if (result != POWERVR_SUBMIT_ACCEPTED) {
+      if (result == POWERVR_SUBMIT_UNCERTAIN)
+         batch = NULL; /* Quarantine owns the batch. */
       goto err_cs_pds;
    }
 
