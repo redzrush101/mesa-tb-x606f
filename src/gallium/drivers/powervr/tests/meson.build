@@ -48,7 +48,7 @@ powervr_linked_cache = executable(
     '-Wl,--wrap=pvr_drm_info,--wrap=pvr_drm_runtime,--wrap=pvr_drm_vma_addr',
     '-Wl,--wrap=pco_process_ir,--wrap=powervr_compile_artifact',
     '-Wl,--wrap=powervr_disk_load,--wrap=powervr_install_artifact,--wrap=powervr_pool_upload_usc',
-    '-Wl,--wrap=disk_cache_put',
+    '-Wl,--wrap=disk_cache_put_nocopy',
   ],
 )
 test('powervr_linked_cache', powervr_linked_cache, suite : ['powervr'],

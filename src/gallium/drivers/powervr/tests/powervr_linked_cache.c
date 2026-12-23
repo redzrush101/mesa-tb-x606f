@@ -69,10 +69,10 @@ __wrap_powervr_compile_artifact(struct powervr_screen *s, const struct powervr_l
 #ifdef ENABLE_SHADER_CACHE
 static const void *roundtrip;
 
-WRAP(disk_cache_put);
-void __wrap_disk_cache_put(struct disk_cache *cache, const cache_key id,
-                           const void *data, size_t size,
-                           struct cache_item_metadata *metadata)
+WRAP(disk_cache_put_nocopy);
+void __wrap_disk_cache_put_nocopy(struct disk_cache *cache, const cache_key id,
+                                  void *data, size_t size,
+                                  struct cache_item_metadata *metadata)
 {
    if (roundtrip) {
       const uint8_t *original = roundtrip;
@@ -80,8 +80,9 @@ void __wrap_disk_cache_put(struct disk_cache *cache, const cache_key id,
       memcpy(&length, original + 12, sizeof(length));
       CHECK(size == util_le32_to_cpu(length) && !memcmp(original, data, size));
       roundtrip = NULL;
+      free(data);
    } else {
-      __real_disk_cache_put(cache, id, data, size, metadata);
+      __real_disk_cache_put_nocopy(cache, id, data, size, metadata);
    }
 }
 #endif

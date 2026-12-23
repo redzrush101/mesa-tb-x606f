@@ -966,8 +966,10 @@ powervr_disk_store(struct powervr_screen *screen, const struct powervr_link *lin
       blake3_hash digest;
       _mesa_blake3_compute(buf + HEADER_BYTES, size - HEADER_BYTES, digest);
       w.pos = 0;
-      if (header(&w, link, key, digest))
-         disk_cache_put(screen->disk->cache, key, buf, size, NULL);
+      if (header(&w, link, key, digest)) {
+         disk_cache_put_nocopy(screen->disk->cache, key, buf, size, NULL);
+         return;
+      }
    }
    free(buf);
 }
