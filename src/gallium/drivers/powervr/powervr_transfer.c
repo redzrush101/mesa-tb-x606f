@@ -625,8 +625,14 @@ powervr_transfer_unmap(struct pipe_context *pctx,
          /* Explicit unmap performs zero dirty uploads: only the flushed
           * regions were promised to the resource.
           */
-         if (!(trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT))
-            ok = powervr_transfer_upload_box(ctx, trans, &trans->base.box);
+         if (!(trans->base.usage & PIPE_MAP_FLUSH_EXPLICIT)) {
+            const struct pipe_box full = {
+               .width = trans->base.box.width,
+               .height = trans->base.box.height,
+               .depth = MAX2(trans->base.box.depth, 1),
+            };
+            ok = powervr_transfer_upload_box(ctx, trans, &full);
+         }
 
          if (!ok) {
             mesa_loge("powervr: staged transfer unmap could not upload");
