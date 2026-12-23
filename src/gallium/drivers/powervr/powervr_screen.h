@@ -165,7 +165,6 @@ struct powervr_screen {
    struct powervr_sync_file *sync_file;
    bool async_chain_enabled;
    bool geom_frag_overlap;
-   bool async_gpu_barrier;
    bool wait_stats;
 
    /* Any uncertain submission makes writer publication unsafe on this

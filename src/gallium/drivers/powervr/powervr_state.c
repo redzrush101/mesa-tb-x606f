@@ -379,9 +379,7 @@ powervr_memory_barrier(struct pipe_context *pctx, unsigned flags)
     * for shader storage, texture sampling or CPU access.
     */
    if (powervr_context_flush(ctx, NULL, 0) &&
-       ((ctx->screen->async_gpu_barrier && ctx->timeline &&
-         flags == PIPE_BARRIER_FRAMEBUFFER && !ctx->barrier_needs_wait) ||
-        powervr_context_wait_idle(ctx, POWERVR_WAIT_BARRIER))) {
+       powervr_context_wait_idle(ctx, POWERVR_WAIT_BARRIER)) {
       ctx->barrier_needs_wait = false;
    } else {
       mesa_loge("powervr: barrier completion unproven; latching the error");
