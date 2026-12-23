@@ -16,6 +16,7 @@
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "common/pvr_device_info.h"
+#include "hwdef/rogue_hw_utils.h"
 #include "nir_xfb_info.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/pdsc_precomp_programs.h"
@@ -50,6 +51,7 @@
 static struct pvr_device_info dev;
 static struct powervr_variant shader;
 static unsigned probes, uploads, cursor, fail_at, bo_refs;
+static uint64_t arena_base;
 static alignas(64) uint8_t arena[65536];
 static int mock_fd, wait_ret, wait_once_ret;
 static unsigned handles, live_handles, waits;
@@ -150,7 +152,7 @@ bool __wrap_powervr_batch_arena_alloc(struct powervr_batch *batch,
    cursor = align64(cursor, alignment);
    CHECK(cursor + bytes <= sizeof(arena));
    *out = (struct powervr_pool_alloc){
-      .dev_addr = PVR_DEV_ADDR(cursor), .map = arena + cursor, .size = bytes,
+      .dev_addr = PVR_DEV_ADDR(arena_base + cursor), .map = arena + cursor, .size = bytes,
    };
    cursor += bytes;
    return true;
@@ -1047,6 +1049,53 @@ test_internal_draw_visibility(void)
    CHECK(powervr_query_prepare_batch(&ctx, &batch, &slot) && slot == 7);
 }
 
+static void
+test_shader_private(struct powervr_batch *batch)
+{
+   pco_data data = { 0 };
+   struct pdsc_descriptor_arguments args = { 0 };
+   unsigned count = 0;
+   const unsigned instances = rogue_get_total_instance_count(&dev);
+   const unsigned saved_uploads = uploads;
+   const unsigned saved_cursor = cursor;
+   arena_base = UINT64_C(0x1200000000);
+   cursor = 64;
+
+   CHECK(powervr_emit_stage_banks(batch, &data, MESA_SHADER_VERTEX, false,
+                                  &args, &count));
+   CHECK(!count && uploads == saved_uploads);
+
+   data.common.scratch = 8;
+   data.common.scratch_info = (pco_range){ .start = 11, .count = 3 };
+   data.common.spilled_temps = 1;
+   data.common.spill_info = (pco_range){ .start = 14, .count = 3 };
+   CHECK(powervr_emit_stage_banks(batch, &data, MESA_SHADER_VERTEX, false,
+                                  &args, &count));
+   CHECK(count == 2 && uploads == saved_uploads + 4);
+   CHECK(args.buffer[0].start == 11 && args.buffer[1].start == 14);
+   unsigned end = 64;
+   for (unsigned i = 0; i < count; i++) {
+      CHECK(args.buffer[i].count == 3);
+      const unsigned desc = args.buffer[i].addr - arena_base;
+      uint32_t words[3];
+      memcpy(words, arena + desc, sizeof(words));
+      const uint64_t backing = ((uint64_t)words[1] << 32) | words[0];
+      CHECK(backing >= arena_base + end && words[2] == (i ? 4 : 8));
+      CHECK(backing + (uint64_t)instances * words[2] <= args.buffer[i].addr);
+      end = desc + sizeof(words);
+   }
+
+   /* A backing allocation without its DMA source must not publish a span. */
+   fail_at = uploads + 2;
+   CHECK(!powervr_emit_stage_banks(batch, &data, MESA_SHADER_VERTEX, false,
+                                  &args, &count));
+   CHECK(count == 2);
+   fail_at = 0;
+   cursor = saved_cursor;
+   uploads = saved_uploads;
+   arena_base = 0;
+}
+
 int main(void)
 {
    test_internal_draw_visibility();
@@ -1202,6 +1251,7 @@ int main(void)
    test_point_line_scissor(&ctx, &batch);
    test_late_clear(&ctx, &batch);
    test_xfb_packets(&ctx, &batch, &res);
+   test_shader_private(&batch);
    powervr_batch_refs_fini(&batch);
    CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);
    powervr_variant_unref(&ctx, &shader);

@@ -76,6 +76,8 @@ powervr_linked_cache = executable(
 )
 test('powervr_linked_cache', powervr_linked_cache, suite : ['powervr'],
      env : ['MESA_SHADER_CACHE_DISABLE=true'])
+test('powervr_shader_scratch', powervr_linked_cache, args : ['scratch'],
+     suite : ['powervr'], env : ['MESA_SHADER_CACHE_DISABLE=true'])
 if with_shader_cache and ld_args_build_id.length() > 0 and '-DHAVE_DL_ITERATE_PHDR' in pre_args
   test('powervr_linked_cache_restart', prog_python,
        args : [files('run-linked-cache.py'), powervr_linked_cache],

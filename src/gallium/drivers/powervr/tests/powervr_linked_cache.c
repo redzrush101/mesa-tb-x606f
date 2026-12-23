@@ -144,9 +144,18 @@ __wrap_powervr_install_artifact(struct powervr_screen *s,
    return v;
 }
 
+static nir_def *
+scratch_roundtrip(nir_builder *b, nir_def *value)
+{
+   b->shader->scratch_size = 16;
+   nir_def *offset = nir_imm_int(b, 12);
+   nir_store_scratch(b, value, offset, .align_mul = 4);
+   return nir_load_scratch(b, 1, 32, offset, .align_mul = 4);
+}
+
 static nir_shader *
 make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned seed,
-            bool depth, bool direct_tex)
+            bool depth, bool direct_tex, bool scratch)
 {
    nir_builder b = nir_builder_init_simple_shader(stage, screen->base.nir_options[stage],
                                                   "fixture %u", seed);
@@ -157,6 +166,8 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
    if (stage == MESA_SHADER_VERTEX) {
       nir_def *attr = nir_load_input(&b, 4, 32, zero, .dest_type = nir_type_float32,
          .io_semantics = { .location = VERT_ATTRIB_GENERIC0, .num_slots = 1 });
+      if (scratch)
+         attr = nir_fadd(&b, attr, scratch_roundtrip(&b, nir_channel(&b, attr, 0)));
       nir_store_output(&b, attr, zero, .src_type = nir_type_float32,
          .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
       if (direct_tex) {
@@ -197,6 +208,8 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
       nir_def *block = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 16368),
                                    .align_mul = 16, .range_base = 16368, .range = 16);
       nir_def *color = nir_fadd(&b, &tex->def, nir_fmul(&b, block, uniform));
+      if (scratch)
+         color = nir_fadd(&b, color, scratch_roundtrip(&b, nir_channel(&b, val, 0)));
       nir_store_output(&b, color, zero, .src_type = nir_type_float32,
          .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
       if (depth)
@@ -209,6 +222,8 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
       nir_def *lid = nir_load_local_invocation_index(&b);
       nir_def *offset = nir_imul_imm(&b, lid, 4);
       nir_def *val = nir_load_shared(&b, 1, 32, offset, .align_mul = 4);
+      if (scratch)
+         val = scratch_roundtrip(&b, val);
       nir_push_if(&b, nir_ine_imm(&b, val, 0));
       nir_store_ssbo(&b, lid, zero, offset, .align_mul = 4);
       nir_variable *image = nir_variable_create(nir, nir_var_image,
@@ -291,7 +306,8 @@ link_glsl(struct powervr_context *ctx, bool warm)
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "off";
-   const bool disabled = !strcmp(mode, "off");
+   const bool scratch = !strcmp(mode, "scratch");
+   const bool disabled = scratch || !strcmp(mode, "off");
    const bool changed = !strcmp(mode, "changed");
    const bool new_format = !strcmp(mode, "format");
    const bool address = !strcmp(mode, "address");
@@ -374,11 +390,11 @@ int main(int argc, char **argv)
       return 0;
    }
    struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
-   state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex_vs);
+   state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex_vs, scratch);
    ctx.vs = p->create_vs_state(p, &state);
-   state.ir.nir = make_shader(s, MESA_SHADER_FRAGMENT, seed, depth, tex);
+   state.ir.nir = make_shader(s, MESA_SHADER_FRAGMENT, seed, depth, tex, scratch);
    ctx.fs = p->create_fs_state(p, &state);
-   struct pipe_compute_state cs = { .prog = make_shader(s, MESA_SHADER_COMPUTE, seed, depth, tex) };
+   struct pipe_compute_state cs = { .prog = make_shader(s, MESA_SHADER_COMPUTE, seed, depth, tex, scratch) };
    ctx.cs = p->create_compute_state(p, &cs);
    CHECK(ctx.vs && ctx.fs && ctx.cs);
    ctx.vs->serial += seed;
@@ -425,6 +441,17 @@ int main(int argc, char **argv)
    CHECK(gfx->fs_data.fs.varyings[VARYING_SLOT_VAR0].count);
    struct powervr_variant *compute = powervr_compute_variant_get(&ctx, ctx.cs);
    CHECK(compute && compute->cs_data.common.desc_sets[1].used);
+   const pco_common_data *stages[] = {
+      &gfx->vs_data.common, &gfx->fs_data.common, &compute->cs_data.common,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+      const pco_common_data *common = stages[i];
+      CHECK(!common->spill_info.count && !common->spilled_temps);
+      CHECK(common->scratch == (scratch ? 16 : 0));
+      CHECK(common->scratch_info.count == (scratch ? 3 : 0));
+      if (scratch)
+         CHECK(common->scratch_info.start + 3 == common->shareds);
+   }
    CHECK(compute->cs_data.common.native_image_mask == BITFIELD_BIT(2) &&
          compute->cs_data.common.desc_sets[3].range.count == 36);
    CHECK(compute->cs_data.cs.shmem.count == 8 && !compute->cs_data.cs.global_shmem);

@@ -35,6 +35,7 @@
 #include "csbgen/rogue/texstate.h"
 #include "csbgen/rogue/vdm.h"
 #include "hwdef/rogue_hw_defs.h"
+#include "hwdef/rogue_hw_utils.h"
 #include "pco/pco_data.h"
 #include "pco/pvr_rogue_usc.h"
 #include "pco_uscgen_programs.h"
@@ -463,6 +464,54 @@ powervr_emit_image_bank(struct powervr_batch *batch,
    return true;
 }
 
+/* Publish the per-instance scratch and spill storage of one stage. */
+static bool
+powervr_emit_shader_private(struct powervr_batch *batch, const pco_common_data *common,
+                            struct pdsc_descriptor_arguments *args, unsigned *buffer)
+{
+   if (!common->scratch_info.count && !common->spill_info.count)
+      return true;
+
+   struct powervr_screen *screen = batch->ctx->screen;
+   const unsigned instances = rogue_get_total_instance_count(pvr_drm_info(screen->drm));
+   const pco_range ranges[] = { common->scratch_info, common->spill_info };
+   const uint64_t stride[] = {
+      common->scratch,
+      (uint64_t)common->spilled_temps * sizeof(uint32_t),
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ranges); i++) {
+      if (!ranges[i].count)
+         continue;
+
+      struct powervr_pool_alloc backing, descriptor;
+      if (ranges[i].count != 3 || !instances || !stride[i] ||
+          stride[i] > UINT32_MAX || stride[i] > SIZE_MAX / instances ||
+          *buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
+         return false;
+
+      /* One block for each value of LOCAL_ADDR_INST_NUM, as in Vulkan.
+       * The batch arena owns both the backing and the DMA source until
+       * the last job (including resumed partial renders) has retired.
+       */
+      if (!powervr_batch_upload(batch, &screen->general_pool,
+                                stride[i] * instances, sizeof(uint32_t), &backing))
+         return false;
+
+      uint32_t *map = powervr_batch_upload(batch, &screen->general_pool,
+                                           3 * sizeof(*map), sizeof(*map), &descriptor);
+      if (!map)
+         return false;
+      map[0] = (uint32_t)backing.dev_addr.addr;
+      map[1] = (uint32_t)(backing.dev_addr.addr >> 32);
+      map[2] = stride[i];
+      if (!powervr_emit_desc_buffer(args, buffer, ranges[i].start,
+                                    ranges[i].count, descriptor.dev_addr.addr))
+         return false;
+   }
+   return true;
+}
+
 bool
 powervr_emit_stage_banks(struct powervr_batch *batch, const pco_data *data,
                          mesa_shader_stage stage, bool inline_ubo,
@@ -480,7 +529,8 @@ powervr_emit_stage_banks(struct powervr_batch *batch, const pco_data *data,
           powervr_emit_texture_bank(batch, common, stage, args, buffer) &&
           (compute || powervr_emit_ssbo_bank(batch, &common->desc_sets[1], st,
                                              args, buffer)) &&
-          powervr_emit_image_bank(batch, common, st, args, buffer);
+          powervr_emit_image_bank(batch, common, st, args, buffer) &&
+          powervr_emit_shader_private(batch, common, args, buffer);
 }
 
 bool
@@ -873,7 +923,8 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    if (!xfb_active && !has_desc0 && !vs_data->common.desc_sets[2].used &&
        !vs_data->common.desc_sets[1].used &&
        !vs_data->common.desc_sets[3].used &&
-       !vs_data->common.uses.point_sampler)
+       !vs_data->common.uses.point_sampler &&
+       !vs_data->common.scratch_info.count && !vs_data->common.spill_info.count)
       return true;
 
    if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_DESCRIPTOR, 0,
