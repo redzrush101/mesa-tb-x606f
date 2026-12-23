@@ -949,12 +949,14 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
    struct pdsc_descriptor_arguments args = { 0 };
    uint32_t shared_regs = 0;
    unsigned buffer = 0;
+   const bool xfb_active = powervr_xfb_active_for_draw(ctx);
    const bool has_desc0 = vs_data->common.desc_sets[0].used &&
                           vs_data->common.desc_sets[0].range.count;
 
    *emitted_out = false;
 
-   if (!has_desc0 && !vs_data->common.desc_sets[2].used &&
+   /* Stream-out needs its PDS chain even when the VS has no descriptors. */
+   if (!xfb_active && !has_desc0 && !vs_data->common.desc_sets[2].used &&
        !vs_data->common.desc_sets[1].used &&
        !vs_data->common.desc_sets[3].used &&
        !vs_data->common.uses.point_sampler)
@@ -1008,7 +1010,7 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       ROGUE_VDMCTRL_PDS_STATE0_pack(state0_out, &state0);
 
       state1.pds_data_addr = PVR_DEV_ADDR(descriptor.data_offset);
-      if (powervr_xfb_active_for_draw(ctx)) {
+      if (xfb_active) {
          /* The stream-out PDS program follows the descriptor program. */
          state1.sd_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
          state1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
