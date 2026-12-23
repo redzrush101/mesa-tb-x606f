@@ -1363,7 +1363,8 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
       }
    }
 
-   ok = powervr_cpu_end(&src_cpu) & powervr_cpu_end(&dst_cpu);
+   ok = powervr_cpu_end(&src_cpu);
+   ok = powervr_cpu_end(&dst_cpu) && ok;
 
 out:
    powervr_cpu_fini(&src_cpu);
