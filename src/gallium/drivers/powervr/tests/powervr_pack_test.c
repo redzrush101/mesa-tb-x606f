@@ -1681,44 +1681,72 @@ test_layout_external_pitch(void)
                               0, true, 0, 1));
 }
 
-/* READ and WRITE are independent DMA-BUF sync directions. */
 static void
-test_copy_zs_row(void)
+test_blit_zs(void)
 {
    const enum pipe_format formats[] = {
       PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
+      PIPE_FORMAT_Z16_UNORM,
    };
    const unsigned masks[] = { PIPE_MASK_Z, PIPE_MASK_S, PIPE_MASK_ZS };
-   uint8_t src[2 * 4 * 8], dst[2 * 8];
-
-   for (unsigned i = 0; i < sizeof(src); i++)
-      src[i] = i;
+   uint8_t src[4096], dst[4096], expect[4096];
 
    for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
-      const unsigned bs = f ? 8 : 4;
+      const unsigned bs = util_format_get_blocksize(formats[f]);
       const unsigned stencil = f ? 4 : 3;
       for (unsigned samples = 1; samples <= 4; samples *= 2) {
+         const bool mip = samples == 1;
+         struct powervr_resource s = { .base = {
+            .target = mip ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
+            .format = formats[f], .width0 = mip ? 6 : 3,
+            .height0 = mip ? 6 : 3, .depth0 = 1, .array_size = mip ? 2 : 1,
+            .last_level = mip,
+         } };
+         struct powervr_resource d = { .base = s.base };
+         CHECK(powervr_layout_init(&s.layout, formats[f], s.base.width0,
+                 s.base.height0, 1, s.base.array_size, mip, mip, 64, samples));
+         CHECK(powervr_layout_init(&d.layout, formats[f], d.base.width0,
+                 d.base.height0, 1, d.base.array_size, mip, mip, 64, 1));
+         CHECK(s.layout.total_size <= sizeof(src) && d.layout.total_size <= sizeof(dst));
+         struct pipe_blit_info info = {
+            .src = { &s.base, mip, {3, 3, mip, -3, -3, 1}, formats[f] },
+            .dst = { &d.base, mip, {0, 0, mip, mip ? 2 : 3, 3, 1}, formats[f] },
+            .scissor_enable = true, .scissor = {1, 1, 4, 4},
+         };
+         memset(src, 0, sizeof(src));
+         for (unsigned y = 0; y < 3; y++) {
+            for (unsigned x = 0; x < 3; x++) {
+               const uint64_t in = powervr_layout_element_offset(&s.layout,
+                                         mip, mip, 0, x, y) * samples;
+               memset(src + in, 1 + x + 3 * y, bs);
+            }
+         }
          for (unsigned m = 0; m < ARRAY_SIZE(masks); m++) {
             memset(dst, 0xee, sizeof(dst));
-            CHECK(powervr_copy_zs_row(formats[f], masks[m], samples, 2,
-                                      dst, src));
-            for (unsigned i = 0; i < sizeof(dst); i++) {
-               const unsigned byte = i % bs;
-               const bool copy = i < 2 * bs &&
-                  (masks[m] == PIPE_MASK_ZS ||
-                   (masks[m] == PIPE_MASK_Z && byte < stencil) ||
-                   (masks[m] == PIPE_MASK_S && byte == stencil));
-               CHECK_EQ(dst[i], copy ? src[i / bs * samples * bs + byte] : 0xee);
+            memset(expect, 0xee, sizeof(expect));
+            info.mask = masks[m];
+            if (f == 2 && m != 0) {
+               CHECK(!powervr_blit_cpu_copy(&info, dst, src));
+               continue;
             }
+            for (unsigned y = 1; y < 3; y++) {
+               for (unsigned x = 1; x < (mip ? 2 : 3); x++) {
+                  const uint64_t out = powervr_layout_element_offset(&d.layout,
+                                            mip, mip, 0, x, y);
+                  for (unsigned b = 0; b < bs; b++) {
+                     if (m == 2 || (m == 0 && b < stencil) || (m == 1 && b == stencil))
+                        expect[out + b] = 1 + (2 - x - mip) + 3 * (2 - y);
+                  }
+               }
+            }
+            CHECK(powervr_blit_cpu_copy(&info, dst, src));
+            CHECK(!memcmp(dst, expect, sizeof(dst)));
          }
       }
    }
-
-   CHECK(!powervr_copy_zs_row(PIPE_FORMAT_Z16_UNORM, PIPE_MASK_S, 1, 2,
-                               dst, src));
-   CHECK(!powervr_copy_zs_row(formats[0], PIPE_MASK_RGBA, 1, 2, dst, src));
 }
 
+/* READ and WRITE are independent DMA-BUF sync directions. */
 static void
 test_transfer_sync_flags(void)
 {
@@ -2411,7 +2439,7 @@ int main(void)
    test_layout();
    test_image_records(&info);
    test_layout_external_pitch();
-   test_copy_zs_row();
+   test_blit_zs();
    test_transfer_sync_flags();
    test_xfb_counts();
    test_bg_load_plan();

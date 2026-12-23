@@ -1221,21 +1221,41 @@ powervr_generate_mipmap(struct pipe_context *pctx,
 /* CPU multisample resolve                                                */
 /* ---------------------------------------------------------------------- */
 
-/* Copy sample zero without converting depth through float. On Rogue the
- * stencil byte follows the depth bytes in both packed Z/S formats.
- */
-bool
-powervr_copy_zs_row(enum pipe_format format, unsigned mask,
-                    unsigned samples, unsigned width,
-                    uint8_t *dst, const uint8_t *src)
+static bool
+powervr_blit_clip(const struct pipe_blit_info *info, struct pipe_box *dst)
 {
-   const unsigned aspects = util_format_get_mask(format);
-   const unsigned bs = util_format_get_blocksize(format);
-   unsigned offset = 0, bytes = bs;
+   const struct pipe_box *box = &info->dst.box;
+   const struct pipe_resource *res = info->dst.resource;
+   const struct pipe_scissor_state *s = &info->scissor;
+   const unsigned level = info->dst.level;
+   const int64_t x0 = MAX2((int64_t)box->x, info->scissor_enable ? s->minx : 0);
+   const int64_t y0 = MAX2((int64_t)box->y, info->scissor_enable ? s->miny : 0);
+   int64_t x1 = MIN2((int64_t)box->x + box->width, u_minify(res->width0, level));
+   int64_t y1 = MIN2((int64_t)box->y + box->height, u_minify(res->height0, level));
 
-   if (!(mask & PIPE_MASK_ZS) || (mask & ~aspects))
+   if (info->scissor_enable) {
+      x1 = MIN2(x1, s->maxx);
+      y1 = MIN2(y1, s->maxy);
+   }
+   if (x1 <= x0 || y1 <= y0)
       return false;
 
+   *dst = (struct pipe_box){x0, y0, box->z, x1 - x0, y1 - y0, box->depth};
+   return true;
+}
+
+/* Copy raw Z/S bytes (no conversion through float). In both packed
+ * formats the stencil byte follows depth; partial masks preserve the rest.
+ */
+static bool
+powervr_zs_copy_range(enum pipe_format format, unsigned mask,
+                      unsigned *offset, unsigned *bytes)
+{
+   const unsigned aspects = util_format_get_mask(format);
+   *offset = 0;
+   *bytes = util_format_get_blocksize(format);
+   if (!(mask & PIPE_MASK_ZS) || (mask & ~aspects))
+      return false;
    if (mask != aspects) {
       unsigned depth_bytes;
       if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
@@ -1244,212 +1264,158 @@ powervr_copy_zs_row(enum pipe_format format, unsigned mask,
          depth_bytes = 4;
       else
          return false;
-
-      offset = mask == PIPE_MASK_S ? depth_bytes : 0;
-      bytes = mask == PIPE_MASK_S ? 1 : depth_bytes;
+      *offset = mask == PIPE_MASK_S ? depth_bytes : 0;
+      *bytes = mask == PIPE_MASK_S ? 1 : depth_bytes;
    }
-
-   for (unsigned x = 0; x < width; x++)
-      memcpy(dst + (uint64_t)x * bs + offset,
-             src + (uint64_t)x * samples * bs + offset, bytes);
-
    return true;
 }
 
-/* Linear CPU resolve. Average non-integer color unless sample zero was
- * requested. Integer color and Z/S use one sample verbatim.
+/* Nearest source texel at the destination pixel center. For a reversed
+ * axis the first texel is at src_origin - 1, not src_origin.
  */
+static int64_t
+powervr_blit_nearest(int dst, int origin, int extent, int src, int size)
+{
+   const int64_t step = (2 * ((int64_t)dst - origin) + 1) * abs(size) /
+                        (2 * (int64_t)extent);
+   return size < 0 ? src - 1 - step : src + step;
+}
+
+/* Linear multisample addressing retains the existing resolve convention.
+ * Allocation size alone does not establish hardware ZLS sample ordering.
+ */
+static uint64_t
+powervr_blit_offset(const struct powervr_layout *layout, unsigned level,
+                    const struct powervr_block_box *box, unsigned x, unsigned y)
+{
+   if (layout->samples > 1) {
+      const struct powervr_mip_level *mip = &layout->level[level];
+      return mip->offset + ((uint64_t)y * mip->pitch +
+                            (uint64_t)x * layout->block_bytes) * layout->samples;
+   }
+   return powervr_layout_element_offset(layout, level, box->layer, box->z, x, y);
+}
+
+/* Copy a single selected subresource. A color resolve averages
+ * non-integer samples; integer color and Z/S copy sample zero verbatim.
+ */
+bool
+powervr_blit_cpu_copy(const struct pipe_blit_info *info,
+                      uint8_t *dst_map, const uint8_t *src_map)
+{
+   const struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+   const struct powervr_layout *sl = &powervr_resource(src)->layout;
+   const struct powervr_layout *dl = &powervr_resource(dst)->layout;
+   const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
+   const unsigned samples = sl->samples;
+   const unsigned bs = sl->block_bytes;
+   const bool zs = util_format_is_depth_or_stencil(src->format);
+   const bool sample0 = info->sample0_only || util_format_is_pure_integer(src->format);
+   struct powervr_block_box src_block, dst_block;
+   struct pipe_box area;
+   unsigned offset = 0, bytes = bs;
+
+   if (s->width == INT_MIN || s->height == INT_MIN ||
+       s->depth != 1 || d->depth != 1 || dl->samples != 1 ||
+       sl->block_w != 1 || sl->block_h != 1 ||
+       dl->block_w != 1 || dl->block_h != 1 || dl->block_bytes != bs ||
+       (samples > 1 && (sl->twiddled || s->z ||
+                        abs(s->width) != d->width || abs(s->height) != d->height)))
+      return false;
+
+   if (zs) {
+      if (src->format != dst->format ||
+          !powervr_zs_copy_range(src->format, info->mask, &offset, &bytes))
+         return false;
+   } else if (info->mask != PIPE_MASK_RGBA ||
+              util_format_is_depth_or_stencil(dst->format) ||
+              (sample0 && src->format != dst->format)) {
+      return false;
+   }
+
+   if (info->dst.level > dst->last_level || !s->width || !s->height)
+      return false;
+   if (!powervr_blit_clip(info, &area))
+      return true;
+
+   /* Only the selected layer/slice is validated here. Out-of-bounds source
+    * pixels are clipped at sampling time, preserving the original mapping.
+    */
+   const struct pipe_box slice = { .z = s->z, .width = 1, .height = 1, .depth = 1 };
+   if (!powervr_block_box_init(sl, src, info->src.level, &slice, &src_block) ||
+       !powervr_block_box_init(dl, dst, info->dst.level, &area, &dst_block))
+      return false;
+
+   const unsigned sw = u_minify(src->width0, info->src.level);
+   const unsigned sh = u_minify(src->height0, info->src.level);
+   for (int y = area.y; y < area.y + area.height; y++) {
+      const int64_t sy = powervr_blit_nearest(y, d->y, d->height, s->y, s->height);
+      if (sy < 0 || sy >= sh)
+         continue;
+      for (int x = area.x; x < area.x + area.width; x++) {
+         const int64_t sx = powervr_blit_nearest(x, d->x, d->width, s->x, s->width);
+         if (sx < 0 || sx >= sw)
+            continue;
+         const uint8_t *in = src_map + powervr_blit_offset(sl, info->src.level,
+                                                          &src_block, sx, sy);
+         uint8_t *out = dst_map + powervr_blit_offset(dl, info->dst.level,
+                                                     &dst_block, x, y);
+         if (zs || sample0) {
+            memcpy(out + offset, in + offset, bytes);
+         } else {
+            float sum[4] = { 0 }, rgba[4];
+            for (unsigned n = 0; n < samples; n++) {
+               util_format_unpack_rgba(src->format, rgba, in + n * bs, 1);
+               for (unsigned c = 0; c < 4; c++)
+                  sum[c] += rgba[c];
+            }
+            for (unsigned c = 0; c < 4; c++)
+               sum[c] /= samples;
+            util_format_pack_rgba(dst->format, out, sum, 1);
+         }
+      }
+   }
+   return true;
+}
+
 static bool
 powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
 {
    struct powervr_context *ctx = powervr_context(pctx);
-   struct pipe_resource *src = info->src.resource;
-   struct pipe_resource *dst = info->dst.resource;
-   struct powervr_resource *src_res = powervr_resource(src);
-   struct powervr_resource *dst_res = powervr_resource(dst);
-   /* Single-sample resources report zero samples, but the copy below is
-    * written in terms of sample groups and must always average one sample.
-    */
-   const unsigned samples = MAX2(src->nr_samples, 1);
-   const unsigned bs = util_format_get_blocksize(src->format);
-   const bool zs = util_format_is_depth_or_stencil(src->format);
-   const unsigned sw = info->src.box.width;
-   /* A negative source height means the image is flipped: the region starts
-    * at box.y and extends downwards.
-    */
-   const bool flip = info->src.box.height < 0;
-   const int64_t height_abs = flip ? -(int64_t)info->src.box.height
-                                  : info->src.box.height;
-   const unsigned src_level = info->src.level;
-   const unsigned dst_level = info->dst.level;
-   const struct powervr_mip_level *src_mip =
-      src_level < src_res->layout.levels
-         ? &src_res->layout.level[src_level] : NULL;
-   const struct powervr_mip_level *dst_mip =
-      dst_level < dst_res->layout.levels
-         ? &dst_res->layout.level[dst_level] : NULL;
+   struct powervr_resource *src = powervr_resource(info->src.resource);
+   struct powervr_resource *dst = powervr_resource(info->dst.resource);
+   const bool zs = util_format_is_depth_or_stencil(src->base.format);
    struct powervr_cpu_access src_cpu = { .fd = -1 }, dst_cpu = { .fd = -1 };
-   int64_t first_row, last_row;
    bool ok = false;
-   bool ordered = false;
 
-   if (!src_mip || !dst_mip)
-      return false;
-
-   if (dst->nr_samples > 1)
-      return false;
-
-   if ((samples > 1 || zs) &&
-       (info->src.box.width <= 0 || info->filter != PIPE_TEX_FILTER_NEAREST ||
-        info->alpha_blend || info->swizzle_enable ||
-        info->src.format != src->format || info->dst.format != dst->format ||
-        ((info->sample0_only || util_format_is_pure_integer(src->format) ||
-          util_format_is_pure_integer(dst->format)) && src->format != dst->format)))
-      return false;
-
-   /* Leave unflipped single-sample color to the GPU. Its blitter cannot
-    * write depth or stencil, even for a one-to-one copy.
+   /* Leave ordinary single-sample color to the GPU/raw blit paths. Keep
+    * the CPU fallback for a flipped 1:1 readback from linear storage.
     */
-   if (samples <= 1 && !flip && !zs)
+   if ((!zs && src->layout.samples == 1 &&
+        (src->layout.twiddled || dst->layout.twiddled ||
+         info->src.box.width != info->dst.box.width ||
+         (int64_t)info->src.box.height != -(int64_t)info->dst.box.height)) ||
+       dst->layout.samples != 1 ||
+       info->filter != PIPE_TEX_FILTER_NEAREST || info->dst_sample ||
+       info->alpha_blend || info->swizzle_enable || info->num_window_rectangles ||
+       (info->render_condition_enable && ctx->query.render_cond_query) ||
+       info->src.format != src->base.format || info->dst.format != dst->base.format ||
+       src->bo == dst->bo)
       return false;
 
-   if (!sw || info->src.box.height == 0 || info->src.box.depth != 1 ||
-       info->dst.box.depth != 1 || info->src.box.z != 0 ||
-       info->dst.box.z != 0 ||
-       sw != info->dst.box.width || height_abs != info->dst.box.height)
+   if (!powervr_context_sync_bo(ctx, src->bo, false, false, POWERVR_WAIT_CPU_RESOLVE) ||
+       !powervr_context_sync_bo(ctx, dst->bo, true, false, POWERVR_WAIT_CPU_RESOLVE))
       return false;
 
-   /* One 2D slice only; other slice spans use the GPU path. */
-   if (info->src.box.z || info->dst.box.z)
-      return false;
-
-   if (info->scissor_enable || (!zs && info->mask != PIPE_MASK_RGBA))
-      return false;
-
-   if (src_res->layout.twiddled || dst_res->layout.twiddled)
-      return false;
-
-   if (src_res->layout.block_w != 1 || src_res->layout.block_h != 1 ||
-       dst_res->layout.block_w != 1 || dst_res->layout.block_h != 1)
-      return false;
-
-   if (zs) {
-      if ((samples != 1 && samples != 2 && samples != 4) ||
-          src->format != dst->format || src->target != PIPE_TEXTURE_2D ||
-          dst->target != PIPE_TEXTURE_2D || src_level || dst_level ||
-          info->dst_sample || info->num_window_rectangles ||
-          ctx->query.render_cond_query)
-         return false;
-   } else if (util_format_is_depth_or_stencil(dst->format)) {
-      return false;
+   if (powervr_cpu_begin(ctx, &src_cpu, src->bo, PIPE_MAP_READ, true) &&
+       powervr_cpu_begin(ctx, &dst_cpu, dst->bo, PIPE_MAP_READ | PIPE_MAP_WRITE, true)) {
+      ok = powervr_blit_cpu_copy(info, (uint8_t *)dst_cpu.map + dst->cpu_offset,
+                                (const uint8_t *)src_cpu.map + src->cpu_offset);
+      ok = powervr_cpu_end(&src_cpu) && ok;
+      ok = powervr_cpu_end(&dst_cpu) && ok;
    }
-
-   if (util_format_get_blocksize(dst->format) != bs)
-      return false;
-
-   /* Same BO would need a full-source snapshot: decline for now. */
-   if (src_res->bo == dst_res->bo)
-      return false;
-
-   /* Signed 64-bit flip arithmetic, validated against the logical level. */
-   first_row = flip ? (int64_t)info->src.box.y - 1 : info->src.box.y;
-   last_row = flip ? first_row - (height_abs - 1)
-                   : first_row + (height_abs - 1);
-   if (first_row < 0 || last_row < 0 ||
-       first_row >= (int64_t)u_minify(src->height0, src_level) ||
-       last_row >= (int64_t)u_minify(src->height0, src_level))
-      return false;
-
-   if (info->src.box.x < 0 ||
-       (unsigned)info->src.box.x + sw > u_minify(src->width0, src_level) ||
-       info->dst.box.x < 0 || info->dst.box.y < 0 ||
-       (unsigned)info->dst.box.x + sw > u_minify(dst->width0, dst_level) ||
-       (unsigned)info->dst.box.y + height_abs >
-          u_minify(dst->height0, dst_level))
-      return false;
-
-   /* Final destination footprint before any START. */
-   {
-      const uint64_t dst_last =
-         (uint64_t)info->dst.box.y + height_abs - 1;
-      const uint64_t dst_row_bytes =
-         ((uint64_t)info->dst.box.x + sw) * bs;
-
-      if (dst_last * dst_mip->pitch > UINT64_MAX - dst_row_bytes)
-         return false;
-   }
-
-   if (!powervr_context_sync_bo(ctx, src_res->bo, false, false,
-                                POWERVR_WAIT_CPU_RESOLVE) ||
-       !powervr_context_sync_bo(ctx, dst_res->bo, true, false,
-                                POWERVR_WAIT_CPU_RESOLVE))
-      return false;
-
-   ordered = true;
-
-   unsigned dst_usage = PIPE_MAP_WRITE;
-   if (zs && info->mask != util_format_get_mask(src->format))
-      dst_usage |= PIPE_MAP_READ;
-
-   if (!powervr_cpu_begin(ctx, &src_cpu, src_res->bo, PIPE_MAP_READ, ordered) ||
-       !powervr_cpu_begin(ctx, &dst_cpu, dst_res->bo, dst_usage, ordered))
-      goto out;
-
-   const uint64_t src_row_stride = (uint64_t)src_mip->pitch * samples;
-   const uint8_t *src_base = (const uint8_t *)src_cpu.map +
-                             src_res->cpu_offset + src_mip->offset;
-   uint8_t *dst_base = (uint8_t *)dst_cpu.map + dst_res->cpu_offset +
-                       dst_mip->offset;
-
-   for (int64_t y = 0; y < height_abs; y++) {
-      const int64_t src_y = flip ? first_row - y : first_row + y;
-      const uint8_t *src_row =
-         src_base + (uint64_t)src_y * src_row_stride +
-         (uint64_t)info->src.box.x * bs * samples;
-      uint8_t *dst_row = dst_base +
-                         (uint64_t)(info->dst.box.y + y) * dst_mip->pitch +
-                         (uint64_t)info->dst.box.x * bs;
-
-      if (zs) {
-         if (!powervr_copy_zs_row(src->format, info->mask, samples, sw,
-                                  dst_row, src_row))
-            goto out;
-         continue;
-      }
-
-      for (unsigned x = 0; x < sw; x++) {
-         if (samples > 1 &&
-             (info->sample0_only || util_format_is_pure_integer(src->format))) {
-            memcpy(dst_row + (uint64_t)x * bs,
-                   src_row + (uint64_t)x * samples * bs, bs);
-            continue;
-         }
-         float sum[4] = { 0 };
-         float rgba[4];
-
-         for (unsigned s = 0; s < samples; s++) {
-            util_format_unpack_rgba(src->format, rgba,
-                                    src_row + ((uint64_t)x * samples + s) * bs,
-                                    1);
-            for (unsigned c = 0; c < 4; c++)
-               sum[c] += rgba[c];
-         }
-
-         for (unsigned c = 0; c < 4; c++)
-            sum[c] /= samples;
-
-         util_format_pack_rgba(dst->format, dst_row + (uint64_t)x * bs,
-                               sum, 1);
-      }
-   }
-
-   ok = powervr_cpu_end(&src_cpu);
-   ok = powervr_cpu_end(&dst_cpu) && ok;
-
-out:
    powervr_cpu_fini(&src_cpu);
    powervr_cpu_fini(&dst_cpu);
-
    return ok;
 }
 

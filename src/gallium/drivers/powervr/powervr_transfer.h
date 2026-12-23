@@ -11,6 +11,7 @@
 
 #include "util/format/u_formats.h"
 
+struct pipe_blit_info;
 struct pipe_context;
 
 void powervr_transfer_init(struct pipe_context *pctx);
@@ -20,8 +21,7 @@ void powervr_transfer_init(struct pipe_context *pctx);
  */
 uint64_t powervr_transfer_sync_flags(unsigned usage);
 
-bool powervr_copy_zs_row(enum pipe_format format, unsigned mask,
-                         unsigned samples, unsigned width,
-                         uint8_t *dst, const uint8_t *src);
+bool powervr_blit_cpu_copy(const struct pipe_blit_info *info,
+                          uint8_t *dst_map, const uint8_t *src_map);
 
 #endif /* POWERVR_TRANSFER_H */
