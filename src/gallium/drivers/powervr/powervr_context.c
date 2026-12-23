@@ -98,7 +98,7 @@ powervr_context_destroy(struct pipe_context *pctx)
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->vbufs); i++)
-      pipe_resource_reference(&ctx->vbufs[i].buffer.resource, NULL);
+      pipe_vertex_buffer_unreference(&ctx->vbufs[i]);
 
    for (unsigned s = 0; s < ARRAY_SIZE(ctx->sampler_views); s++) {
       for (unsigned i = 0; i < ARRAY_SIZE(ctx->sampler_views[s]); i++)

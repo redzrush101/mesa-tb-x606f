@@ -90,20 +90,14 @@ struct powervr_draw_params {
    uint32_t base_instance;
    uint32_t base_vertex;
 
-   unsigned max_vertex;
+   /* Inclusive, after index bias. Negative when the bound is unknown. */
+   int64_t last_vertex;
 
    /* Complete primitives this logical draw assembles, for XFB accounting
     * and queries even when nothing is captured.
     */
    uint64_t xfb_generated;
 };
-
-static pvr_dev_addr_t
-powervr_vertex_buffer_addr(struct powervr_context *ctx,
-                           struct powervr_batch *batch,
-                           const struct pipe_vertex_buffer *vbuf,
-                           unsigned max_vertex,
-                           struct pipe_resource **upload_out);
 
 static bool
 powervr_upload_user_data(struct powervr_context *ctx,
@@ -742,9 +736,7 @@ powervr_vs_pds_upload(struct powervr_batch *batch,
 static bool
 powervr_emit_vs_attrib(struct powervr_batch *batch,
                        struct powervr_variant *variant,
-                       pvr_dev_addr_t vb_addrs[PIPE_MAX_ATTRIBS],
-                       uint32_t base_instance,
-                       uint32_t base_vertex,
+                       const struct powervr_draw_params *params,
                        struct powervr_vs_pds_out *out)
 {
    struct powervr_context *ctx = batch->ctx;
@@ -754,7 +746,8 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    struct pvr_pds_vertex_dma dmas[PIPE_MAX_ATTRIBS];
    struct powervr_vs_pds_key key = { 0 };
    struct powervr_vs_pds_entry *entry;
-   struct pvr_vs_binding bindings[PIPE_MAX_ATTRIBS];
+   struct pvr_vs_binding bindings[PIPE_MAX_ATTRIBS] = { 0 };
+   unsigned upload_sizes[PIPE_MAX_ATTRIBS] = { 0 };
    struct pvr_vs_template_sizes sizes;
    struct pvr_vs_template *t;
    uint32_t *code;
@@ -767,8 +760,8 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
       pvr_drm_heap(screen->drm, DRM_PVR_HEAP_USC_CODE);
    struct pvr_vs_patch_args args = {
       .bindings = bindings,
-      .base_instance = base_instance,
-      .base_vertex = base_vertex,
+      .base_instance = params->base_instance,
+      .base_vertex = params->base_vertex,
       .usc_addr = usc_addr,
       .usc_heap_base = pvr_drm_heap_base_addr(usc_heap).addr,
       .usc_heap_size = pvr_drm_heap_size(usc_heap),
@@ -796,6 +789,42 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
       attrib_range = &vs_data->attribs[location];
       if (!attrib_range->count)
          continue;
+
+      const unsigned b = elem->vertex_buffer_index;
+      if (b >= ctx->num_vbufs || elem->src_stride > UINT16_MAX)
+         return false;
+
+      const struct pipe_vertex_buffer *vb = &ctx->vbufs[b];
+      if (vb->is_user_buffer) {
+         /* Copy through the last active attribute, not a whole extra
+          * stride. A binding can mix strides, offsets and divisors.
+          */
+         uint64_t last = 0;
+         if (elem->src_stride) {
+            if (elem->instance_divisor) {
+               last = (uint64_t)params->base_instance +
+                      (params->index.instance_count - 1) / elem->instance_divisor;
+            } else {
+               if (params->last_vertex < 0)
+                  return false;
+               last = params->last_vertex;
+            }
+         }
+         const unsigned bytes = desc->block.bits / 8;
+         const uint64_t end = last * elem->src_stride + elem->src_offset + bytes;
+         if (!vb->buffer.user || attrib_range->count > bytes / 4 ||
+             end > INT32_MAX || end > SIZE_MAX - vb->buffer_offset)
+            return false;
+         upload_sizes[b] = MAX2(upload_sizes[b], (unsigned)end);
+      } else if (!bindings[b].bound) {
+         struct pipe_resource *res = vb->buffer.resource;
+         if (!res || !powervr_resource(res)->dev_addr.addr ||
+             !powervr_batch_add_resource(batch, res))
+            return false;
+         bindings[b].addr = PVR_DEV_ADDR_OFFSET(powervr_resource(res)->dev_addr,
+                                                 vb->buffer_offset);
+         bindings[b].bound = true;
+      }
 
       dma = &dmas[dma_count++];
       *dma = (struct pvr_pds_vertex_dma){
@@ -831,7 +860,7 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
       input.flags |= PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_REQUIRED;
       input.base_instance_register =
          common->sys_vals[SYSTEM_VALUE_BASE_INSTANCE].start;
-      input.base_instance = base_instance;
+      input.base_instance = params->base_instance;
    }
 
    if (common->sys_vals[SYSTEM_VALUE_BASE_VERTEX].count > 0) {
@@ -868,13 +897,19 @@ powervr_emit_vs_attrib(struct powervr_batch *batch,
    }
 
    for (uint32_t i = 0; i < binding_count; i++) {
-      /* GL keeps its null-binding base semantics: a null buffer is address
-       * zero and the attribute offset is still applied.
-       */
-      bindings[i] = (struct pvr_vs_binding){
-         .addr = vb_addrs[i],
-         .bound = true,
-      };
+      if (!upload_sizes[i])
+         continue;
+
+      const struct pipe_vertex_buffer *vb = &ctx->vbufs[i];
+      const uint8_t *data = vb->buffer.user;
+      struct pipe_resource *upload = NULL;
+      if (!powervr_upload_user_data(ctx, batch, data + vb->buffer_offset,
+                                    upload_sizes[i], 4, &bindings[i].addr,
+                                    &upload))
+         return false;
+      /* The batch retains the upload, never the client pointer. */
+      pipe_resource_reference(&upload, NULL);
+      bindings[i].bound = true;
    }
 
    args.binding_count = binding_count;
@@ -1776,15 +1811,12 @@ powervr_emit_draw(struct powervr_batch *batch,
                   struct powervr_draw_params *params)
 {
    struct powervr_context *ctx = batch->ctx;
-   pvr_dev_addr_t vb_addrs[PIPE_MAX_ATTRIBS] = { 0 };
-   struct pipe_resource *vb_uploads[PIPE_MAX_ATTRIBS] = { 0 };
    struct powervr_vs_pds_out vs = { 0 };
    struct powervr_fs_pds fs = { 0 };
    struct pipe_scissor_state rect;
    struct powervr_xfb_draw xfb_plan = { 0 };
    uint32_t vs_desc_state0, vs_desc_state1, vs_desc_state2;
    uint32_t fs_meta;
-   bool ok = false;
 
    /* The capture plan must exist before the VS descriptor decides whether a
     * stream-out PDS program follows it.
@@ -1835,27 +1867,8 @@ powervr_emit_draw(struct powervr_batch *batch,
       }
    }
 
-   for (unsigned i = 0; i < ctx->num_vbufs; i++) {
-      vb_addrs[i] = powervr_vertex_buffer_addr(ctx,
-                                                batch,
-                                                &ctx->vbufs[i],
-                                                params->max_vertex,
-                                                &vb_uploads[i]);
-      if (!vb_addrs[i].addr && ctx->vbufs[i].buffer.resource)
-         goto out;
-
-      /* A rebind can drop the context's reference before the batch runs. */
-      if (ctx->vbufs[i].buffer.resource)
-         powervr_batch_add_resource(batch, ctx->vbufs[i].buffer.resource);
-   }
-
-   if (!powervr_emit_vs_attrib(batch,
-                               variant,
-                               vb_addrs,
-                               params->base_instance,
-                               params->base_vertex,
-                               &vs))
-      goto out;
+   if (!powervr_emit_vs_attrib(batch, variant, params, &vs))
+      return false;
 
    fs_meta = powervr_fs_meta(ctx, &variant->fs_data,
                              MAX2(ctx->fb->base.samples, 1));
@@ -1864,7 +1877,7 @@ powervr_emit_draw(struct powervr_batch *batch,
                             powervr_ff_op(ctx, params->prim),
                             powervr_flat_shademodel(ctx, params->prim),
                             &fs))
-      goto out;
+      return false;
 
    /* VS descriptor PDS state (UBO0). An absent program is a no-op; a failed
     * one must abort the draw before anything is recorded for it.
@@ -1876,7 +1889,7 @@ powervr_emit_draw(struct powervr_batch *batch,
                                       &vs_desc_state0,
                                       &vs_desc_state1,
                                       &vs_desc_state2))
-         goto out;
+         return false;
 
       if (vs_desc_emitted) {
          powervr_vdm_emit_pds(&batch->vdm,
@@ -1892,7 +1905,7 @@ powervr_emit_draw(struct powervr_batch *batch,
                          powervr_cullmode(ctx),
                          powervr_flatshade_vtx(ctx, params->prim),
                          &rect))
-      goto out;
+      return false;
 
    /* VDM vertex state + index list. */
    {
@@ -1934,61 +1947,7 @@ powervr_emit_draw(struct powervr_batch *batch,
     */
    powervr_xfb_commit_draw(ctx, &xfb_plan);
 
-   ok = true;
-
-out:
-   for (unsigned i = 0; i < ARRAY_SIZE(vb_uploads); i++)
-      pipe_resource_reference(&vb_uploads[i], NULL);
-
-   return ok;
-}
-
-static uint32_t
-powervr_vertex_stride(struct powervr_context *ctx)
-{
-   uint32_t stride = 4;
-
-   if (ctx->velems) {
-      for (unsigned i = 0; i < ctx->velems->count; i++)
-         stride = MAX2(stride, ctx->velems->elements[i].src_stride);
-   }
-
-   return stride;
-}
-
-static pvr_dev_addr_t
-powervr_vertex_buffer_addr(struct powervr_context *ctx,
-                           struct powervr_batch *batch,
-                           const struct pipe_vertex_buffer *vbuf,
-                           unsigned max_vertex,
-                           struct pipe_resource **upload_out)
-{
-   const uint32_t stride = powervr_vertex_stride(ctx);
-
-   *upload_out = NULL;
-
-   if (!vbuf->buffer.resource && !vbuf->is_user_buffer)
-      return PVR_DEV_ADDR_INVALID;
-
-   if (vbuf->is_user_buffer) {
-      pvr_dev_addr_t addr;
-      unsigned size = MAX2(stride, 4) * MAX2(max_vertex, 1) + 16;
-
-      if (!powervr_upload_user_data(ctx,
-                                    batch,
-                                    (const uint8_t *)vbuf->buffer.user +
-                                       vbuf->buffer_offset,
-                                    size,
-                                    4,
-                                    &addr,
-                                    upload_out))
-         return PVR_DEV_ADDR_INVALID;
-
-      return addr;
-   }
-
-   return PVR_DEV_ADDR_OFFSET(powervr_resource(vbuf->buffer.resource)->dev_addr,
-                              vbuf->buffer_offset);
+   return true;
 }
 
 /* Total PBE source registers the present color targets need. A value above
@@ -2097,13 +2056,15 @@ powervr_can_replay_wide_mrt(struct powervr_context *ctx,
    }
 
    for (unsigned i = 0; i < ctx->num_vbufs; i++) {
+      if (ctx->vbufs[i].is_user_buffer)
+         continue;
       struct pipe_resource *vb = ctx->vbufs[i].buffer.resource;
 
       if (vb && powervr_replay_bo_is_attachment(ctx, powervr_resource(vb)->bo))
          return false;
    }
 
-   if (info->index_size && info->index.resource &&
+   if (info->index_size && !info->has_user_indices && info->index.resource &&
        powervr_replay_bo_is_attachment(
           ctx, powervr_resource(info->index.resource)->bo))
       return false;
@@ -2269,6 +2230,9 @@ powervr_draw_direct(struct pipe_context *pctx,
       bool variant_pinned = false;
       bool fast_eligible = false;
 
+      if (!draw->count || !info->instance_count)
+         continue;
+
       params.prim = info->mode;
       params.base_instance = info->start_instance;
       params.base_vertex = info->index_size ? draw->index_bias : 0;
@@ -2298,13 +2262,16 @@ powervr_draw_direct(struct pipe_context *pctx,
 
          if (info->has_user_indices) {
             struct pipe_resource *upload = NULL;
-            unsigned size = draw->count * info->index_size;
+            const uint64_t size = (uint64_t)draw->count * info->index_size;
+            const uint64_t offset = (uint64_t)draw->start * info->index_size;
+
+            if (!info->index.user || size > INT32_MAX || offset > SIZE_MAX - size)
+               goto next;
 
             if (!powervr_upload_user_data(ctx,
                                           ctx->recording,
-                                          (const uint8_t *)info->index.user +
-                                             draw->start * info->index_size,
-                                          size,
+                                          (const uint8_t *)info->index.user + offset,
+                                          (unsigned)size,
                                           info->index_size,
                                           &ib_addr,
                                           &upload))
@@ -2314,8 +2281,10 @@ powervr_draw_direct(struct pipe_context *pctx,
          } else if (info->index.resource) {
             struct pipe_resource *ib = info->index.resource;
 
-            ib_addr = PVR_DEV_ADDR_OFFSET(powervr_resource(ib)->dev_addr,
-                                          draw->start * info->index_size);
+            const uint64_t offset = (uint64_t)draw->start * info->index_size;
+            if (offset + (uint64_t)draw->count * info->index_size > ib->width0)
+               goto next;
+            ib_addr = PVR_DEV_ADDR_OFFSET(powervr_resource(ib)->dev_addr, offset);
             /* The draw call only borrows the index buffer. */
             powervr_batch_add_resource(ctx->recording, ib);
          } else {
@@ -2323,12 +2292,11 @@ powervr_draw_direct(struct pipe_context *pctx,
          }
 
          params.index.index_addr = ib_addr;
-         params.max_vertex = info->index_bounds_valid
-                                ? info->max_index + 1 +
-                                     MAX2(draw->index_bias, 0)
-                                : (info->index_size == 2 ? 65536 : (1 << 20));
+         params.last_vertex = info->index_bounds_valid
+                                 ? (int64_t)info->max_index + draw->index_bias
+                                 : -1;
       } else {
-         params.max_vertex = draw->start + draw->count;
+         params.last_vertex = (int64_t)draw->start + draw->count - 1;
       }
 
       /* Fast path conditions: one sample, no pointer or side-effecting

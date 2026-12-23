@@ -158,17 +158,10 @@ powervr_set_vertex_buffers(struct pipe_context *pctx,
 {
    struct powervr_context *ctx = powervr_context(pctx);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->vbufs); i++)
-      pipe_resource_reference(&ctx->vbufs[i].buffer.resource, NULL);
-
-   for (unsigned i = 0; i < num_buffers; i++) {
-      /* Reference before assigning: assigning first would make dst == src
-       * and pipe_resource_reference() would not take a reference.
-       */
-      pipe_resource_reference(&ctx->vbufs[i].buffer.resource,
-                              buffers[i].buffer.resource);
-      ctx->vbufs[i] = buffers[i];
-   }
+   for (unsigned i = 0; i < num_buffers; i++)
+      pipe_vertex_buffer_reference(&ctx->vbufs[i], &buffers[i]);
+   for (unsigned i = num_buffers; i < ctx->num_vbufs; i++)
+      pipe_vertex_buffer_unreference(&ctx->vbufs[i]);
 
    ctx->num_vbufs = num_buffers;
    /* Addresses only: the variant and the recipe key are unchanged, and the
