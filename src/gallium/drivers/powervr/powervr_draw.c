@@ -1980,7 +1980,7 @@ powervr_record_draw(struct powervr_batch *batch,
       goto fail;
 
    pvr_dev_addr_t xfb_init;
-   struct powervr_ppp_stream_out so = { 0 };
+   struct powervr_ppp_stream_out so = { .ta_output = !empty };
    if (capture && !powervr_xfb_prepare_draw(batch, &plan, &xfb_init, &so))
       goto fail;
 

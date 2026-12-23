@@ -160,7 +160,8 @@ ppp_record(const uint32_t *words, unsigned *word_count)
 }
 
 static const uint32_t *
-stream_out_program(const uint32_t *words, bool init, const uint64_t **data)
+stream_out_program(const uint32_t *words, bool init, bool rasterize,
+                   const uint64_t **data)
 {
    struct ROGUE_TA_STATE_STREAM_OUT0 so0;
    struct ROGUE_TA_STATE_STREAM_OUT1 so1;
@@ -169,6 +170,7 @@ stream_out_program(const uint32_t *words, bool init, const uint64_t **data)
    ROGUE_TA_STATE_STREAM_OUT1_unpack(words + 1, &so1);
    ROGUE_TA_STATE_STREAM_OUT2_unpack(words + 2, &so2);
    CHECK(so1.sync == init && so0.stream0_mem_output == !init);
+   CHECK(so0.stream0_ta_output == rasterize);
    const unsigned bytes =
       so1.pds_data_size * ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE;
    CHECK(bytes && so2.pds_data_addr.addr + bytes < sizeof(arena));
@@ -210,8 +212,11 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    ctx->base.set_vertex_buffers(&ctx->base, 1, &vb);
    CHECK(powervr_xfb_active(ctx));
 
+   struct powervr_rasterizer_state discard = { .base.rasterizer_discard = true };
+   CHECK(!batch->fb->nr_atts);
    pdsc_program *decode = pdsc_program_create(NULL, 0, "xfb_test");
    for (unsigned i = 0; i < 2; i++) {
+      ctx->base.bind_rasterizer_state(&ctx->base, i ? &discard : NULL);
       const unsigned start = batch->vdm.size;
       ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
       CHECK(batch->vdm.size > start);
@@ -224,7 +229,7 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
       const uint32_t *init = ppp_record(vdm + 3, &count);
       CHECK(count == POWERVR_PPP_XFB_INIT_WORDS);
       const uint64_t *data;
-      const uint32_t *code = stream_out_program(init + 1, true, &data);
+      const uint32_t *code = stream_out_program(init + 1, true, false, &data);
       CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LD64);
       CHECK(pdsc_op_decode(code[1]) == PDSC_OP_WDF);
       CHECK(pdsc_op_decode(code[2]) == PDSC_OP_STMC);
@@ -243,7 +248,7 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
 
       const uint32_t *ppp = ppp_record(vdm + 5, &count);
       CHECK(count > 3);
-      code = stream_out_program(ppp + count - 3, false, &data);
+      code = stream_out_program(ppp + count - 3, false, i == 0, &data);
       CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LIMM);
       CHECK(pdsc_op_decode(code[3]) == PDSC_OP_STM);
       CHECK(pdsc_op_decode(code[5]) == PDSC_OP_HALT);
@@ -253,6 +258,7 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    }
 
    ralloc_free(decode);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
    powervr_xfb_fini(&ctx->base);
    pipe_so_target_reference(&target, NULL);
    ctx->base.set_vertex_buffers(&ctx->base, 0, NULL);

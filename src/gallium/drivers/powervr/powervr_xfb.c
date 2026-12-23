@@ -772,7 +772,6 @@ powervr_xfb_prepare_draw(struct powervr_batch *batch,
       return false;
 
    so->mem_output = true;
-   so->ta_output = batch->fb->nr_atts > 0;
    return true;
 }
 
