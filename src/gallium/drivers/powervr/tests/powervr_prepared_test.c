@@ -404,6 +404,18 @@ int main(void)
    ctx.base.set_vertex_buffers(&ctx.base, 0, NULL);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(batch.vdm.size == packet * 103 && !p->valid);
+
+   struct powervr_rasterizer_state discard = { .base.rasterizer_discard = true };
+   ctx.base.set_vertex_buffers(&ctx.base, 1, &vb);
+   ctx.base.bind_rasterizer_state(&ctx.base, &discard);
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size == packet * 103);
+   nir.info.writes_memory = true;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size > packet * 103);
+   nir.info.writes_memory = false;
+   ctx.base.bind_rasterizer_state(&ctx.base, NULL);
+
    test_xfb_packets(&ctx, &batch, &res);
    powervr_batch_refs_fini(&batch);
    CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);

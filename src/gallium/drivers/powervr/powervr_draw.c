@@ -1934,8 +1934,10 @@ powervr_record_draw(struct powervr_batch *batch,
    const bool capture = plan.mask && plan.writable;
    powervr_draw_scissor_rect(ctx, p.prim, &rect);
    const bool empty = rect.minx >= rect.maxx || rect.miny >= rect.maxy ||
-      (ctx->rasterizer && powervr_prim_has_facing(p.prim) &&
-       ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK);
+      (ctx->rasterizer &&
+       (ctx->rasterizer->base.rasterizer_discard ||
+        (powervr_prim_has_facing(p.prim) &&
+         ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK)));
    if (empty) {
       if (!capture && !ctx->vs->nir->info.writes_memory &&
           !variant->vs_data.common.uses.side_effects) {
