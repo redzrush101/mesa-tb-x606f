@@ -289,7 +289,7 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_tex_instructions = 1024;
    caps->max_control_flow_depth = 8;
    caps->max_inputs = 16;
-   caps->max_outputs = 8;
+   caps->max_outputs = 16;
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
    caps->max_const_buffers = 13;
@@ -319,7 +319,7 @@ powervr_init_shader_caps(struct pipe_screen *pscreen)
    caps->max_alu_instructions = 16384;
    caps->max_tex_instructions = 1024;
    caps->max_control_flow_depth = 8;
-   caps->max_inputs = 8;
+   caps->max_inputs = 16;
    caps->max_outputs = 4;
    caps->max_const_buffer0_size = 4096;
    /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
