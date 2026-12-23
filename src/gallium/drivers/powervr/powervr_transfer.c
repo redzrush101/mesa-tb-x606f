@@ -1424,8 +1424,10 @@ powervr_blit_integer_convert(struct pipe_context *pctx,
    if (!powervr_integer_rgba_pair(info->src.format, info->dst.format))
       return false;
 
-   /* Only the plain 1:1, single-layer, single-sample, nearest copy. */
-   if (src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
+   /* ReadPixels stages one layer into a 2D texture. The texture map
+    * validates src.box.z and detiles the selected layer, face or 3D slice.
+    */
+   if (src->target == PIPE_BUFFER || dst->target != PIPE_TEXTURE_2D ||
        MAX2(src->nr_samples, 1) != 1 || MAX2(dst->nr_samples, 1) != 1 ||
        info->filter != PIPE_TEX_FILTER_NEAREST ||
        info->mask != PIPE_MASK_RGBA || info->scissor_enable ||
@@ -1437,7 +1439,7 @@ powervr_blit_integer_convert(struct pipe_context *pctx,
 
    if (sbox->width != dbox->width || sbox->height != dbox->height ||
        sbox->width <= 0 || sbox->height <= 0 || sbox->depth != 1 ||
-       dbox->depth != 1 || sbox->z != 0 || dbox->z != 0)
+       dbox->depth != 1 || dbox->z != 0)
       return false;
 
    struct pipe_transfer *src_trans = NULL, *dst_trans = NULL;
