@@ -693,6 +693,10 @@ powervr_init_bindings(void *storage, pco_data *data, bool inline_ubo)
    cb->is_inline_ubo = inline_ubo;
    /* PCO must not vectorize the guarded scalar address-mode CB0 loads. */
    cb->no_ubo_vectorize = !inline_ubo;
+   /* powervr_pack_cb_address_record folds the buffer offset into the VA
+    * for address-mode CB0 and every explicit UBO array element. */
+   cb[0].ubo_dynamic_offset_is_zero = !inline_ubo;
+   cb[1].ubo_dynamic_offset_is_zero = true;
    return true;
 }
 

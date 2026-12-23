@@ -85,18 +85,20 @@ ubo_load(nir_builder *b, unsigned comps, unsigned byte_offset,
  * records always do.
  */
 static void
-setup_ubo_data(pco_data *data, pco_binding_data *bindings, bool inline_ubo,
-               bool zero_dyn_offset)
+setup_ubo_data(pco_data *data, pco_binding_data *bindings, bool inline_ubo)
 {
    bindings[0] = (pco_binding_data){
       .used = true,
       .is_inline_ubo = inline_ubo,
       .range = { .start = 16, .count = inline_ubo ? 8u : 4u,
                  .stride = inline_ubo ? 0u : 4u },
+      /* Gallium folds the dynamic offset into the address record. */
+      .ubo_dynamic_offset_is_zero = !inline_ubo,
    };
    bindings[1] = (pco_binding_data){
       .used = true,
       .range = { .start = 24, .count = 16, .stride = 4 },
+      .ubo_dynamic_offset_is_zero = true,
    };
    data->common.shareds = 40;
    data->common.desc_sets[0] = (pco_descriptor_set_data){
@@ -164,7 +166,7 @@ test_tint(pco_ctx *ctx)
                                                      "%s", names[variant]);
       b.shader->info.internal = true;
       pco_data data = { 0 };
-      setup_ubo_data(&data, bindings, inl, true);
+      setup_ubo_data(&data, bindings, inl);
       data.common.preamble.count = dynamic ? 12 : 10;
 
       nir_def *color = sample_2d(&b, 0);

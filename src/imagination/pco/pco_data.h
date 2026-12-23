@@ -211,6 +211,10 @@ typedef struct _pco_binding_data {
     * address-mode CB0, whose descriptor range is not a hardware guard).
     */
    bool no_ubo_vectorize;
+
+   /* Codegen-only fact: every address record already has its dynamic
+    * byte offset folded into the base VA. */
+   bool ubo_dynamic_offset_is_zero;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
