@@ -992,11 +992,14 @@ bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
             nir_opt_access,
             &(nir_opt_access_options){ .is_vulkan = opts->is_vulkan });
 
-   NIR_PASS(_, nir, nir_opt_barrier_modes);
+   /* GL has already lowered buffer/shared derefs. The deref-only mode
+    * optimization would discard modes for explicit accesses here.
+    */
+   const bool gallium = !opts->is_vulkan && opts->lower_resources;
+   if (!gallium)
+      NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-   NIR_PASS(_, nir, pco_nir_lower_barriers, data);
-
-   NIR_PASS(_, nir, nir_lower_memory_model);
+   NIR_PASS(_, nir, pco_nir_lower_barriers, data, gallium);
 
    NIR_PASS(_, nir, nir_opt_licm, NULL);
 

@@ -158,6 +158,7 @@ static bool lower_shared_io_to_global(nir_builder *b,
                               intr->def.num_components,
                               intr->def.bit_size,
                               addr,
+                              .access = nir_intrinsic_access(intr),
                               .align_mul = nir_intrinsic_align_mul(intr),
                               .align_offset = nir_intrinsic_align_offset(intr));
 
@@ -171,6 +172,7 @@ static bool lower_shared_io_to_global(nir_builder *b,
       nir_store_global_2x32(b,
                             value,
                             addr,
+                            .access = nir_intrinsic_access(intr),
                             .write_mask = nir_intrinsic_write_mask(intr),
                             .align_mul = nir_intrinsic_align_mul(intr),
                             .align_offset = nir_intrinsic_align_offset(intr));

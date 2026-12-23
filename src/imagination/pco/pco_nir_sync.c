@@ -51,17 +51,17 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned wg_size = info->workgroup_size[0] * info->workgroup_size[1] *
                       info->workgroup_size[2];
 
-   if (wg_size <= ROGUE_MAX_INSTANCES_PER_TASK || exec_scope == SCOPE_NONE ||
-       exec_scope == SCOPE_SUBGROUP) {
+   if (exec_scope == SCOPE_NONE || exec_scope == SCOPE_INVOCATION ||
+       exec_scope == SCOPE_SUBGROUP || wg_size <= ROGUE_MAX_INSTANCES_PER_TASK) {
       nir_instr_remove(&intr->instr);
       return true;
    }
 
    struct pco_barrier_ctx *ctx = cb_data;
    if (ctx->cnt_seq_offset == ~0) {
-      ctx->cnt_seq_offset = info->shared_size;
-      /* Reserve 2x 32-bit coeffs for the barrier and sequence counters. */
-      info->shared_size += 2 * sizeof(uint32_t);
+      /* Reserve two aligned 32-bit barrier/sequence counters. */
+      ctx->cnt_seq_offset = align(info->shared_size, sizeof(uint32_t));
+      info->shared_size = ctx->cnt_seq_offset + 2 * sizeof(uint32_t);
       info->zero_initialize_shared_memory = true;
    }
 
@@ -81,25 +81,104 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    return true;
 }
 
+static bool
+mark_ordered_access(UNUSED nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   unsigned mode;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      mode = nir_src_as_deref(intr->src[0])->modes;
+      break;
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      mode = nir_var_mem_ssbo;
+      break;
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      mode = nir_var_mem_shared;
+      break;
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_load_global_2x32:
+   case nir_intrinsic_store_global_2x32:
+   case nir_intrinsic_global_atomic_2x32:
+   case nir_intrinsic_global_atomic_swap_2x32:
+      mode = nir_var_mem_global;
+      break;
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+      mode = nir_var_image;
+      break;
+   default:
+      return false;
+   }
+
+   if (!(mode & *(const unsigned *)data) || !nir_intrinsic_has_access(intr))
+      return false;
+
+   /* GL's ordinary acquire/release barriers do not carry MAKE_* bits.
+    * Preserve ordering constraints on the affected accesses before LICM.
+    * This is not a hardware release/acquire fence.
+    */
+   unsigned old = nir_intrinsic_access(intr);
+   unsigned access = (old & ~ACCESS_CAN_REORDER) | ACCESS_COHERENT | ACCESS_VOLATILE;
+   nir_intrinsic_set_access(intr, access);
+   return old != access;
+}
+
 /**
  * \brief Barrier lowering pass.
  *
  * \param[in,out] shader NIR shader.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
+bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool gallium)
 {
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
       .cnt_seq_offset = ~0,
    };
 
-   bool progress = nir_shader_intrinsics_pass(shader,
-                                              lower_barrier,
-                                              nir_metadata_none,
-                                              &ctx);
+   unsigned modes = 0;
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_barrier)
+               continue;
+            data->common.uses.barriers = true;
+            if (nir_intrinsic_memory_semantics(intr) &
+                (NIR_MEMORY_ACQ_REL | NIR_MEMORY_MAKE_AVAILABLE | NIR_MEMORY_MAKE_VISIBLE))
+               modes |= nir_intrinsic_memory_modes(intr);
+         }
+      }
+   }
 
-   data->common.uses.barriers |= progress;
+   /* Consume MAKE_* before erasing or replacing any execution barrier. */
+   bool progress = nir_lower_memory_model(shader);
+   if (gallium && modes)
+      progress |= nir_shader_intrinsics_pass(shader, mark_ordered_access,
+                                             nir_metadata_control_flow, &modes);
+
+   progress |= nir_shader_intrinsics_pass(shader, lower_barrier,
+                                          nir_metadata_none, &ctx);
 
    return progress;
 }
