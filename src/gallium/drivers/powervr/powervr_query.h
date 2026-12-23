@@ -15,6 +15,8 @@
 
 #include "winsys/pvr_drm.h"
 
+#include "powervr_pool.h"
+
 struct pipe_context;
 struct powervr_batch;
 struct powervr_context;
@@ -66,10 +68,7 @@ struct powervr_query_state {
    /* Visibility counter bank on the DRM VIS_TEST heap. Slots are 4-byte
     * counters indexed by the 14-bit TA_STATE_ISPCTL.visreg field.
     */
-   struct pvr_drm_bo *vis_bo;
-   struct pvr_drm_vma *vis_vma;
-   uint32_t *vis_map;
-   pvr_dev_addr_t vis_addr;
+   struct powervr_local_bo vis;
    uint32_t vis_slots;
    uint32_t *vis_used;
 

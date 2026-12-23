@@ -20,6 +20,26 @@ struct powervr_screen;
 
 typedef struct _pdsc_program pdsc_program;
 
+/* One owned BO/VMA pair with an optional CPU mapping. Create publishes only a
+ * complete object; destroy is failure-safe and idempotent, releasing whatever
+ * was published and clearing the fields.
+ */
+struct powervr_local_bo {
+   struct pvr_drm_bo *bo;
+   struct pvr_drm_vma *vma;
+   void *map;
+   pvr_dev_addr_t addr;
+};
+
+bool powervr_local_bo_create(struct powervr_screen *screen,
+                             enum drm_pvr_heap_id heap_id,
+                             uint64_t size,
+                             uint64_t alignment,
+                             uint64_t flags,
+                             bool cpu_map,
+                             struct powervr_local_bo *local);
+void powervr_local_bo_destroy(struct powervr_local_bo *local);
+
 /* A suballocation from a heap-backed pool block. The contents are immutable
  * once handed out and stay valid until the last reference is dropped.
  */
@@ -35,9 +55,7 @@ struct powervr_pool_block {
    struct list_head link;
    struct powervr_pool *pool;
 
-   struct pvr_drm_bo *bo;
-   struct pvr_drm_vma *vma;
-   void *map;
+   struct powervr_local_bo mem;
 
    uint64_t size;
    uint64_t used;
@@ -124,9 +142,7 @@ enum powervr_arena_heap {
 
 struct powervr_arena_chunk {
    struct powervr_arena_chunk *next;
-   struct pvr_drm_bo *bo;
-   struct pvr_drm_vma *vma;
-   uint8_t *map;
+   struct powervr_local_bo mem;
    uint64_t size;
    uint64_t cursor;
    uint64_t va_alignment;

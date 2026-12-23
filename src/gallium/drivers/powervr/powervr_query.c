@@ -47,9 +47,9 @@ powervr_vis_slot_alloc(struct powervr_context *ctx)
          break;
 
       qs->vis_used[w] |= BITFIELD_BIT(bit);
-      qs->vis_map[slot] = 0;
+      (((uint32_t *)qs->vis.map)[slot]) = 0;
       /* Make the zeroing visible before the GPU counter write. */
-      (void)qs->vis_map[slot];
+      (void)((uint32_t *)qs->vis.map)[slot];
       return slot;
    }
 
@@ -68,7 +68,7 @@ powervr_vis_slot_free(struct powervr_context *ctx, uint32_t slot)
 static uint32_t
 powervr_vis_slot_read(struct powervr_context *ctx, uint32_t slot)
 {
-   return ctx->query.vis_map[slot];
+   return ((uint32_t *)ctx->query.vis.map)[slot];
 }
 
 static struct powervr_query_generation *
@@ -300,7 +300,7 @@ powervr_create_query(struct pipe_context *pctx, unsigned type, unsigned index)
    if (!powervr_query_is_visibility(type) && !powervr_query_is_xfb(type))
       return NULL;
 
-   if (powervr_query_is_visibility(type) && !ctx->query.vis_bo)
+   if (powervr_query_is_visibility(type) && !ctx->query.vis.bo)
       return NULL;
 
    q = CALLOC_STRUCT(powervr_query);
@@ -569,7 +569,7 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
     * this batch's BO list.
     */
    if (ctx->recording != batch ||
-       !powervr_batch_add_bo(batch, ctx->query.vis_bo, true)) {
+       !powervr_batch_add_bo(batch, ctx->query.vis.bo, true)) {
       powervr_vis_slot_free(ctx, slot);
       return false;
    }
@@ -644,7 +644,7 @@ powervr_query_batch_has_visibility(const struct powervr_batch *batch)
 pvr_dev_addr_t
 powervr_query_vis_addr(struct powervr_context *ctx)
 {
-   return ctx->query.vis_addr;
+   return ctx->query.vis.addr;
 }
 
 void
@@ -655,7 +655,6 @@ powervr_query_init(struct pipe_context *pctx)
    struct pvr_drm_heap *heap =
       pvr_drm_heap(ctx->screen->drm, DRM_PVR_HEAP_VIS_TEST);
    uint64_t page_size;
-   int ret;
 
    list_inithead(&qs->queries);
    list_inithead(&qs->orphaned_queries);
@@ -673,59 +672,23 @@ powervr_query_init(struct pipe_context *pctx)
 
    page_size = pvr_drm_heap_page_size(heap);
 
-   ret = pvr_drm_bo_create(ctx->screen->drm,
-                           POWERVR_VIS_BANK_SIZE,
-                           page_size,
-                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
-                           &qs->vis_bo);
-   if (ret)
-      goto err;
-
-   ret = pvr_drm_vma_alloc(heap,
-                           POWERVR_VIS_BANK_SIZE,
-                           page_size,
-                           &qs->vis_vma);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(qs->vis_vma,
-                         qs->vis_bo,
-                         0,
-                         POWERVR_VIS_BANK_SIZE,
-                         &qs->vis_addr);
-   if (ret)
-      goto err_vma;
-
-   ret = pvr_drm_bo_map(qs->vis_bo, NULL, (void **)&qs->vis_map);
-   if (ret)
-      goto err_vma_map;
+   if (!powervr_local_bo_create(ctx->screen, DRM_PVR_HEAP_VIS_TEST,
+                                 POWERVR_VIS_BANK_SIZE, page_size,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &qs->vis)) {
+      mesa_loge("powervr: failed to create the visibility query bank");
+      return;
+   }
 
    qs->vis_slots = POWERVR_VIS_BANK_SIZE / POWERVR_VIS_SLOT_SIZE;
    qs->vis_used = CALLOC((qs->vis_slots + 31) / 32, sizeof(uint32_t));
-   if (!qs->vis_used)
-      goto err_bo_map;
+   if (!qs->vis_used) {
+      powervr_local_bo_destroy(&qs->vis);
+      mesa_loge("powervr: failed to create the visibility query bank");
+      return;
+   }
 
-   memset(qs->vis_map, 0, POWERVR_VIS_BANK_SIZE);
-
-   return;
-
-err_bo_map:
-   pvr_drm_bo_unmap(qs->vis_bo, false);
-   qs->vis_map = NULL;
-
-err_vma_map:
-   pvr_drm_vma_unmap(qs->vis_vma);
-
-err_vma:
-   pvr_drm_vma_free(qs->vis_vma);
-   qs->vis_vma = NULL;
-
-err_bo:
-   pvr_drm_bo_unref(qs->vis_bo);
-   qs->vis_bo = NULL;
-
-err:
-   mesa_loge("powervr: failed to create the visibility query bank (%d)", ret);
+   memset(qs->vis.map, 0, POWERVR_VIS_BANK_SIZE);
 }
 
 void
@@ -743,24 +706,14 @@ powervr_query_fini(struct pipe_context *pctx)
    powervr_query_reap_orphans(ctx);
 
    if (!idle) {
+      /* Keep the bank owned: unmapping memory the GPU may still write is
+       * worse than retaining it for the rest of the process.
+       */
       mesa_loge("powervr: query teardown could not prove the GPU is idle; "
                 "retaining the visibility bank");
    } else {
-      if (qs->vis_map)
-         pvr_drm_bo_unmap(qs->vis_bo, false);
-
-      if (qs->vis_vma) {
-         pvr_drm_vma_unmap(qs->vis_vma);
-         pvr_drm_vma_free(qs->vis_vma);
-      }
-
-      if (qs->vis_bo)
-         pvr_drm_bo_unref(qs->vis_bo);
+      powervr_local_bo_destroy(&qs->vis);
    }
-
-   qs->vis_map = NULL;
-   qs->vis_vma = NULL;
-   qs->vis_bo = NULL;
 
    free(qs->vis_used);
    qs->vis_used = NULL;

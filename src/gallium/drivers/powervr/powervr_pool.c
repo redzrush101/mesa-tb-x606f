@@ -20,65 +20,94 @@
 #include "powervr_context.h"
 #include "powervr_screen.h"
 
+bool
+powervr_local_bo_create(struct powervr_screen *screen,
+                        enum drm_pvr_heap_id heap_id,
+                        uint64_t size,
+                        uint64_t alignment,
+                        uint64_t flags,
+                        bool cpu_map,
+                        struct powervr_local_bo *local)
+{
+   int ret;
+
+   *local = (struct powervr_local_bo){ 0 };
+
+   ret = pvr_drm_bo_create(screen->drm, size, alignment, flags, &local->bo);
+   if (ret)
+      return false;
+
+   ret = pvr_drm_vma_alloc(pvr_drm_heap(screen->drm, heap_id), size,
+                           alignment, &local->vma);
+   if (ret)
+      goto err;
+
+   ret = pvr_drm_vma_map(local->vma, local->bo, 0, size, &local->addr);
+   if (ret)
+      goto err;
+
+   if (cpu_map && pvr_drm_bo_map(local->bo, NULL, &local->map))
+      goto err;
+
+   return true;
+
+err:
+   powervr_local_bo_destroy(local);
+   return false;
+}
+
+void
+powervr_local_bo_destroy(struct powervr_local_bo *local)
+{
+   if (local->map) {
+      pvr_drm_bo_unmap(local->bo, false);
+      local->map = NULL;
+   }
+
+   if (local->vma) {
+      /* A VMA whose map failed has no mapping to tear down; the winsys
+       * rejects that unmap without touching state.
+       */
+      pvr_drm_vma_unmap(local->vma);
+      pvr_drm_vma_free(local->vma);
+      local->vma = NULL;
+   }
+
+   if (local->bo) {
+      pvr_drm_bo_unref(local->bo);
+      local->bo = NULL;
+   }
+}
+
 static bool
 powervr_pool_block_create(struct powervr_pool *pool,
                           struct powervr_pool_block *block,
                           uint64_t size)
 {
-   struct pvr_drm *drm = pool->screen->drm;
    uint64_t alignment = MAX2(pool->alignment,
                              pvr_drm_heap_page_size(
-                                pvr_drm_heap(drm, pool->heap_id)));
-   int ret;
+                                pvr_drm_heap(pool->screen->drm,
+                                             pool->heap_id)));
 
    memset(block, 0, sizeof(*block));
    block->pool = pool;
    block->size = size;
 
-   ret = pvr_drm_bo_create(drm, block->size, alignment,
-                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &block->bo);
-   if (ret)
+   if (!powervr_local_bo_create(pool->screen, pool->heap_id, size, alignment,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &block->mem))
       return false;
-
-   ret = pvr_drm_vma_alloc(pvr_drm_heap(drm, pool->heap_id),
-                           block->size, alignment, &block->vma);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(block->vma, block->bo, 0, block->size, NULL);
-   if (ret)
-      goto err_vma;
-
-   ret = pvr_drm_bo_map(block->bo, NULL, &block->map);
-   if (ret)
-      goto err_unmap;
 
    list_addtail(&block->link, &pool->blocks);
 
    return true;
-
-err_unmap:
-   pvr_drm_vma_unmap(block->vma);
-
-err_vma:
-   pvr_drm_vma_free(block->vma);
-
-err_bo:
-   pvr_drm_bo_unref(block->bo);
-
-   return false;
 }
 
 static void
 powervr_pool_block_destroy(struct powervr_pool_block *block)
 {
    list_del(&block->link);
-
-   pvr_drm_bo_unmap(block->bo, false);
-   pvr_drm_vma_unmap(block->vma);
-   pvr_drm_vma_free(block->vma);
-   pvr_drm_bo_unref(block->bo);
-
+   powervr_local_bo_destroy(&block->mem);
    free(block);
 }
 
@@ -184,8 +213,8 @@ bool powervr_pool_alloc(struct powervr_pool *pool,
       .block = block,
       .offset = offset,
       .size = size,
-      .map = (uint8_t *)block->map + offset,
-      .dev_addr = PVR_DEV_ADDR_OFFSET(pvr_drm_vma_addr(block->vma), offset),
+      .map = (uint8_t *)block->mem.map + offset,
+      .dev_addr = PVR_DEV_ADDR_OFFSET(block->mem.addr, offset),
    };
 
    ok = true;
@@ -434,12 +463,8 @@ powervr_arena_chunk_create(struct powervr_screen *screen,
                            bool oversize,
                            struct powervr_arena_chunk **chunk_out)
 {
-   struct pvr_drm *drm = screen->drm;
-   const enum drm_pvr_heap_id heap_id = powervr_arena_heap_id(heap);
-   struct powervr_arena_chunk *chunk;
-   int ret;
+   struct powervr_arena_chunk *chunk = calloc(1, sizeof(*chunk));
 
-   chunk = calloc(1, sizeof(*chunk));
    if (!chunk)
       return false;
 
@@ -448,49 +473,23 @@ powervr_arena_chunk_create(struct powervr_screen *screen,
    chunk->oversize = oversize;
    chunk->heap = heap;
 
-   ret = pvr_drm_bo_create(drm, size, va_alignment,
-                           DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &chunk->bo);
-   if (ret)
-      goto err_free;
-
-   ret = pvr_drm_vma_alloc(pvr_drm_heap(drm, heap_id), size, va_alignment,
-                           &chunk->vma);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(chunk->vma, chunk->bo, 0, size, NULL);
-   if (ret)
-      goto err_vma;
-
-   ret = pvr_drm_bo_map(chunk->bo, NULL, (void **)&chunk->map);
-   if (ret)
-      goto err_unmap;
+   if (!powervr_local_bo_create(screen, powervr_arena_heap_id(heap), size,
+                                 va_alignment,
+                                 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, true,
+                                 &chunk->mem)) {
+      free(chunk);
+      return false;
+   }
 
    *chunk_out = chunk;
    return true;
-
-err_unmap:
-   pvr_drm_vma_unmap(chunk->vma);
-
-err_vma:
-   pvr_drm_vma_free(chunk->vma);
-
-err_bo:
-   pvr_drm_bo_unref(chunk->bo);
-
-err_free:
-   free(chunk);
-   return false;
 }
 
 static void
 powervr_arena_chunk_destroy(struct powervr_screen *screen,
                             struct powervr_arena_chunk *chunk)
 {
-   pvr_drm_bo_unmap(chunk->bo, false);
-   pvr_drm_vma_unmap(chunk->vma);
-   pvr_drm_vma_free(chunk->vma);
-   pvr_drm_bo_unref(chunk->bo);
+   powervr_local_bo_destroy(&chunk->mem);
    free(chunk);
 }
 
@@ -690,8 +689,8 @@ done:
       .block = NULL,
       .offset = offset,
       .size = bytes,
-      .map = chunk->map + offset,
-      .dev_addr = PVR_DEV_ADDR_OFFSET(pvr_drm_vma_addr(chunk->vma), offset),
+      .map = (uint8_t *)chunk->mem.map + offset,
+      .dev_addr = PVR_DEV_ADDR_OFFSET(chunk->mem.addr, offset),
    };
 
    return true;

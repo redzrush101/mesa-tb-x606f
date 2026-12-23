@@ -313,7 +313,11 @@ int main(int argc, char **argv)
    static uint8_t map[1 << 20];
    memset(map, 0xab, sizeof(map));
    powervr_pool_init(&s->usc_pool, s, DRM_PVR_HEAP_USC_CODE, sizeof(map), 64);
-   struct powervr_pool_block block = { .pool = &s->usc_pool, .map = map, .size = sizeof(map) };
+   struct powervr_pool_block block = {
+      .pool = &s->usc_pool,
+      .mem = { .map = map, .addr = PVR_DEV_ADDR(base) },
+      .size = sizeof(map),
+   };
    list_addtail(&block.link, &s->usc_pool.blocks);
    struct powervr_framebuffer_state fb = { .nr_atts = 1 };
    fb.att[0].present = true;
