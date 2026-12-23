@@ -7,14 +7,25 @@
  */
 #include <stdio.h>
 #include "common/pvr_device_info.h"
+#include "nir_xfb_info.h"
+#include "pdsc/pdsc_isa_pack.h"
 #include "powervr_batch.h"
 #include "powervr_context.h"
 #include "powervr_draw.h"
+#include "powervr_fence.h"
+#include "powervr_ppp.h"
 #include "powervr_resource.h"
 #include "powervr_shader.h"
 #include "powervr_state.h"
+#include "powervr_xfb.h"
 #include "util/u_math.h"
 #include "util/u_inlines.h"
+
+#define __pvr_address_type pvr_dev_addr_t
+#define __pvr_get_address(pvr_dev_addr) (pvr_dev_addr).addr
+#define __pvr_make_address(addr_u64) PVR_DEV_ADDR(addr_u64)
+#include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/vdm.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); abort(); } } while (0)
 #define WRAP(name) extern __typeof__(name) __wrap_##name
@@ -79,6 +90,122 @@ __wrap_powervr_variant_get(struct powervr_context *ctx,
    probes++;
    powervr_variant_ref(&shader);
    return &shader;
+}
+
+static const uint32_t *
+ppp_record(const uint32_t *words, unsigned *word_count)
+{
+   struct ROGUE_VDMCTRL_PPP_STATE0 state0;
+   struct ROGUE_VDMCTRL_PPP_STATE1 state1;
+   ROGUE_VDMCTRL_PPP_STATE0_unpack(words, &state0);
+   ROGUE_VDMCTRL_PPP_STATE1_unpack(words + 1, &state1);
+   const uint64_t addr = state0.addrmsb.addr | state1.addrlsb.addr;
+   CHECK(state0.block_type == ROGUE_VDMCTRL_BLOCK_TYPE_PPP_STATE_UPDATE);
+   CHECK(addr + state0.word_count * sizeof(uint32_t) <= sizeof(arena));
+   *word_count = state0.word_count;
+   return (const uint32_t *)(arena + addr);
+}
+
+static const uint32_t *
+stream_out_program(const uint32_t *words, bool init, const uint64_t **data)
+{
+   struct ROGUE_TA_STATE_STREAM_OUT0 so0;
+   struct ROGUE_TA_STATE_STREAM_OUT1 so1;
+   struct ROGUE_TA_STATE_STREAM_OUT2 so2;
+   ROGUE_TA_STATE_STREAM_OUT0_unpack(words, &so0);
+   ROGUE_TA_STATE_STREAM_OUT1_unpack(words + 1, &so1);
+   ROGUE_TA_STATE_STREAM_OUT2_unpack(words + 2, &so2);
+   CHECK(so1.sync == init && so0.stream0_mem_output == !init);
+   const unsigned bytes =
+      so1.pds_data_size * ROGUE_TA_STATE_STREAM_OUT1_PDS_DATA_SIZE_UNIT_SIZE;
+   CHECK(bytes && so2.pds_data_addr.addr + bytes < sizeof(arena));
+   *data = (const uint64_t *)(arena + so2.pds_data_addr.addr);
+   return (const uint32_t *)(arena + so2.pds_data_addr.addr + bytes);
+}
+
+static void
+test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
+                 struct powervr_resource *res)
+{
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_LINES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draw = { .count = 4 };
+   const struct pipe_vertex_buffer vb = { .buffer.resource = &res->base };
+   const unsigned offset = 4;
+   const uint64_t base = res->dev_addr.addr + 16 + offset;
+   nir_xfb_info *xfb_info = rzalloc_size(NULL, nir_xfb_info_size(1));
+   CHECK(xfb_info);
+   xfb_info->output_count = 1;
+   xfb_info->buffers[0].stride = 4;
+   xfb_info->outputs[0] = (nir_xfb_output_info){
+      .location = VARYING_SLOT_VAR0,
+      .component_mask = 1,
+   };
+   shader.vs_data.vs.xfb_info = xfb_info;
+   shader.vs_data.vs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 4, .count = 1 };
+   shader.vs_data.vs.vtxouts = 5;
+
+   powervr_xfb_init(&ctx->base);
+   powervr_fence_screen_init(&ctx->screen->base);
+   ctx->base.screen = &ctx->screen->base;
+   res->base.width0 = 512;
+   struct pipe_stream_output_target *target =
+      ctx->base.create_stream_output_target(&ctx->base, &res->base, 16, 256);
+   CHECK(target);
+   ctx->recording = NULL;
+   ctx->base.set_stream_output_targets(&ctx->base, 1, &target, &offset, info.mode);
+   ctx->recording = batch;
+   ctx->base.set_vertex_buffers(&ctx->base, 1, &vb);
+   CHECK(powervr_xfb_active(ctx));
+
+   pdsc_program *decode = pdsc_program_create(NULL, 0, "xfb_test");
+   for (unsigned i = 0; i < 2; i++) {
+      const unsigned start = batch->vdm.size;
+      ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+      CHECK(batch->vdm.size > start);
+      const uint32_t *vdm = (const uint32_t *)((uint8_t *)batch->vdm.data + start);
+      struct ROGUE_VDMCTRL_PDS_STATE1 descriptor;
+      ROGUE_VDMCTRL_PDS_STATE1_unpack(vdm + 1, &descriptor);
+      CHECK(descriptor.sd_next_type == ROGUE_VDMCTRL_SD_TYPE_PDS);
+
+      unsigned count;
+      const uint32_t *init = ppp_record(vdm + 3, &count);
+      CHECK(count == POWERVR_PPP_XFB_INIT_WORDS);
+      const uint64_t *data;
+      const uint32_t *code = stream_out_program(init + 1, true, &data);
+      CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LD64);
+      CHECK(pdsc_op_decode(code[1]) == PDSC_OP_WDF);
+      CHECK(pdsc_op_decode(code[2]) == PDSC_OP_STMC);
+      CHECK(pdsc_op_decode(code[3]) == PDSC_OP_HALT);
+      struct pdsc_ld64_src0 ld;
+      pdsc_ld64_src0_unpack(decode, &ld, data[0]);
+      CHECK(ld.count8 == 3 && ld.srcadd + 24 <= sizeof(arena));
+      const uint64_t *ptemps = (const uint64_t *)(arena + ld.srcadd);
+      struct pdsc_stm_src0 src0;
+      struct pdsc_stm_src3 src3;
+      pdsc_stm_src0_unpack(decode, &src0, ptemps[0]);
+      pdsc_stm_src3_unpack(decode, &src3, ptemps[2]);
+      CHECK(src0.address == base + 16 * i);
+      CHECK(src3.limit == base + 16 * (i + 1));
+      CHECK(src3.primtype == PDSC_PRIMTYPE_LINE && src3.vosize == 1);
+
+      const uint32_t *ppp = ppp_record(vdm + 5, &count);
+      CHECK(count > 3);
+      code = stream_out_program(ppp + count - 3, false, &data);
+      CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LIMM);
+      CHECK(pdsc_op_decode(code[3]) == PDSC_OP_STM);
+      CHECK(pdsc_op_decode(code[5]) == PDSC_OP_HALT);
+      struct pdsc_stm_src2 src2;
+      pdsc_stm_src2_unpack(decode, &src2, (uint32_t)data[0]);
+      CHECK(src2.vioff == 4 && src2.dmasize == 1 && src2.vooff == 0);
+   }
+
+   ralloc_free(decode);
+   powervr_xfb_fini(&ctx->base);
+   pipe_so_target_reference(&target, NULL);
+   ctx->base.set_vertex_buffers(&ctx->base, 0, NULL);
+   ctx->base.screen->fence_reference(ctx->base.screen, &ctx->last_submit, NULL);
+   shader.vs_data.vs.xfb_info = NULL;
+   ralloc_free(xfb_info);
 }
 
 int main(void)
@@ -160,6 +287,7 @@ int main(void)
    ctx.base.set_vertex_buffers(&ctx.base, 0, NULL);
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
    CHECK(batch.vdm.size == packet * 103 && !p->valid);
+   test_xfb_packets(&ctx, &batch, &res);
    powervr_batch_refs_fini(&batch);
    CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);
    powervr_variant_unref(&ctx, &shader);

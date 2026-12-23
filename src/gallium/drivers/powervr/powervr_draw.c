@@ -1543,7 +1543,7 @@ powervr_prepare_ppp(struct powervr_batch *batch,
                     uint32_t cullmode,
                     uint32_t flatshade_vtx,
                     const struct pipe_scissor_state *rect,
-                    const struct powervr_xfb_draw *capture)
+                    const struct powervr_ppp_stream_out *so)
 {
    struct powervr_variant *variant = p->variant;
    const struct powervr_fs_pds *fs = &p->fs;
@@ -1638,8 +1638,7 @@ powervr_prepare_ppp(struct powervr_batch *batch,
          skip_fs && !powervr_fs_writes_color(variant, fb);
    }
 
-   if (capture && !powervr_xfb_emit_draw(batch, capture, &params))
-      return false;
+   params.so = *so;
 
    {
       uint32_t vis_slot;
@@ -1967,11 +1966,18 @@ powervr_record_draw(struct powervr_batch *batch,
          goto fail;
    }
 
-   /* At most 3 descriptor + 2 PPP + 6 vertex + 5 index words. No
-    * synchronized maps below this point. Visibility is admitted last.
+   /* At most 3 descriptor + 2 draw PPP + 6 vertex + 5 index words,
+    * plus 2 PPP words when initializing stream-out. No synchronized
+    * maps below this point. Visibility is admitted last.
     */
-   if (!powervr_reserve(&batch->vdm, 16 * sizeof(uint32_t)))
+   if (!powervr_reserve(&batch->vdm, (16 + 2 * capture) * sizeof(uint32_t)))
       goto fail;
+
+   pvr_dev_addr_t xfb_init;
+   struct powervr_ppp_stream_out so = { 0 };
+   if (capture && !powervr_xfb_prepare_draw(batch, &plan, &xfb_init, &so))
+      goto fail;
+
    if (!(p.valid & PVR_DRAW_PPP)) {
       uint32_t bias_index = UINT32_MAX;
       if (biased) {
@@ -1988,13 +1994,15 @@ powervr_record_draw(struct powervr_batch *batch,
       }
       if (!powervr_prepare_ppp(batch, &p, objtype, bias_index, scindex,
                                powervr_cullmode(ctx), powervr_flatshade_vtx(ctx, p.prim),
-                               &rect, capture ? &plan : NULL))
+                               &rect, &so))
          goto fail;
    }
 
    /* Infallible commit: hits still emit the full packet protocol. */
    if (p.has_vs_desc)
       powervr_vdm_emit_pds(&batch->vdm, p.vs_desc[0], p.vs_desc[1], p.vs_desc[2]);
+   if (capture)
+      powervr_vdm_emit_ppp(&batch->vdm, xfb_init, POWERVR_PPP_XFB_INIT_WORDS);
    powervr_vdm_emit_ppp(&batch->vdm, p.ppp, p.ppp_words);
 
    /* VDM vertex state + index list. */

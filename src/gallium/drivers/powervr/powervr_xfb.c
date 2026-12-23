@@ -24,9 +24,6 @@
 
 #include "pdsc/pdsc.h"
 #include "pdsc/pdsc_isa_pack.h"
-#include "pdsc/pdsc_precomp_programs.h"
-#include "pdsc/programs/pdsc_xfb_end.h"
-#include "pdsc/programs/pdsc_xfb_init.h"
 #include "pdsc/programs/pdsc_xfb_main.h"
 
 #include "pvr_limits.h"
@@ -46,14 +43,6 @@
 #include "powervr_screen.h"
 #include "powervr_shader.h"
 #include "powervr_vdm.h"
-
-/* Patch IDs past the shared init/main ranges so the combined program can
- * carry both instruction groups.
- */
-#define POWERVR_XFB_STM_PATCH_ID 16
-
-/* EOP lives in bit 43 of the 64-bit STM SRC3, i.e. bit 11 of its high word. */
-#define POWERVR_XFB_SRC3_EOP_BIT_HI32 BITFIELD_BIT(11)
 
 /* The STM address/limit fields carry a 40-bit GPU VA. */
 #define POWERVR_XFB_ADDR_LIMIT ((UINT64_C(1) << 40) - 1)
@@ -633,112 +622,140 @@ powervr_xfb_commit_draw(struct powervr_context *ctx,
 /* PDS record emission                                                    */
 /* ---------------------------------------------------------------------- */
 
-static pdsc_program *
-powervr_xfb_gen(struct powervr_xfb_state *xfb)
+static bool
+powervr_xfb_upload(struct powervr_batch *batch, pdsc_program *p,
+                   struct powervr_ppp_stream_out *so)
 {
-   pdsc_program *p = pdsc_program_create(NULL, 0, "xfb_capture");
-   pdsc_ref stm_ptemps64[PVR_XFB_MAX_PTEMPS_SETS];
-   char buf[64];
+   struct powervr_pds_upload upload;
+   if (!powervr_batch_pds_upload(batch, p, 0, pdsc_program_data(p),
+                                 pdsc_program_data_size(p), &upload))
+      return false;
+
+   /* Stream-out PPP state specifies only the data address. Code follows
+    * the constants at the boundary programmed by PDS_DATA_SIZE.
+    */
+   *so = (struct powervr_ppp_stream_out){
+      .program = true,
+      .pds_data_size = PVR_DW_TO_BYTES(upload.data_size),
+      .pds_temp_size = PVR_DW_TO_BYTES(pdsc_program_temps_used(p)),
+      .pds_data_addr = upload.data_offset,
+   };
+   return true;
+}
+
+static bool
+powervr_xfb_prepare_init(struct powervr_batch *batch,
+                         const struct powervr_xfb_draw *plan,
+                         pvr_dev_addr_t *packet_out)
+{
+   struct powervr_xfb_state *xfb = powervr_xfb(batch->ctx);
+   const uint32_t prim_vertices = powervr_xfb_prim_vertices(xfb->output_prim);
+   pdsc_program *p = pdsc_program_create(NULL, 0, "xfb_draw_init");
+   struct powervr_ppp_stream_out so;
+   struct powervr_pool_alloc packet;
+   bool ok = false;
 
    if (!p)
-      return NULL;
+      return false;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(stm_ptemps64); i++) {
-      snprintf(buf, sizeof(buf), "stm_ptemps64__%u", i * 2);
-      stm_ptemps64[i] = pdsc_decl_ptemp64(p, buf, i * 2, true);
+   u_foreach_bit (g, plan->mask) {
+      struct pipe_stream_output_target *target = xfb->targets[g];
+      struct powervr_resource *res = powervr_resource(target->buffer);
+      const uint64_t offset = (uint64_t)target->buffer_offset + plan->start[g];
+      const uint64_t addr = res->dev_addr.addr + offset;
+      const uint64_t limit = addr + plan->bytes[g];
+      const unsigned ptemp_start = g * PVR_XFB_PTEMP_ENTRIES_PER_VARYING * 2;
+      struct powervr_pool_alloc alloc;
+      char name[16];
+
+      if (addr > POWERVR_XFB_ADDR_LIMIT || limit > POWERVR_XFB_ADDR_LIMIT ||
+          addr % 4 || limit % 4)
+         goto out;
+
+      if (!powervr_batch_add_resource(batch, target->buffer) ||
+          !powervr_batch_add_bo(batch, res->bo, true))
+         goto out;
+
+      uint64_t *values = powervr_batch_upload(
+         batch, &batch->ctx->screen->general_pool,
+         PVR_XFB_PTEMP_ENTRIES_PER_VARYING * sizeof(*values), 16, &alloc);
+      if (!values)
+         goto out;
+
+      snprintf(name, sizeof(name), "stm_src0_%u", g);
+      pdsc_ref dest = pdsc_decl_ptemp64(p, name, ptemp_start, true);
+      values[0] = pdsc_stm_src0_pack(p, &(const struct pdsc_stm_src0){
+         .ptemp_prim_needed_written = pdsc_ref_ptemp64(ptemp_start + 2),
+         .ptemp_address = dest,
+         .address = addr,
+      });
+      values[1] = 0;
+      values[2] = pdsc_stm_src3_pack(p, &(const struct pdsc_stm_src3){
+         .primtype = (enum pdsc_primtype)prim_vertices,
+         .vosize = xfb->buffer_stride[g] / sizeof(uint32_t),
+         .limit = limit,
+      });
+
+      pdsc_ld(p, dest, PVR_XFB_INIT_REF_ID_PTEMPS_LD_DEST_0 + g,
+              PVR_XFB_INIT_PATCH_ID_PTEMP_LD_SRC0_0 + g, true,
+              .src0 = {
+                 .slcmode = PDSC_SLC_MODE_LD_CACHED,
+                 .ccslc = PDSC_CCSLC_LD_NORMAL,
+                 .ccmcu = PDSC_CCMCU_LD_NORMAL,
+                 .cmode = PDSC_CMODE_LD_CACHED,
+                 .count8 = PVR_XFB_PTEMP_ENTRIES_PER_VARYING,
+                 .srcadd = alloc.dev_addr.addr,
+              });
    }
 
-   pdsc_ref stm_consts[PVR_XFB_MAX_TOTAL_VARYINGS];
-   for (unsigned i = 0; i < xfb->varying_count; i++) {
-      snprintf(buf, sizeof(buf), "stm_src2_%u", i);
-      stm_consts[i] =
-         pdsc_alloc_const32(p, buf, PDSC_TYPE_IMM, POWERVR_XFB_STM_PATCH_ID + i);
-   }
-
-   ALLOC_TEMP64(p, eop_mask);
-   pdsc_limm(p, pdsc_ref_lo32(eop_mask), pdsc_ref_imm(0));
-   pdsc_limm(p, pdsc_ref_hi32(eop_mask),
-             pdsc_ref_imm(POWERVR_XFB_SRC3_EOP_BIT_HI32));
-
-   for (unsigned g = 0; g < PVR_XFB_MAX_BUFFERS; g++) {
-      pdsc_ld(p,
-              stm_ptemps64[g * PVR_XFB_PTEMP_ENTRIES_PER_VARYING],
-              PVR_XFB_INIT_REF_ID_PTEMPS_LD_DEST_0 + g,
-              PVR_XFB_INIT_PATCH_ID_PTEMP_LD_SRC0_0 + g,
-              false);
-   }
    pdsc_wdf(p);
-
-   for (unsigned g = 0; g < PVR_XFB_MAX_BUFFERS; g++) {
-      const unsigned gvc = xfb->group_varyings[g];
-      const unsigned src0_idx = g * PVR_XFB_PTEMP_ENTRIES_PER_VARYING;
-      const unsigned src1_idx = src0_idx + 1;
-      const unsigned src3_idx = src0_idx + 2;
-      unsigned varying_idx = 0;
-
-      for (unsigned h = 0; h < g; h++)
-         varying_idx += xfb->group_varyings[h];
-
-      if (!gvc)
-         continue;
-
-      for (unsigned v = 0; v + 1 < gvc; v++) {
-         pdsc_stm(p,
-                  stm_ptemps64[src0_idx],
-                  stm_ptemps64[src1_idx],
-                  stm_consts[varying_idx],
-                  stm_ptemps64[src3_idx]);
-         varying_idx++;
-      }
-
-      pdsc_sftlp64(p,
-                   stm_ptemps64[src3_idx],
-                   stm_ptemps64[src3_idx],
-                   eop_mask,
-                   pdsc_ref_null(),
-                   .lop = PDSC_LOP_XOR);
-      pdsc_stm(p,
-               stm_ptemps64[src0_idx],
-               stm_ptemps64[src1_idx],
-               stm_consts[varying_idx],
-               stm_ptemps64[src3_idx]);
-      pdsc_sftlp64(p,
-                   stm_ptemps64[src3_idx],
-                   stm_ptemps64[src3_idx],
-                   eop_mask,
-                   pdsc_ref_null(),
-                   .lop = PDSC_LOP_XOR);
-   }
-
+   pdsc_stmc(p, PDSC_SOMASK_GLOBAL);
    pdsc_halt(p);
-
    pdsc_finalize_program(p);
    pdsc_validate_program(p);
    pdsc_encode_program(p);
 
-   return p;
+   if (!powervr_xfb_upload(batch, p, &so))
+      goto out;
+
+   uint32_t *words = powervr_batch_upload(
+      batch, &batch->ctx->screen->general_pool,
+      POWERVR_PPP_XFB_INIT_WORDS * sizeof(*words), 4, &packet);
+   if (!words)
+      goto out;
+
+   so.sync = true;
+   powervr_ppp_pack_xfb_init(words, &so);
+   *packet_out = packet.dev_addr;
+   ok = true;
+
+out:
+   ralloc_free(p);
+   return ok;
 }
 
 bool
-powervr_xfb_emit_draw(struct powervr_batch *batch,
-                      const struct powervr_xfb_draw *plan,
-                      struct powervr_ppp_params *ppp)
+powervr_xfb_prepare_draw(struct powervr_batch *batch,
+                         const struct powervr_xfb_draw *plan,
+                         pvr_dev_addr_t *init_packet,
+                         struct powervr_ppp_stream_out *so)
 {
    struct powervr_xfb_state *xfb = powervr_xfb(batch->ctx);
-   const uint32_t prim_vertices = powervr_xfb_prim_vertices(xfb->output_prim);
-   pdsc_program *p;
-   struct powervr_pds_upload upload;
    struct pdsc_stm_src2 src2[PVR_XFB_MAX_TOTAL_VARYINGS];
-   struct powervr_pool_alloc ptemp_alloc[PVR_XFB_MAX_BUFFERS];
-   pvr_dev_addr_t ptemp_addrs[PVR_XFB_MAX_BUFFERS];
-   bool ok = false;
 
-   if (!plan->mask)
-      return true;
+   assert(plan->mask && plan->writable);
 
-   p = powervr_xfb_gen(xfb);
-   if (!p)
+   /* The TA runs the STM program once per primitive. Load its persistent
+    * address/counter registers in a separate, synchronized state program;
+    * reloading inside the STM program resets the write cursor for every
+    * primitive and can race the previous draw's use of the same registers.
+    */
+   if (!powervr_xfb_prepare_init(batch, plan, init_packet))
       return false;
+
+   pdsc_program *p = pdsc_xfb_main_runtime_gen(NULL, 0,
+                                               util_last_bit(plan->mask),
+                                               xfb->group_varyings);
 
    for (unsigned i = 0; i < xfb->varying_count; i++) {
       src2[i] = (struct pdsc_stm_src2){
@@ -747,128 +764,15 @@ powervr_xfb_emit_draw(struct powervr_batch *batch,
          .vooff = xfb->varyings[i].offset / sizeof(uint32_t),
       };
    }
-
-   /* Upload the ptemp images and patch both the LD sources and the STM
-    * source-2 constants of the combined program.
-    */
-   {
-      pdsc_patch patches[PVR_XFB_MAX_BUFFERS + PVR_XFB_MAX_TOTAL_VARYINGS];
-      unsigned count = 0;
-
-      for (unsigned g = 0; g < PVR_XFB_MAX_BUFFERS; g++) {
-         struct powervr_xfb_target *target =
-            (struct powervr_xfb_target *)xfb->targets[g];
-         uint64_t *values;
-         const uint32_t stride = xfb->buffer_stride[g];
-
-         values = powervr_batch_upload(
-            batch, &batch->ctx->screen->general_pool,
-            sizeof(uint64_t) * PVR_XFB_PTEMP_ENTRIES_PER_VARYING, 16,
-            &ptemp_alloc[g]);
-         if (!values)
-            goto out;
-
-         ptemp_addrs[g] = ptemp_alloc[g].dev_addr;
-
-         /* Unused groups keep their numbering with a complete zero record. */
-         memset(values, 0,
-                sizeof(uint64_t) * PVR_XFB_PTEMP_ENTRIES_PER_VARYING);
-
-         if (target && xfb->group_varyings[g] && plan->bytes[g]) {
-            struct powervr_resource *res =
-               powervr_resource(target->base.buffer);
-
-            if (target->base.buffer_offset > UINT64_MAX - plan->start[g])
-               goto out;
-
-            const uint64_t offset =
-               (uint64_t)target->base.buffer_offset + plan->start[g];
-            const uint64_t buffer_addr = res->dev_addr.addr + offset;
-            const uint64_t limit = buffer_addr + plan->bytes[g];
-
-            /* 40-bit address/limit fields, dword alignment. */
-            if (offset > UINT64_MAX - plan->bytes[g] ||
-                buffer_addr > POWERVR_XFB_ADDR_LIMIT ||
-                limit > POWERVR_XFB_ADDR_LIMIT ||
-                (buffer_addr % 4) || (limit % 4))
-               goto out;
-
-            /* The GPU writes this range: register the resource and the
-             * canonical BO write before emitting the program.
-             */
-            if (!powervr_batch_add_resource(batch, target->base.buffer) ||
-                !powervr_batch_add_bo(batch, res->bo, true))
-               goto out;
-
-            struct pdsc_stm_src0 src0 = {
-               .ptemp_prim_needed_written = pdsc_ref_ptemp64(
-                  g * PVR_XFB_PTEMP_ENTRIES_PER_VARYING * 2 + 2),
-               .ptemp_address = pdsc_ref_ptemp64(
-                  g * PVR_XFB_PTEMP_ENTRIES_PER_VARYING * 2),
-               .address = buffer_addr,
-            };
-            values[0] = pdsc_stm_src0_pack(p, &src0);
-
-            struct pdsc_stm_src3 src3 = {
-               .primtype = (enum pdsc_primtype)prim_vertices,
-               .vosize = stride / sizeof(uint32_t),
-               .eop = false,
-               .limit = limit,
-            };
-            values[2] = pdsc_stm_src3_pack(p, &src3);
-         }
-
-         values[1] = 0;
-
-         struct pdsc_ld64_src0 ld = {
-            .slcmode = PDSC_SLC_MODE_LD_CACHED,
-            .ccslc = PDSC_CCSLC_LD_NORMAL,
-            .ccmcu = PDSC_CCMCU_LD_NORMAL,
-            .dest = pdsc_load_ref(p,
-                                  PVR_XFB_INIT_REF_ID_PTEMPS_LD_DEST_0 + g),
-            .cmode = PDSC_CMODE_LD_CACHED,
-            .count8 = PVR_XFB_PTEMP_ENTRIES_PER_VARYING,
-            .srcadd = ptemp_addrs[g].addr,
-         };
-
-         patches[count++] = (pdsc_patch){
-            .patch_id = PVR_XFB_INIT_PATCH_ID_PTEMP_LD_SRC0_0 + g,
-            .value = pdsc_ld64_src0_pack(p, &ld),
-         };
-      }
-
-      for (unsigned i = 0; i < xfb->varying_count; i++) {
-         patches[count++] = (pdsc_patch){
-            .patch_id = POWERVR_XFB_STM_PATCH_ID + i,
-            .value = pdsc_stm_src2_pack(p, &src2[i]),
-         };
-      }
-
-      pdsc_patch_program(p, count, patches, NULL);
-   }
-
-   if (!powervr_batch_pds_upload(batch, p,
-                                 pdsc_program_data_size(p),
-                                 pdsc_program_data(p),
-                                 pdsc_program_data_size(p),
-                                 &upload))
-      goto out;
-
-   ppp->so = (struct powervr_ppp_stream_out){
-      .program = true,
-      .mem_output = true,
-      .ta_output = batch->fb->nr_atts > 0,
-      .sync = false,
-      .pds_data_size = PVR_DW_TO_BYTES(upload.data_size),
-      .pds_temp_size = PVR_DW_TO_BYTES(pdsc_program_temps_used(p)),
-      .pds_data_addr = upload.data_offset,
-   };
-
-   ok = true;
-
-out:
+   pdsc_patch_xfb_main(p, NULL, xfb->varying_count, src2);
+   const bool ok = powervr_xfb_upload(batch, p, so);
    ralloc_free(p);
-   return ok;
+   if (!ok)
+      return false;
+
+   so->mem_output = true;
+   so->ta_output = batch->fb->nr_atts > 0;
+   return true;
 }
 
 /* ---------------------------------------------------------------------- */

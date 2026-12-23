@@ -21,7 +21,7 @@ struct powervr_ppp_stream_out {
    bool sync;
    /* Bytes. */
    uint32_t pds_data_size;
-   /* Dwords. */
+   /* Bytes. */
    uint32_t pds_temp_size;
    /* Heap-relative PDS data address. */
    uint32_t pds_data_addr;
@@ -131,6 +131,10 @@ struct powervr_ppp_params {
 
 uint32_t powervr_ppp_pack_draw(uint32_t *dst,
                                const struct powervr_ppp_params *params);
+
+#define POWERVR_PPP_XFB_INIT_WORDS 4
+void powervr_ppp_pack_xfb_init(uint32_t *dst,
+                               const struct powervr_ppp_stream_out *so);
 
 /* Pack the ISP state of an explicit clear draw: pretransformed vertices
  * with a fragment program only for color clears. Depth and stencil use
