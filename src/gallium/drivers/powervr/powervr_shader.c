@@ -13,9 +13,9 @@
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/u_atomic.h"
-#include "util/u_memory.h"
 
 #include "powervr_context.h"
+#include "powervr_disk_cache.h"
 #include "powervr_format.h"
 #include "powervr_screen.h"
 #include "powervr_state.h"
@@ -51,6 +51,7 @@ powervr_create_shader_state(struct pipe_context *pctx,
       return NULL;
    }
 
+   powervr_shader_digest(powervr_context(pctx)->screen, shader);
    return shader;
 }
 
@@ -170,7 +171,7 @@ powervr_variant_key_init(struct powervr_context *ctx,
    key->vs_serial = vs ? p_atomic_read(&vs->serial) : 0;
    key->fs_serial = fs ? p_atomic_read(&fs->serial) : 0;
    key->clip_halfz = clip_halfz;
-   key->perf_options = pco_get_perf_options();
+   key->perf_options = pco_ctx_perf_options(ctx->screen->pco);
 
    /* Match the Gallium color buffer span, holes included: the variant's
     * outputs and blend state are indexed by Gallium slot.
@@ -251,30 +252,50 @@ powervr_variant_key_init(struct powervr_context *ctx,
 #define POWERVR_VARIANT_CACHE_MAX 64
 
 static void
-powervr_variant_cache_trim(struct powervr_screen *screen)
+powervr_variant_cache_trim(struct powervr_context *ctx)
 {
-   while (_mesa_hash_table_num_entries(screen->programs) >
-          POWERVR_VARIANT_CACHE_MAX) {
-      struct hash_entry *victim = NULL;
-
-      hash_table_foreach (screen->programs, entry) {
-         struct powervr_variant *variant = entry->data;
-
-         if (p_atomic_read(&variant->refcount) == 1) {
-            victim = entry;
-            break;
+   struct powervr_screen *screen = ctx->screen;
+   for (;;) {
+      struct powervr_variant *victim = NULL;
+      simple_mtx_lock(&screen->program_lock);
+      if (_mesa_hash_table_num_entries(screen->programs) > POWERVR_VARIANT_CACHE_MAX) {
+         hash_table_foreach (screen->programs, entry) {
+            struct powervr_variant *v = entry->data;
+            if (p_atomic_read(&v->refcount) == 1) {
+               victim = v;
+               _mesa_hash_table_remove(screen->programs, entry);
+               break;
+            }
          }
       }
-
+      simple_mtx_unlock(&screen->program_lock);
       if (!victim)
-         break;
-
-      struct powervr_variant *variant = victim->data;
-
-      free((void *)victim->key);
-      _mesa_hash_table_remove(screen->programs, victim);
-      powervr_program_destroy(variant);
+         return;
+      powervr_variant_unref(ctx, victim);
    }
+}
+
+/* The immutable key is part of the variant, alive for the entire duration
+ * of the table's reference. An allocation failure simply skips publication.
+ */
+static struct powervr_variant *
+powervr_l1(struct powervr_screen *screen, const struct powervr_variant_key *key,
+           struct powervr_variant *candidate)
+{
+   struct powervr_variant *v = candidate;
+   if (!screen->programs)
+      return v;
+   simple_mtx_lock(&screen->program_lock);
+   struct hash_entry *entry = _mesa_hash_table_search(screen->programs, key);
+   if (entry) {
+      v = entry->data;
+      powervr_variant_ref(v);
+   } else if (candidate && _mesa_hash_table_insert(screen->programs, &candidate->key,
+                                                    candidate)) {
+      powervr_variant_ref(candidate);
+   }
+   simple_mtx_unlock(&screen->program_lock);
+   return v;
 }
 
 static struct powervr_variant *
@@ -285,47 +306,46 @@ powervr_variant_lookup(struct powervr_context *ctx,
                        struct powervr_variant_key *key)
 {
    struct powervr_screen *screen = ctx->screen;
-   struct hash_entry *entry;
-   struct powervr_variant *variant;
+   struct powervr_variant *v = powervr_l1(screen, key, NULL);
+   if (v)
+      return v;
 
-   simple_mtx_lock(&screen->program_lock);
-   entry = _mesa_hash_table_search(screen->programs, key);
-   if (entry) {
-      variant = entry->data;
-      p_atomic_inc(&variant->refcount);
-      simple_mtx_unlock(&screen->program_lock);
-      return variant;
+   const struct powervr_link link = { .key = key, .stages = { vs, fs, cs } };
+   cache_key id;
+   simple_mtx_t *stripe = powervr_disk_key(screen, &link, id);
+   if (stripe) {
+      simple_mtx_lock(stripe);
+      v = powervr_l1(screen, key, NULL);
+      if (v)
+         goto done;
+      void *blob = NULL;
+      struct powervr_artifact *a = powervr_disk_load(screen, &link, id, &blob);
+      if (a)
+         v = powervr_install_artifact(screen, key, a);
+      ralloc_free(a);
+      free(blob);
    }
-   simple_mtx_unlock(&screen->program_lock);
-
-   variant = powervr_program_compile(ctx, vs, fs, cs, key);
-   if (!variant)
-      return NULL;
-
-   simple_mtx_lock(&screen->program_lock);
-   entry = _mesa_hash_table_search(screen->programs, key);
-   if (entry) {
-      /* Lost the race: use the existing entry. */
-      struct powervr_variant *existing = entry->data;
-
-      p_atomic_inc(&existing->refcount);
-      simple_mtx_unlock(&screen->program_lock);
-      powervr_program_destroy(variant);
-      return existing;
+   if (!v) {
+      struct powervr_artifact *a = powervr_compile_artifact(screen, &link);
+      if (!a)
+         goto done;
+      v = powervr_install_artifact(screen, key, a);
+      if (v && stripe)
+         powervr_disk_store(screen, &link, id, a);
+      ralloc_free(a);
+   }
+   if (v && screen->programs) {
+      struct powervr_variant *winner = powervr_l1(screen, key, v);
+      if (winner != v)
+         powervr_variant_unref(ctx, v);
+      v = winner;
+      powervr_variant_cache_trim(ctx);
    }
 
-   _mesa_hash_table_insert(screen->programs,
-                           mem_dup(key, sizeof(*key)),
-                           variant);
-   /* Pin the new variant across trimming: the cache owns one reference and
-    * the caller receives another, so the entry just inserted can never be
-    * evicted (and freed) before it is returned.
-    */
-   p_atomic_inc(&variant->refcount);
-   powervr_variant_cache_trim(screen);
-   simple_mtx_unlock(&screen->program_lock);
-
-   return variant;
+done:
+   if (stripe)
+      simple_mtx_unlock(stripe);
+   return v;
 }
 
 struct powervr_variant *
@@ -349,7 +369,7 @@ powervr_compute_variant_get(struct powervr_context *ctx,
 
    memset(&key, 0, sizeof(key));
    key.cs_serial = cs ? cs->serial : 0;
-   key.perf_options = pco_get_perf_options();
+   key.perf_options = pco_ctx_perf_options(ctx->screen->pco);
 
    if (cs) {
       struct pipe_constant_buffer *cb =
@@ -371,24 +391,14 @@ void powervr_variant_ref(struct powervr_variant *variant)
    p_atomic_inc(&variant->refcount);
 }
 
-void powervr_variant_unref(struct powervr_context *ctx,
+void powervr_variant_unref(UNUSED struct powervr_context *ctx,
                            struct powervr_variant *variant)
 {
    if (!variant)
       return;
 
-   /* The screen cache keeps one reference (released only by eviction); the
-    * context and any in-flight batch references are dropped here. Never let a
-    * buggy double drop take the cache's reference with it: that would free the
-    * variant while the hash table can still return it.
-    */
-   (void)ctx;
-   int32_t old = (int32_t)p_atomic_dec_return(&variant->refcount);
-
-   if (old < 1) {
-      p_atomic_inc(&variant->refcount);
-      assert(!"variant reference underflow");
-   }
+   if (!p_atomic_dec_return(&variant->refcount))
+      powervr_program_destroy(variant);
 }
 
 void powervr_shader_context_init(struct pipe_context *pctx)

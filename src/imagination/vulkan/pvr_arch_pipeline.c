@@ -3846,7 +3846,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          pco_lower_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
       }
 
-      pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
+      if (!pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage])) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto cleanup;
+      }
 
       pvr_postprocess_shader_data(&shader_data[stage],
                                   nir_shaders[stage],

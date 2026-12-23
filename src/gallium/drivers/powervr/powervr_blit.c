@@ -281,14 +281,17 @@ powervr_blit_create_shader(struct pipe_context *pctx,
                            mesa_shader_stage stage,
                            nir_shader *nir)
 {
+   /* Private fixed-function programs never enter the linked disk cache. */
    struct pipe_shader_state templ = {
       .type = PIPE_SHADER_IR_NIR,
       .ir.nir = nir,
    };
 
-   return stage == MESA_SHADER_VERTEX
-             ? pctx->create_vs_state(pctx, &templ)
-             : pctx->create_fs_state(pctx, &templ);
+   struct powervr_shader_state *shader = stage == MESA_SHADER_VERTEX
+      ? pctx->create_vs_state(pctx, &templ) : pctx->create_fs_state(pctx, &templ);
+   if (shader)
+      shader->digest_valid = false;
+   return shader;
 }
 
 /* ---------------------------------------------------------------------- */

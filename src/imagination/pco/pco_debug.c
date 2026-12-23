@@ -104,6 +104,24 @@ void pco_debug_init(void)
 uint32_t pco_get_perf_options(void)
 {
    pco_debug_init();
-   return pco_coissue_enabled() | (pco_delay_wdf_enabled() << 1) |
-          (pco_dual_drc_enabled() << 2);
+   return (pco_coissue_enabled() ? PCO_PERF_COISSUE : 0) |
+          (pco_delay_wdf_enabled() ? PCO_PERF_DELAY_WDF : 0) |
+          (pco_dual_drc_enabled() ? PCO_PERF_DUAL_DRC : 0);
+}
+
+void pco_freeze_perf_options(pco_ctx *ctx)
+{
+   ctx->perf_options = pco_get_perf_options();
+   ctx->perf_frozen = true;
+}
+
+uint32_t pco_ctx_perf_options(const pco_ctx *ctx)
+{
+   return ctx && ctx->perf_frozen ? ctx->perf_options : pco_get_perf_options();
+}
+
+bool pco_disk_cache_allowed(void)
+{
+   pco_debug_init();
+   return !pco_debug && !pco_debug_print && !*pco_skip_passes;
 }

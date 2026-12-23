@@ -46,6 +46,10 @@ typedef struct _pco_ctx {
    /** Device-specific SPIR-V to NIR options. */
    struct spirv_to_nir_options spirv_options;
 
+   /* Optional immutable options snapshot for persistent shader caches. */
+   uint32_t perf_options;
+   bool perf_frozen;
+
    /** USC library. */
    const nir_shader *usclib;
 } pco_ctx;
@@ -102,6 +106,12 @@ extern const char *pco_skip_passes;
 extern bool pco_color;
 
 void pco_debug_init(void);
+
+enum pco_perf_option {
+   PCO_PERF_COISSUE = BITFIELD_BIT(0),
+   PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
+   PCO_PERF_DUAL_DRC = BITFIELD_BIT(2),
+};
 
 static inline bool pco_coissue_enabled(void)
 {

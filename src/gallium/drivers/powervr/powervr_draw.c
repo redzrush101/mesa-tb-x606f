@@ -2217,7 +2217,7 @@ powervr_classify(struct powervr_context *ctx, const struct pipe_draw_info *info,
    const bool wide = origin != DRAW_REPLAY && powervr_wide_mrt_replay_needed(ctx);
    struct powervr_draw_class cls = {
       .clip_halfz = ctx->rasterizer && ctx->rasterizer->base.clip_halfz,
-      .perf_options = pco_get_perf_options(),
+      .perf_options = pco_ctx_perf_options(ctx->screen->pco),
       .replay = wide && powervr_can_replay_wide_mrt(ctx, info),
       .reuse = origin == DRAW_DIRECT && !ctx->internal_draw && !wide &&
                ctx->fb->base.samples <= 1 && !info->has_user_indices &&

@@ -35,3 +35,24 @@ powervr_prepared_test = executable(
   ],
 )
 test('powervr_prepared', powervr_prepared_test, suite : ['powervr'])
+
+powervr_linked_cache = executable(
+  'powervr_linked_cache', 'powervr_linked_cache.c',
+  include_directories : powervr_test_inc,
+  link_with : powervr_test_libs,
+  dependencies : powervr_test_deps,
+  c_args : [no_override_init_args],
+  link_args : [ld_args_build_id,
+    '-Wl,--wrap=pvr_drm_info,--wrap=pvr_drm_runtime,--wrap=pvr_drm_vma_addr',
+    '-Wl,--wrap=pco_process_ir,--wrap=powervr_compile_artifact',
+    '-Wl,--wrap=powervr_disk_load,--wrap=powervr_install_artifact,--wrap=powervr_pool_upload_usc',
+    '-Wl,--wrap=disk_cache_put',
+  ],
+)
+test('powervr_linked_cache', powervr_linked_cache, suite : ['powervr'],
+     env : ['MESA_SHADER_CACHE_DISABLE=true'])
+if with_shader_cache and ld_args_build_id.length() > 0 and '-DHAVE_DL_ITERATE_PHDR' in pre_args
+  test('powervr_linked_cache_restart', prog_python,
+       args : [files('run-linked-cache.py'), powervr_linked_cache],
+       suite : ['powervr'])
+endif

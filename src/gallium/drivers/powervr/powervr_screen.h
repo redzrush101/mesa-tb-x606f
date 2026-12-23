@@ -20,6 +20,7 @@
 struct hash_table;
 struct powervr_batch;
 struct powervr_context;
+struct powervr_screen;
 struct powervr_dataset;
 struct pvr_drm;
 struct pvr_drm_bo;
@@ -101,6 +102,9 @@ enum powervr_pds_template_kind {
  */
 #define POWERVR_PDS_TEMPLATE_SHAPES 129
 
+bool powervr_screen_programs_init(struct powervr_screen *screen);
+void powervr_screen_programs_fini(struct powervr_screen *screen);
+
 struct powervr_screen {
    struct pipe_screen base;
 
@@ -147,7 +151,7 @@ struct powervr_screen {
    /* Compiled shader variant cache. */
    simple_mtx_t program_lock;
    struct hash_table *programs;
-
+   struct powervr_disk *disk;
 
    /* Shared USC programs, pinned while a batch can still execute them. */
    struct powervr_usc_cache usc_cache;

@@ -39,6 +39,7 @@
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
+#include "powervr_disk_cache.h"
 #include "powervr_public.h"
 #include "powervr_resource.h"
 #include "powervr_screen.h"
@@ -823,15 +824,53 @@ static bool
 powervr_variant_key_equal(const void *a, const void *b)
 {
    return memcmp(a, b, sizeof(struct powervr_variant_key)) == 0;
-}static uint32_t
+}
+
+static uint32_t
 powervr_variant_key_hash(const void *key)
 {
    return _mesa_hash_data(key, sizeof(struct powervr_variant_key));
 }
 
-static void
+bool
+powervr_screen_programs_init(struct powervr_screen *screen)
+{
+   struct pvr_drm *drm = screen->drm;
+   const struct pvr_device_info *dev_info = pvr_drm_info(drm);
+   const struct nir_shader_compiler_options *nir_opts;
+   simple_mtx_init(&screen->program_lock, mtx_plain);
+   screen->programs = _mesa_hash_table_create(NULL,
+                                             powervr_variant_key_hash,
+                                             powervr_variant_key_equal);
+
+   screen->pco = pco_ctx_create(dev_info, pvr_drm_runtime(drm), screen);
+   if (!screen->pco)
+      return false;
+
+   pco_freeze_perf_options(screen->pco);
+   pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
+                        sizeof(pco_usclib_0_nir));
+
+   nir_opts = pco_nir_options();
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
+      screen->nir_opts[stage] = *nir_opts;
+      screen->nir_opts[stage].lower_uniforms_to_ubo = true;
+      screen->nir_opts[stage].instance_id_includes_base_index = false;
+   }
+   screen->base.nir_options[MESA_SHADER_VERTEX] =
+      &screen->nir_opts[MESA_SHADER_VERTEX];
+   screen->base.nir_options[MESA_SHADER_FRAGMENT] =
+      &screen->nir_opts[MESA_SHADER_FRAGMENT];
+   screen->base.nir_options[MESA_SHADER_COMPUTE] =
+      &screen->nir_opts[MESA_SHADER_COMPUTE];
+
+   return true;
+}
+
+void
 powervr_screen_programs_fini(struct powervr_screen *screen)
 {
+   powervr_disk_fini(screen);
    for (unsigned kind = 0; kind < POWERVR_PDS_TEMPLATE_KINDS; kind++) {
       for (unsigned shape = 0; shape < POWERVR_PDS_TEMPLATE_SHAPES; shape++)
          ralloc_free(screen->pds_templates[kind][shape]);
@@ -841,8 +880,8 @@ powervr_screen_programs_fini(struct powervr_screen *screen)
       hash_table_foreach (screen->programs, entry) {
          struct powervr_variant *variant = entry->data;
 
-         free((void *)entry->key);
-         powervr_program_destroy(variant);
+         _mesa_hash_table_remove(screen->programs, entry);
+         powervr_variant_unref(NULL, variant);
       }
 
       _mesa_hash_table_destroy(screen->programs, NULL);
@@ -907,7 +946,6 @@ struct pipe_screen *
 powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
                       struct renderonly *ro)
 {
-   const struct nir_shader_compiler_options *nir_opts;
    const struct pvr_device_info *dev_info;
    struct powervr_screen *screen;
    struct pvr_drm *drm;
@@ -996,30 +1034,8 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    simple_mtx_init(&screen->writer_lock, mtx_plain);
    list_inithead(&screen->writers);
 
-   simple_mtx_init(&screen->program_lock, mtx_plain);
-   screen->programs = _mesa_hash_table_create(NULL,
-                                             powervr_variant_key_hash,
-                                             powervr_variant_key_equal);
-
-   screen->pco = pco_ctx_create(dev_info, pvr_drm_runtime(drm), screen);
-   if (!screen->pco)
+   if (!powervr_screen_programs_init(screen))
       goto err_pools;
-
-   pco_ctx_setup_usclib(screen->pco, pco_usclib_0_nir,
-                        sizeof(pco_usclib_0_nir));
-
-   nir_opts = pco_nir_options();
-   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
-      screen->nir_opts[stage] = *nir_opts;
-      screen->nir_opts[stage].lower_uniforms_to_ubo = true;
-      screen->nir_opts[stage].instance_id_includes_base_index = false;
-   }
-   screen->base.nir_options[MESA_SHADER_VERTEX] =
-      &screen->nir_opts[MESA_SHADER_VERTEX];
-   screen->base.nir_options[MESA_SHADER_FRAGMENT] =
-      &screen->nir_opts[MESA_SHADER_FRAGMENT];
-   screen->base.nir_options[MESA_SHADER_COMPUTE] =
-      &screen->nir_opts[MESA_SHADER_COMPUTE];
 
    screen->base.destroy = powervr_screen_destroy;
    screen->base.get_name = powervr_screen_get_name;
@@ -1038,6 +1054,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
    u_init_pipe_screen_caps(&screen->base, 1);
    powervr_init_caps(screen);
    powervr_init_shader_caps(&screen->base);
+   powervr_disk_init(screen);
 
    return &screen->base;
 

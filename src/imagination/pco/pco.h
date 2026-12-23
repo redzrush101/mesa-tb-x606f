@@ -97,15 +97,20 @@ void pco_lower_nir_with_tex_fixup_cb(pco_ctx *ctx, nir_shader *nir,
  * lowering callback, or true when no callback is used. */
 bool pco_lower_nir_with_abi(pco_ctx *ctx, nir_shader *nir, pco_data *data,
                             const struct pco_lower_nir_opts *opts);
-void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+/* Returns false if allocating linked transform-feedback metadata failed. */
+bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx);
 void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 
-/* Effective shader performance flags, packed for pipeline cache keys. */
+/* Effective shader performance flags, packed for pipeline cache keys.
+ * Persistent-cache users freeze the flags once, before compiling shaders. */
 uint32_t pco_get_perf_options(void);
+void pco_freeze_perf_options(pco_ctx *ctx);
+uint32_t pco_ctx_perf_options(const pco_ctx *ctx);
+bool pco_disk_cache_allowed(void);
 
 pco_data *pco_shader_data(pco_shader *shader);
 

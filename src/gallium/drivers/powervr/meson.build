@@ -5,6 +5,7 @@ libpowervr_files = files(
   'powervr_batch.c',
   'powervr_blit.c',
   'powervr_context.c',
+  'powervr_disk_cache.c',
   'powervr_draw.c',
   'powervr_fb.c',
   'powervr_fence.c',

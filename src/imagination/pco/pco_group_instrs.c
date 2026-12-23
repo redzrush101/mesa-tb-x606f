@@ -366,7 +366,7 @@ bool pco_group_instrs(pco_shader *shader)
    pco_builder b;
    pco_igrp *igrp = NULL;
    unsigned offset_bytes = 0;
-   const bool enable_coissue = pco_coissue_enabled();
+   const bool enable_coissue = pco_ctx_perf_options(shader->ctx) & PCO_PERF_COISSUE;
    unsigned wide_temps = 0;
    if (enable_coissue && shader->is_legalized && !shader->is_internal &&
        (shader->stage == MESA_SHADER_FRAGMENT ||

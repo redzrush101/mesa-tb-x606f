@@ -299,18 +299,21 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
 }
 
-static void gather_vs_xfb_data(nir_shader *nir, pco_vs_data *vs_data)
+static bool gather_vs_xfb_data(nir_shader *nir, pco_vs_data *vs_data)
 {
    if (nir->info.internal)
-      return;
+      return true;
 
    nir_gather_xfb_info_from_intrinsics(nir);
    if (!nir->xfb_info)
-      return;
+      return true;
 
    unsigned xfb_info_size = nir_xfb_info_size(nir->xfb_info->output_count);
    vs_data->xfb_info = rzalloc_size(NULL, xfb_info_size);
+   if (!vs_data->xfb_info)
+      return false;
    memcpy(vs_data->xfb_info, nir->xfb_info, xfb_info_size);
+   return true;
 }
 
 /**
@@ -322,7 +325,6 @@ static void gather_vs_xfb_data(nir_shader *nir, pco_vs_data *vs_data)
 static void gather_vs_data(nir_shader *nir, pco_data *data)
 {
    pco_vs_data *vs_data = &data->vs;
-   gather_vs_xfb_data(nir, vs_data);
 
    vs_data->clip_count = nir->info.clip_distance_array_size;
    vs_data->cull_count = nir->info.cull_distance_array_size;
@@ -427,19 +429,22 @@ static void gather_common_data(nir_shader *nir, pco_data *data)
  * \param[in] nir NIR shader.
  * \param[in,out] data Shader data.
  */
-static void gather_data(nir_shader *nir, pco_data *data)
+static bool gather_data(nir_shader *nir, pco_data *data)
 {
    gather_common_data(nir, data);
 
    switch (nir->info.stage) {
    case MESA_SHADER_FRAGMENT:
-      return gather_fs_data(nir, data);
+      gather_fs_data(nir, data);
+      return true;
 
    case MESA_SHADER_VERTEX:
-      return gather_vs_data(nir, data);
+      gather_vs_data(nir, data);
+      return gather_vs_xfb_data(nir, &data->vs);
 
    case MESA_SHADER_COMPUTE:
-      return gather_cs_data(nir, data);
+      gather_cs_data(nir, data);
+      return true;
 
    default:
       break;
@@ -1320,7 +1325,7 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
-void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+bool pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
 
@@ -1385,10 +1390,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
-   gather_data(nir, data);
+   if (!gather_data(nir, data))
+      return false;
 
    if (pco_should_print_nir(nir)) {
       puts("after pco_postprocess_nir:");
       nir_print_shader(nir, stdout);
    }
+   return true;
 }
