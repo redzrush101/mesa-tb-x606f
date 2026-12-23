@@ -52,6 +52,7 @@
 #include "powervr_shader.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
+#include "powervr_screen.h"
 #include "powervr_transfer.h"
 #include "powervr_vdm.h"
 #include "powervr_xfb.h"
@@ -3020,6 +3021,25 @@ test_import_recovery(const struct pvr_device_info *info)
       CHECK_EQ(powervr_layout_pitch(&res.layout, 0), 256);
 }
 
+static void
+test_layered_attachment_formats(void)
+{
+   const enum pipe_texture_target targets[] = {
+      PIPE_TEXTURE_2D, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE,
+      PIPE_TEXTURE_CUBE_ARRAY, PIPE_TEXTURE_3D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(targets); i++) {
+      CHECK(powervr_is_format_supported(NULL, PIPE_FORMAT_A8_UNORM, targets[i],
+                                        0, 0, PIPE_BIND_SAMPLER_VIEW));
+      CHECK(!powervr_is_format_supported(NULL, PIPE_FORMAT_A8_UNORM, targets[i],
+                                         0, 0, PIPE_BIND_RENDER_TARGET));
+      CHECK(powervr_is_format_supported(NULL, PIPE_FORMAT_R8G8B8A8_UNORM,
+                                        targets[i], 0, 0, PIPE_BIND_RENDER_TARGET));
+      CHECK(!powervr_is_format_supported(NULL, PIPE_FORMAT_R8G8B8A8_UNORM,
+                                         targets[i], 0, 0, PIPE_BIND_DEPTH_STENCIL));
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -3062,6 +3082,7 @@ int main(void)
    test_clear_upload_size();
    test_a8r8g8b8_format();
    test_native_rt_formats();
+   test_layered_attachment_formats();
    test_cdm_end();
    test_cdm_pds_data_units();
    test_cdm_fw_stream(&info);

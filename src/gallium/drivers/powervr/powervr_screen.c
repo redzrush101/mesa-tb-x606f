@@ -113,7 +113,7 @@ powervr_format_supported(enum pipe_format format)
    return powervr_format_is_renderable(format);
 }
 
-static bool
+bool
 powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
                             enum pipe_format format,
                             enum pipe_texture_target target,
@@ -218,16 +218,15 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
 
    if (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
                PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
-      /* Non-2D textures are sampling-only; the bind mask records what the
-       * resource could be used for, not what it is used for.
+      /* A cube face or array slice uses the same attachment format as a
+       * 2D surface. In particular don't advertise a blit into sampling-only
+       * formats: the state tracker relies on this check for CopyTexImage.
        */
-      if (target == PIPE_TEXTURE_2D) {
-         if (bind & PIPE_BIND_DEPTH_STENCIL) {
-            if (!(pvr_format->bind & PVR_BIND_DEPTH_STENCIL))
-               return false;
-         } else if (!powervr_format_supported(format)) {
+      if (bind & PIPE_BIND_DEPTH_STENCIL) {
+         if (!(pvr_format->bind & PVR_BIND_DEPTH_STENCIL))
             return false;
-         }
+      } else if (!powervr_format_supported(format)) {
+         return false;
       }
    }
 

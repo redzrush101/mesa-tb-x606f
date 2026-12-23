@@ -105,6 +105,13 @@ enum powervr_pds_template_kind {
  */
 #define POWERVR_PDS_TEMPLATE_SHAPES 129
 
+bool powervr_is_format_supported(struct pipe_screen *pscreen,
+                                 enum pipe_format format,
+                                 enum pipe_texture_target target,
+                                 unsigned sample_count,
+                                 unsigned storage_sample_count,
+                                 unsigned bind);
+
 bool powervr_screen_programs_init(struct powervr_screen *screen);
 void powervr_screen_programs_fini(struct powervr_screen *screen);
 
