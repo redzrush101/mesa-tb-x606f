@@ -110,7 +110,6 @@ void pco_debug_init(void);
 enum pco_perf_option {
    PCO_PERF_COISSUE = BITFIELD_BIT(0),
    PCO_PERF_DELAY_WDF = BITFIELD_BIT(1),
-   PCO_PERF_DUAL_DRC = BITFIELD_BIT(2),
 };
 
 static inline bool pco_coissue_enabled(void)
@@ -1862,9 +1861,6 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
-bool pco_dual_drc(pco_shader *shader);
-bool pco_dual_drc_shader(const pco_shader *shader);
-bool pco_dual_drc_sample_op(const pco_instr *smp);
 bool pco_delay_wdf(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
 
@@ -3234,14 +3230,6 @@ static inline bool pco_delay_wdf_enabled(void)
 {
    return debug_get_bool_option("PCO_DELAY_WDF", false) &&
           !pco_should_skip_pass("pco_delay_wdf");
-}
-
-static inline bool pco_dual_drc_enabled(void)
-{
-   /* The debug DMA override can mask coherent/volatile load qualifiers. */
-   return !PCO_DEBUG(NO_DMA_CACHE) &&
-          debug_get_bool_option("PCO_DUAL_DRC", false) &&
-          !pco_should_skip_pass("pco_dual_drc");
 }
 
 #define PCO_PASS(progress, shader, pass, ...)                 \

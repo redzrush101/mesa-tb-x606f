@@ -242,68 +242,6 @@ wdf_movable_wait(pco_instr *smp)
    return prev && prev->op == PCO_OP_BR_SKIP_NEXT ? NULL : wait;
 }
 
-bool pco_dual_drc_sample_op(const pco_instr *smp)
-{
-   return wdf_sample_op(smp) && smp->src[0].val == PCO_DRC_0 &&
-          pco_instr_get_lod_mode(smp) == PCO_LOD_MODE_NORMAL &&
-          pco_ref_get_chans(smp->src[2]) == 2;
-}
-
-/* A four-channel MUL+ADD tap and its next UV setup fit in this window. */
-#define DUAL_DRC_MAX_ALU 12
-
-static pco_instr *
-dual_drc_find_second(pco_instr *first, pco_instr *wait0,
-                     pco_instr *late[DUAL_DRC_MAX_ALU], unsigned *nlate)
-{
-   pco_instr *next = wdf_next_local(wait0);
-   for (unsigned n = 0; next && n < DUAL_DRC_MAX_ALU && wdf_scalar_alu(next); ++n) {
-      /* Stable-partition the window: keep independent setup before SMP1,
-       * and sink ALU needing WDF0 (e.g. the weighted sum) past SMP1. An
-       * early instruction must not cross a late instruction with a RAW,
-       * WAR, or WAW dependency.
-       */
-      bool early = regs_independent(first, next);
-      for (unsigned i = 0; early && i < *nlate; ++i)
-         early = regs_independent(late[i], next);
-      if (!early)
-         late[(*nlate)++] = next;
-      next = wdf_next_local(next);
-   }
-
-   if (!next || !pco_dual_drc_sample_op(next) || !wdf_sample_regs(next) ||
-       !regs_independent(first, next))
-      return NULL;
-
-   /* SMP1 cannot be hoisted over any late ALU that supplies its inputs
-    * (including dependent UV math) or touches its result. */
-   for (unsigned i = 0; i < *nlate; ++i)
-      if (!regs_independent(next, late[i]))
-         return NULL;
-
-   return next;
-}
-
-static bool
-dual_drc_counter_available(pco_func *func)
-{
-   /* The original schedule drains each DRC0 issue. Only use DRC1 if it
-    * belongs exclusively to this pass, including across block entries. */
-   pco_foreach_instr_in_func (instr, func) {
-      pco_foreach_instr_src (src, instr) {
-         if (pco_ref_is_drc(*src) && src->val != PCO_DRC_0)
-            return false;
-      }
-   }
-   return true;
-}
-
-bool pco_dual_drc_shader(const pco_shader *shader)
-{
-   return wdf_ge8320_fs(shader) &&
-          (pco_ctx_perf_options(shader->ctx) & PCO_PERF_DUAL_DRC);
-}
-
 static void
 move_after(pco_instr *instr, pco_instr *after)
 {
@@ -312,59 +250,33 @@ move_after(pco_instr *instr, pco_instr *after)
 }
 
 /* Run after RA and pco_end so the physical footprints and final issue are
- * known. A pair first partitions the setup/consumer window, then uses the
- * same four-issue wait placement as a singleton. Insert in reverse order
- * so WDF0 precedes WDF1 when they have the same insertion point.
+ * known.
  */
 static bool
-schedule_sample_waits(pco_shader *shader, bool pair)
+schedule_sample_waits(pco_shader *shader)
 {
    bool progress = false;
    pco_foreach_func_in_shader (func, shader) {
-      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT ||
-          (pair && !dual_drc_counter_available(func)))
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT)
          continue;
 
       pco_foreach_block_in_func (block, func) {
          for (pco_instr *first = pco_first_instr(block); first;
               first = wdf_next_local(first)) {
-            if (!(pair ? pco_dual_drc_sample_op(first) : wdf_sample_op(first)) ||
-                !wdf_sample_regs(first))
+            if (!wdf_sample_op(first) || !wdf_sample_regs(first))
                continue;
 
             pco_instr *wait = wdf_movable_wait(first);
             if (!wait)
                continue;
 
-            pco_instr *samples[2] = { first };
-            pco_instr *waits[2] = { wait };
-            pco_instr *after[2] = { wait };
-            if (pair) {
-               pco_instr *late[DUAL_DRC_MAX_ALU];
-               unsigned nlate = 0;
-               pco_instr *second = dual_drc_find_second(first, wait, late, &nlate);
-               pco_instr *wait1 = second ? wdf_matching_wait(second) : NULL;
-               if (!wait1)
-                  continue;
-
-               pco_instr *at = wait1;
-               for (unsigned i = 0; i < nlate; ++i) {
-                  move_after(late[i], at);
-                  at = late[i];
-               }
-               second->src[0] = wait1->src[0] = pco_ref_drc(PCO_DRC_1);
-               samples[1] = first = second;
-               waits[1] = wait1;
-               after[0] = after[1] = second;
-            }
-
-            unsigned count = pair ? 2 : 1;
-            wdf_find_positions(waits[count - 1], samples, after, count);
-            while (count--) {
-               if (after[count] != waits[count]) {
-                  move_after(waits[count], after[count]);
-                  progress = true;
-               }
+            pco_instr *samples[1] = { first };
+            pco_instr *waits[1] = { wait };
+            pco_instr *after[1] = { wait };
+            wdf_find_positions(waits[0], samples, after, 1);
+            if (after[0] != waits[0]) {
+               move_after(waits[0], after[0]);
+               progress = true;
             }
          }
       }
@@ -372,15 +284,9 @@ schedule_sample_waits(pco_shader *shader, bool pair)
    return progress;
 }
 
-bool pco_dual_drc(pco_shader *shader)
-{
-   return shader->is_legalized && pco_dual_drc_shader(shader) &&
-          schedule_sample_waits(shader, true);
-}
-
 bool pco_delay_wdf(pco_shader *shader)
 {
    return (pco_ctx_perf_options(shader->ctx) & PCO_PERF_DELAY_WDF) &&
           shader->is_legalized && wdf_ge8320_fs(shader) &&
-          schedule_sample_waits(shader, false);
+          schedule_sample_waits(shader);
 }

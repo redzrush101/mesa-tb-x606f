@@ -61,7 +61,6 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    /* The optional scheduling passes also honor PCO_PASS's skip predicate
     * when called directly, and use it in the pipeline cache options.
     */
-   PCO_PASS(_, shader, pco_dual_drc);
    PCO_PASS(_, shader, pco_delay_wdf);
    PCO_PASS(_, shader, pco_group_instrs);
 

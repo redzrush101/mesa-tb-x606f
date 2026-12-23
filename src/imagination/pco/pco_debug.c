@@ -105,8 +105,7 @@ uint32_t pco_get_perf_options(void)
 {
    pco_debug_init();
    return (pco_coissue_enabled() ? PCO_PERF_COISSUE : 0) |
-          (pco_delay_wdf_enabled() ? PCO_PERF_DELAY_WDF : 0) |
-          (pco_dual_drc_enabled() ? PCO_PERF_DUAL_DRC : 0);
+          (pco_delay_wdf_enabled() ? PCO_PERF_DELAY_WDF : 0);
 }
 
 void pco_freeze_perf_options(pco_ctx *ctx)
