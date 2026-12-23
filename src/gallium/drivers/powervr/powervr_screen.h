@@ -27,36 +27,28 @@ struct renderonly;
  * will be pointed at, so a dataset of identical dimensions is interchangeable.
  */
 
-/* Canonical EOT (end-of-tile) USC uploads. The program is a pure function of
- * the two immediate PBE state words, so identical programs are shared across
- * batches until the slot is evicted.
+/* Canonical USC programs shared by batches: the background clear/load
+ * programs and the end-of-tile (EOT) programs. Each family keeps its own key
+ * space, but they share one clock, one LRU and one pin accounting, so the
+ * policy lives in a single implementation.
+ *
+ * A BG clear key sets bit 63; a BG load key leaves it clear and encodes the
+ * source format, multisample variant and output dwords. An EOT key is the
+ * exact ordered pair of PBE state words for one emit. The space tag is
+ * compared with the key, so equal numeric keys in different families never
+ * alias.
  */
-#define POWERVR_EOT_CACHE_SLOTS 16
+#define POWERVR_USC_CACHE_SLOTS 32
 
-struct powervr_eot_cache_entry {
-   uint64_t key;
-   struct powervr_pool_alloc code;
-   uint32_t temps;
-   unsigned pins;
-   uint64_t last_used;
-   bool valid;
+enum powervr_usc_cache_space {
+   POWERVR_USC_CACHE_BG,
+   POWERVR_USC_CACHE_EOT,
+   POWERVR_USC_CACHE_SPACES,
 };
 
-struct powervr_eot_cache {
-   simple_mtx_t lock;
-   bool enabled;
-   uint64_t clock;
-   struct powervr_eot_cache_entry entries[POWERVR_EOT_CACHE_SLOTS];
-};
-
-/* Canonical background clear/load USC uploads. The program is a pure function
- * of the operation, the source format and the output dwords, so warmed
- * targets stop recompiling it on every submit.
- */
-#define POWERVR_BG_CACHE_SLOTS 16
-
-struct powervr_bg_cache_entry {
+struct powervr_usc_cache_entry {
    uint64_t key;
+   enum powervr_usc_cache_space space;
    struct powervr_pool_alloc code;
    uint32_t temps;
    uint32_t shareds;
@@ -67,11 +59,12 @@ struct powervr_bg_cache_entry {
    bool valid;
 };
 
-struct powervr_bg_cache {
+struct powervr_usc_cache {
    simple_mtx_t lock;
-   bool enabled;
+   /* The POWERVR_BG_CACHE / POWERVR_EOT_CACHE diagnostic switches. */
+   bool enabled[POWERVR_USC_CACHE_SPACES];
    uint64_t clock;
-   struct powervr_bg_cache_entry entries[POWERVR_BG_CACHE_SLOTS];
+   struct powervr_usc_cache_entry entries[POWERVR_USC_CACHE_SLOTS];
 };
 
 struct powervr_screen {
@@ -107,11 +100,8 @@ struct powervr_screen {
    struct hash_table *programs;
 
 
-   /* Shared EOT USC programs, pinned while a batch can still execute them. */
-   struct powervr_eot_cache eot_cache;
-
-   /* Shared background clear/load USC programs, pinned the same way. */
-   struct powervr_bg_cache bg_cache;
+   /* Shared USC programs, pinned while a batch can still execute them. */
+   struct powervr_usc_cache usc_cache;
 
    /* Submission timeline. One sync object carries every render submit as a
     * monotonic point, so consecutive submissions chain on the GPU instead of

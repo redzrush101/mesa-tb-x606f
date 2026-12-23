@@ -18,6 +18,7 @@
 #include "winsys/pvr_drm.h"
 
 #include "powervr_pool.h"
+#include "powervr_screen.h"
 
 struct powervr_context;
 struct powervr_dataset;
@@ -108,14 +109,10 @@ struct powervr_batch {
 
    uint32_t max_shared_regs;
 
-   /* EOT cache slots referenced by this batch's pixel-event PDS, pinned
-    * until the batch completes.
+   /* USC cache slots referenced by this batch, pinned until the batch
+    * completes. One bit per slot of the shared cache.
     */
-   uint32_t eot_cache_slots;
-   /* Background USC cache slots referenced by this batch, pinned until the
-    * batch completes.
-    */
-   uint32_t bg_cache_slots;
+   uint32_t usc_cache_slots;
 
    /* Visibility counter slot used by this batch, UINT32_MAX when no
     * occlusion query is active. The slot is owned by vis_query until the
@@ -219,10 +216,16 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                   uint32_t code_size,
                                   struct powervr_pds_raw *raw_out);
 
-void powervr_eot_cache_init(struct powervr_screen *screen);
-void powervr_eot_cache_fini(struct powervr_screen *screen);
+void powervr_usc_cache_init(struct powervr_screen *screen);
+void powervr_usc_cache_fini(struct powervr_screen *screen);
 
-void powervr_bg_cache_init(struct powervr_screen *screen);
-void powervr_bg_cache_fini(struct powervr_screen *screen);
+/* Cache policy, exported for the host tests: find an exact (space, key) entry
+ * and choose an eviction victim. Both return POWERVR_USC_CACHE_SLOTS when the
+ * lookup misses or every slot is pinned.
+ */
+unsigned powervr_usc_cache_find(const struct powervr_usc_cache *cache,
+                                enum powervr_usc_cache_space space,
+                                uint64_t key);
+unsigned powervr_usc_cache_victim(const struct powervr_usc_cache *cache);
 
 #endif /* POWERVR_BATCH_H */
