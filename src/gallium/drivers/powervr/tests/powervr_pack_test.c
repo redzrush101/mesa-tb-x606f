@@ -1706,17 +1706,18 @@ test_blit_zs(void)
       PIPE_FORMAT_Z16_UNORM,
    };
    const unsigned masks[] = { PIPE_MASK_Z, PIPE_MASK_S, PIPE_MASK_ZS };
-   uint8_t src[4096], dst[4096], expect[4096];
+   static uint8_t src[96 * 64 * 8 * 4], dst[4096 * 16], expect[sizeof(dst)];
 
    for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
       const unsigned bs = util_format_get_blocksize(formats[f]);
       const unsigned stencil = f ? 4 : 3;
       for (unsigned samples = 1; samples <= 4; samples *= 2) {
          const bool mip = samples == 1;
+         const int width = mip ? 3 : 67, height = mip ? 3 : 35;
          struct powervr_resource s = { .base = {
             .target = mip ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
-            .format = formats[f], .width0 = mip ? 6 : 3,
-            .height0 = mip ? 6 : 3, .depth0 = 1, .array_size = mip ? 2 : 1,
+            .format = formats[f], .width0 = mip ? 6 : width,
+            .height0 = mip ? 6 : height, .depth0 = 1, .array_size = mip ? 2 : 1,
             .last_level = mip,
          } };
          struct powervr_resource d = { .base = s.base };
@@ -1724,18 +1725,28 @@ test_blit_zs(void)
                  s.base.height0, 1, s.base.array_size, mip, mip, 64, samples));
          CHECK(powervr_layout_init(&d.layout, formats[f], d.base.width0,
                  d.base.height0, 1, d.base.array_size, mip, mip, 64, 1));
+         if (!mip) {
+            CHECK(powervr_layout_set_linear_2d_pitch(&s.layout, 96 * bs, 64));
+            CHECK(powervr_layout_set_linear_2d_pitch(&d.layout, 96 * bs, 64));
+         }
          CHECK(s.layout.total_size <= sizeof(src) && d.layout.total_size <= sizeof(dst));
+         const int dst_width = mip ? 2 : width;
          struct pipe_blit_info info = {
-            .src = { &s.base, mip, {3, 3, mip, -3, -3, 1}, formats[f] },
-            .dst = { &d.base, mip, {0, 0, mip, mip ? 2 : 3, 3, 1}, formats[f] },
-            .scissor_enable = true, .scissor = {1, 1, 4, 4},
+            .src = { &s.base, mip, {width, height, mip, -width, -height, 1}, formats[f] },
+            .dst = { &d.base, mip, {0, 0, mip, dst_width, height, 1}, formats[f] },
+            .scissor_enable = true, .scissor = {1, 1, width + 1, height + 1},
          };
-         memset(src, 0, sizeof(src));
-         for (unsigned y = 0; y < 3; y++) {
-            for (unsigned x = 0; x < 3; x++) {
-               const uint64_t in = powervr_layout_element_offset(&s.layout,
-                                         mip, mip, 0, x, y) * samples;
-               memset(src + in, 1 + x + 3 * y, bs);
+         /* Distinct bytes for sample zero and all other samples/padding.
+          * In ZLS storage pixel (x,y) starts at (x,2y) for 2x and
+          * (2x,2y) for 4x, including across padded tile boundaries.
+          */
+         memset(src, 0xd7, sizeof(src));
+         for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+               const uint64_t in = mip ? powervr_layout_element_offset(&s.layout,
+                                           1, 1, 0, x, y)
+                                       : (2 * y * 96 + x) * (samples / 2) * bs;
+               memset(src + in, 1 + (x + width * y) % 191, bs);
             }
          }
          for (unsigned m = 0; m < ARRAY_SIZE(masks); m++) {
@@ -1746,13 +1757,15 @@ test_blit_zs(void)
                CHECK(!powervr_blit_cpu_copy(&info, dst, src));
                continue;
             }
-            for (unsigned y = 1; y < 3; y++) {
-               for (unsigned x = 1; x < (mip ? 2 : 3); x++) {
+            for (int y = 1; y < height; y++) {
+               for (int x = 1; x < dst_width; x++) {
                   const uint64_t out = powervr_layout_element_offset(&d.layout,
                                             mip, mip, 0, x, y);
+                  const int sx = width - 1 - ((2 * x + 1) * width / (2 * dst_width));
+                  const uint8_t value = 1 + (sx + width * (height - 1 - y)) % 191;
                   for (unsigned b = 0; b < bs; b++) {
                      if (m == 2 || (m == 0 && b < stencil) || (m == 1 && b == stencil))
-                        expect[out + b] = 1 + (2 - x - mip) + 3 * (2 - y);
+                        expect[out + b] = value;
                   }
                }
             }
