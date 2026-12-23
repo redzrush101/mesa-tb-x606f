@@ -219,6 +219,32 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
 void powervr_usc_cache_init(struct powervr_screen *screen);
 void powervr_usc_cache_fini(struct powervr_screen *screen);
 
+/* Immutable PDS templates shared by the whole screen; see powervr_screen.h
+ * for the cache shape.
+ */
+void
+powervr_pds_template_cache_init(struct powervr_pds_template_cache *cache);
+void
+powervr_pds_template_cache_fini(struct powervr_pds_template_cache *cache);
+
+/* Return the shared template for a shape, building it outside the lock and
+ * rechecking before publishing on a miss.
+ */
+pdsc_program *
+powervr_pds_template_get(struct powervr_pds_template_cache *cache,
+                         enum powervr_pds_template_kind kind,
+                         unsigned shape);
+
+/* Upload a copy of a template's linked data/code into the batch's PDS pool.
+ * The returned program is the immutable template to patch the copy with.
+ */
+bool powervr_batch_pds_template(struct powervr_batch *batch,
+                                enum powervr_pds_template_kind kind,
+                                unsigned shape,
+                                uint32_t code_offset,
+                                struct powervr_pds_upload *upload_out,
+                                pdsc_program **program_out);
+
 /* Cache policy, exported for the host tests: find an exact (space, key) entry
  * and choose an eviction victim. Both return POWERVR_USC_CACHE_SLOTS when the
  * lookup misses or every slot is pinned.

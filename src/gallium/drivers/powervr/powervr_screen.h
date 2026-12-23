@@ -67,6 +67,29 @@ struct powervr_usc_cache {
    struct powervr_usc_cache_entry entries[POWERVR_USC_CACHE_SLOTS];
 };
 
+/* Immutable PDS templates. Each shape is compiled once and shared read-only:
+ * a patch always targets a fresh per-batch upload, never the template.
+ */
+enum powervr_pds_template_kind {
+   POWERVR_PDS_TEMPLATE_KICK,
+   POWERVR_PDS_TEMPLATE_PIXEL_EVENT,
+   POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM,
+   POWERVR_PDS_TEMPLATE_DESCRIPTOR,
+   POWERVR_PDS_TEMPLATE_COEFF,
+   POWERVR_PDS_TEMPLATE_KINDS,
+};
+
+/* Coefficient programs are keyed by iteration count; the driver's array is
+ * bounded by PVR_MAXIMUM_ITERATIONS (128).
+ */
+#define POWERVR_PDS_TEMPLATE_SHAPES 129
+
+struct powervr_pds_template_cache {
+   simple_mtx_t lock;
+   pdsc_program *
+      programs[POWERVR_PDS_TEMPLATE_KINDS][POWERVR_PDS_TEMPLATE_SHAPES];
+};
+
 struct powervr_screen {
    struct pipe_screen base;
 
@@ -102,6 +125,9 @@ struct powervr_screen {
 
    /* Shared USC programs, pinned while a batch can still execute them. */
    struct powervr_usc_cache usc_cache;
+
+   /* Immutable PDS program templates, shared read-only across batches. */
+   struct powervr_pds_template_cache pds_templates;
 
    /* Submission timeline. One sync object carries every render submit as a
     * monotonic point, so consecutive submissions chain on the GPU instead of

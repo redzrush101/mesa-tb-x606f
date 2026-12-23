@@ -463,6 +463,103 @@ bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
    return true;
 }
 
+static pdsc_program *
+powervr_pds_template_build(enum powervr_pds_template_kind kind, unsigned shape)
+{
+   switch (kind) {
+   case POWERVR_PDS_TEMPLATE_KICK:
+      return pdsc_precomp_kick_usc_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_PIXEL_EVENT:
+      return pdsc_precomp_pixel_event_eor_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM:
+      return pdsc_precomp_texture_uniform_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_DESCRIPTOR:
+      return pdsc_precomp_descriptor_variant(NULL, 0);
+   case POWERVR_PDS_TEMPLATE_COEFF:
+      return pdsc_coeff_loading(NULL, 0, shape);
+   case POWERVR_PDS_TEMPLATE_KINDS:
+      break;
+   }
+
+   UNREACHABLE("invalid PDS template kind");
+}
+
+pdsc_program *
+powervr_pds_template_get(struct powervr_pds_template_cache *cache,
+                         enum powervr_pds_template_kind kind,
+                         unsigned shape)
+{
+   pdsc_program *program, *candidate;
+
+   if (kind >= POWERVR_PDS_TEMPLATE_KINDS ||
+       shape >= POWERVR_PDS_TEMPLATE_SHAPES)
+      return NULL;
+
+   simple_mtx_lock(&cache->lock);
+   program = cache->programs[kind][shape];
+   simple_mtx_unlock(&cache->lock);
+
+   if (program)
+      return program;
+
+   /* Compile outside the lock; another context may publish meanwhile. */
+   candidate = powervr_pds_template_build(kind, shape);
+   if (!candidate)
+      return NULL;
+
+   simple_mtx_lock(&cache->lock);
+   if (cache->programs[kind][shape]) {
+      ralloc_free(candidate);
+      candidate = cache->programs[kind][shape];
+   } else {
+      cache->programs[kind][shape] = candidate;
+   }
+   simple_mtx_unlock(&cache->lock);
+
+   return candidate;
+}
+
+bool
+powervr_batch_pds_template(struct powervr_batch *batch,
+                           enum powervr_pds_template_kind kind,
+                           unsigned shape,
+                           uint32_t code_offset,
+                           struct powervr_pds_upload *upload_out,
+                           pdsc_program **program_out)
+{
+   pdsc_program *p =
+      powervr_pds_template_get(&batch->ctx->screen->pds_templates,
+                               kind, shape);
+
+   if (!p ||
+       !powervr_batch_pds_upload(batch, p, code_offset,
+                                 pdsc_program_data(p),
+                                 pdsc_program_data_size(p),
+                                 upload_out))
+      return false;
+
+   *program_out = p;
+   return true;
+}
+
+void
+powervr_pds_template_cache_init(struct powervr_pds_template_cache *cache)
+{
+   simple_mtx_init(&cache->lock, mtx_plain);
+   memset(cache->programs, 0, sizeof(cache->programs));
+}
+
+void
+powervr_pds_template_cache_fini(struct powervr_pds_template_cache *cache)
+{
+   for (unsigned kind = 0; kind < POWERVR_PDS_TEMPLATE_KINDS; kind++) {
+      for (unsigned shape = 0; shape < POWERVR_PDS_TEMPLATE_SHAPES; shape++)
+         ralloc_free(cache->programs[kind][shape]);
+   }
+
+   simple_mtx_destroy(&cache->lock);
+}
+
 struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
 {
    struct powervr_batch *batch;
@@ -703,6 +800,86 @@ uint32_t powervr_clear_color_dwords(enum pipe_format format)
                1);
 }
 
+/* Common tail of the background clear and load setup: upload the kick and
+ * texture-uniform programs, patch their dynamic arguments and pack the three
+ * BGRND state words. Only the USC program, the constants record and the
+ * shared-register minimum differ between the two.
+ */
+static bool
+powervr_batch_setup_bg(struct powervr_batch *batch,
+                       struct powervr_usc_info *bg,
+                       uint32_t entry_offset,
+                       uint32_t constants_addr,
+                       uint32_t constants_count,
+                       uint32_t min_shareds,
+                       bool msaa,
+                       uint64_t bgnd_words[3],
+                       struct powervr_pds_upload *kick_out,
+                       struct powervr_pds_upload *tex_out,
+                       uint32_t *shareds_out,
+                       uint32_t *temps_out)
+{
+   struct powervr_pds_upload kick, tex;
+   pdsc_program *p;
+
+   if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_KICK, 0, 32,
+                                   &kick, &p))
+      return false;
+
+   struct pdsc_doutu_src0 doutu = {
+      .exe_off = bg->code.dev_addr.addr + entry_offset,
+      .temps = bg->temps,
+      .sample_rate = msaa ? PDSC_DOUTU_SAMPLE_RATE_FULL
+                          : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+      .dual_phase = bg->dual_phase,
+   };
+   pdsc_patch_kick_usc(p, &doutu, kick.map);
+
+   if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_TEXTURE_UNIFORM,
+                                   0, 0, &tex, &p))
+      return false;
+
+   struct pdsc_texture_uniform_arguments args = {
+      .buffer_addr = constants_addr,
+      .buffer_start = 0,
+      .buffer_count = constants_count,
+   };
+   pdsc_patch_texture_uniform(p, &args, tex.map);
+
+   POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
+      value.shader_addr = PVR_DEV_ADDR(kick.data_offset);
+      value.texunicode_addr = PVR_DEV_ADDR(tex.code_offset);
+   }
+
+   POWERVR_PACK (&bgnd_words[1], CR_PDS_BGRND1_BASE, value) {
+      value.texturedata_addr = PVR_DEV_ADDR(tex.data_offset);
+   }
+
+   /* The clear program reads one dword from common register 0, but PCO does
+    * not account for the preamble load in common.shareds.
+    */
+   const uint32_t shareds = MAX2(bg->shareds, min_shareds);
+
+   POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
+      value.usc_sharedsize =
+         DIV_ROUND_UP(shareds,
+                      ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
+      value.pds_texturestatesize = DIV_ROUND_UP(
+         tex.data_size,
+         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
+      value.pds_tempsize = DIV_ROUND_UP(
+         MAX2(bg->temps, 1),
+         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
+   }
+
+   *kick_out = kick;
+   *tex_out = tex;
+   *shareds_out = shareds;
+   *temps_out = bg->temps;
+
+   return true;
+}
+
 static bool
 powervr_batch_setup_clear(struct powervr_batch *batch,
                           uint64_t bgnd_words[3],
@@ -713,7 +890,6 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
 {
    struct powervr_screen *screen = batch->ctx->screen;
    struct powervr_pool_alloc color_alloc;
-   struct powervr_pds_upload kick, tex;
    struct powervr_usc_info bg;
    uint32_t *color;
    void *map;
@@ -750,84 +926,10 @@ powervr_batch_setup_clear(struct powervr_batch *batch,
          return false;
    }
 
-   /* Patch the kick program to run the clear USC. */
-   {
-      pdsc_program *p = pdsc_precomp_kick_usc_variant(NULL, 0);
-
-      if (!powervr_batch_pds_upload(batch, p, 32,
-                                    pdsc_program_data(p),
-                                    pdsc_program_data_size(p),
-                                    &kick)) {
-         ralloc_free(p);
-         return false;
-      }
-
-      struct pdsc_doutu_src0 doutu = {
-         .exe_off = bg.code.dev_addr.addr,
-         .temps = bg.temps,
-         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
-         .dual_phase = bg.dual_phase,
-      };
-      pdsc_patch_kick_usc(p, &doutu, kick.map);
-      ralloc_free(p);
-   }
-
-   /* Patch the texture uniform program to load the packed color. */
-   {
-      pdsc_program *p = pdsc_precomp_texture_uniform_variant(NULL, 0);
-
-      if (!powervr_batch_pds_upload(batch, p, 0,
-                                    pdsc_program_data(p),
-                                    pdsc_program_data_size(p),
-                                    &tex)) {
-         ralloc_free(p);
-         return false;
-      }
-
-      struct pdsc_texture_uniform_arguments args = {
-         .buffer_addr = color_alloc.dev_addr.addr,
-         .buffer_start = 0,
-         /* The clear program loads one dword (the packed colour) from
-          * common register 0.
-          */
-         .buffer_count = clear_dwords,
-      };
-      pdsc_patch_texture_uniform(p, &args, tex.map);
-      ralloc_free(p);
-   }
-
-   POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
-      value.shader_addr = PVR_DEV_ADDR(kick.data_offset);
-      value.texunicode_addr = PVR_DEV_ADDR(tex.code_offset);
-   }
-
-   POWERVR_PACK (&bgnd_words[1], CR_PDS_BGRND1_BASE, value) {
-      value.texturedata_addr = PVR_DEV_ADDR(tex.data_offset);
-   }
-
-   /* The clear program reads one dword from common register 0, but PCO does
-    * not account for the preamble load in common.shareds.
-    */
-   const uint32_t clear_shareds = MAX2(bg.shareds, clear_dwords);
-
-   POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
-      value.usc_sharedsize =
-         DIV_ROUND_UP(clear_shareds,
-                      ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
-      value.pds_texturestatesize = DIV_ROUND_UP(
-         tex.data_size,
-         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
-      value.pds_tempsize = DIV_ROUND_UP(
-         MAX2(bg.temps, 1),
-         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
-   }
-
-   *kick_out = kick;
-   *tex_out = tex;
-   *shareds_out = clear_shareds;
-   *temps_out = bg.temps;
-
-   return true;
+   return powervr_batch_setup_bg(batch, &bg, 0, color_alloc.dev_addr.addr,
+                                 clear_dwords, clear_dwords, false,
+                                 bgnd_words, kick_out, tex_out,
+                                 shareds_out, temps_out);
 }
 
 static bool
@@ -846,7 +948,6 @@ powervr_batch_setup_load(struct powervr_batch *batch,
    struct powervr_sampler_state sampler = { 0 };
    struct powervr_pool_alloc const_alloc;
    struct powervr_usc_info bg;
-   struct powervr_pds_upload kick, tex;
    const struct powervr_attachment *att = NULL;
    struct pipe_resource *texture = NULL;
    uint32_t *constants;
@@ -973,79 +1074,10 @@ powervr_batch_setup_load(struct powervr_batch *batch,
          return false;
    }
 
-   /* Kick program: run the load USC. */
-   {
-      pdsc_program *p = pdsc_precomp_kick_usc_variant(NULL, 0);
-
-      if (!powervr_batch_pds_upload(batch, p, 32,
-                                    pdsc_program_data(p),
-                                    pdsc_program_data_size(p),
-                                    &kick)) {
-         ralloc_free(p);
-         return false;
-      }
-
-      struct pdsc_doutu_src0 doutu = {
-         .exe_off = bg.code.dev_addr.addr + bg.entry_offset,
-         .temps = bg.temps,
-         .sample_rate = msaa ? PDSC_DOUTU_SAMPLE_RATE_FULL
-                             : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
-         .dual_phase = bg.dual_phase,
-      };
-      pdsc_patch_kick_usc(p, &doutu, kick.map);
-      ralloc_free(p);
-   }
-
-   /* Texture uniform program: copy the image and sampler records into the
-    * USC common registers.
-    */
-   {
-      pdsc_program *p = pdsc_precomp_texture_uniform_variant(NULL, 0);
-
-      if (!powervr_batch_pds_upload(batch, p, 0,
-                                    pdsc_program_data(p),
-                                    pdsc_program_data_size(p),
-                                    &tex)) {
-         ralloc_free(p);
-         return false;
-      }
-
-      struct pdsc_texture_uniform_arguments args = {
-         .buffer_addr = const_alloc.dev_addr.addr,
-         .buffer_start = 0,
-         .buffer_count = 28,
-      };
-      pdsc_patch_texture_uniform(p, &args, tex.map);
-      ralloc_free(p);
-   }
-
-   POWERVR_PACK (&bgnd_words[0], CR_PDS_BGRND0_BASE, value) {
-      value.shader_addr = PVR_DEV_ADDR(kick.data_offset);
-      value.texunicode_addr = PVR_DEV_ADDR(tex.code_offset);
-   }
-
-   POWERVR_PACK (&bgnd_words[1], CR_PDS_BGRND1_BASE, value) {
-      value.texturedata_addr = PVR_DEV_ADDR(tex.data_offset);
-   }
-
-   POWERVR_PACK (&bgnd_words[2], CR_PDS_BGRND3_SIZEINFO, value) {
-      value.usc_sharedsize =
-         DIV_ROUND_UP(MAX2(bg.shareds, 28),
-                      ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
-      value.pds_texturestatesize = DIV_ROUND_UP(
-         tex.data_size,
-         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE);
-      value.pds_tempsize = DIV_ROUND_UP(
-         MAX2(bg.temps, 1),
-         ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
-   }
-
-   *kick_out = kick;
-   *tex_out = tex;
-   *shareds_out = MAX2(bg.shareds, 28);
-   *temps_out = bg.temps;
-
-   return true;
+   return powervr_batch_setup_bg(batch, &bg, bg.entry_offset,
+                                 const_alloc.dev_addr.addr, 28, 28, msaa,
+                                 bgnd_words, kick_out, tex_out,
+                                 shareds_out, temps_out);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1334,16 +1366,9 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
          return false;
    }
 
-   p = pdsc_precomp_pixel_event_eor_variant(NULL, 0);
-   if (!powervr_batch_pds_upload(batch,
-                                p,
-                                0,
-                                pdsc_program_data(p),
-                                pdsc_program_data_size(p),
-                                &upl)) {
-      ralloc_free(p);
+   if (!powervr_batch_pds_template(batch, POWERVR_PDS_TEMPLATE_PIXEL_EVENT, 0,
+                                   0, &upl, &p))
       return false;
-   }
 
    pdsc_patch_pixel_event(p,
                           eot_code.temps,
@@ -1351,7 +1376,6 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
                           0,
                           NULL,
                           upl.map);
-   ralloc_free(p);
 
    *eot_pds_data_offset_out = upl.data_offset;
 

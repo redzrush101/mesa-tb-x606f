@@ -538,6 +538,7 @@ powervr_screen_destroy(struct pipe_screen *pscreen)
 
    powervr_screen_programs_fini(screen);
    powervr_usc_cache_fini(screen);
+   powervr_pds_template_cache_fini(&screen->pds_templates);
 
    powervr_pool_fini(&screen->general_pool);
    powervr_pool_fini(&screen->pds_pool);
@@ -624,6 +625,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
                      POWERVR_USC_POOL_SIZE, 64);
 
    powervr_usc_cache_init(screen);
+   powervr_pds_template_cache_init(&screen->pds_templates);
 
    simple_mtx_init(&screen->timeline_lock, mtx_plain);
    screen->async_chain_enabled =
@@ -682,6 +684,7 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
 err_pools:
    powervr_screen_programs_fini(screen);
    powervr_usc_cache_fini(screen);
+   powervr_pds_template_cache_fini(&screen->pds_templates);
 
    if (screen->timeline_handle)
       drmSyncobjDestroy(fd, screen->timeline_handle);
