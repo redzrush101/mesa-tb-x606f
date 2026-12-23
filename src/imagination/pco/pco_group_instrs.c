@@ -184,7 +184,7 @@ static void emit_igrp(pco_builder *b, pco_igrp *igrp, unsigned *offset_bytes)
    pco_builder_insert_igrp(b, igrp);
 }
 
-/* Only sources in the wide matcher may use read-only input banks. */
+/* Only sources may use read-only input banks. */
 static bool is_coissue_reg(pco_ref ref, unsigned num_temps, unsigned slot,
                            bool allow_banks)
 {
@@ -211,43 +211,49 @@ static bool is_coissue_reg(pco_ref ref, unsigned num_temps, unsigned slot,
 /* Both phases accept ABS on all inputs. NEG and FLR depend on the op. */
 static const struct coissue_op {
    uint8_t neg, flr;
-   bool allowed, wide_only;
+   bool allowed;
 } coissue_ops[_PCO_OP_COUNT] = {
    [PCO_OP_FADD] = { 0b001, 0b001, true },
    [PCO_OP_FMUL] = { 0b001, 0b001, true },
-   [PCO_OP_FMAD] = { 0b111, 0b100, true, true },
-   [PCO_OP_MBYP] = { 0b001, 0b000, true, true },
+   [PCO_OP_FMAD] = { 0b111, 0b100, true },
+   [PCO_OP_MBYP] = { 0b001, 0b000, true },
 };
 
-/* A zero wide_temps count selects the narrow scalar fallback. */
 static bool is_coissue_alu_candidate(const pco_instr *instr,
-                                     unsigned wide_temps)
+                                     unsigned num_temps)
 {
    if (!instr)
       return false;
 
    const struct coissue_op *op = &coissue_ops[instr->op];
-   if (!op->allowed || (!wide_temps && op->wide_only) ||
-       (instr->op == PCO_OP_FMAD && pco_instr_get_lp(instr)) ||
-       !pco_instr_has_plain_scalar_alu_shape(instr) ||
-       (!wide_temps && pco_instr_get_sat(instr)))
+   if (!op->allowed || (instr->op == PCO_OP_FMAD && pco_instr_get_lp(instr)) ||
+       !pco_instr_has_plain_scalar_alu_shape(instr))
       return false;
 
-   unsigned num_temps = wide_temps ? wide_temps : 32;
    if (!is_coissue_reg(instr->dest[0], num_temps, 0, false) ||
        pco_ref_has_mods_set(instr->dest[0]))
       return false;
 
    for (unsigned j = 0; j < instr->num_srcs; ++j) {
       pco_ref src = instr->src[j];
-      if (!is_coissue_reg(src, num_temps, j, wide_temps != 0))
+      if (!is_coissue_reg(src, num_temps, j, true) ||
+          !ref_src_map_valid(src, PCO_IO_S0 + j, NULL))
          return false;
-      if (wide_temps ? src.elem || src.oneminus || src.clamp ||
-                       (src.neg && !(op->neg & BITFIELD_BIT(j))) ||
-                       (src.flr && !(op->flr & BITFIELD_BIT(j)))
-                     : pco_ref_has_mods_set(src))
+      if (src.elem || src.oneminus || src.clamp ||
+          (src.neg && !(op->neg & BITFIELD_BIT(j))) ||
+          (src.flr && !(op->flr & BITFIELD_BIT(j))))
          return false;
    }
+   return true;
+}
+
+static bool coissue_p1_ports(const pco_instr *instr)
+{
+   /* Encodable bank/index bits are not an actual port grant. In particular
+    * COEFF can use S2 for a singleton FMAD addend, but it cannot use S5. */
+   for (unsigned j = 0; j < instr->num_srcs; ++j)
+      if (!ref_src_map_valid(instr->src[j], PCO_IO_S3 + j, NULL))
+         return false;
    return true;
 }
 
@@ -289,7 +295,9 @@ static bool find_coissue_window(const struct list_head *pending,
    }
 
    pco_instr *a = window[0], *b = window[1], *c = window[2], *d = window[3];
-   if (!coissue_independent(b, c) || !coissue_independent(b, d))
+   /* Both successful permutations place C and D in P1. */
+   if (!coissue_p1_ports(c) || !coissue_p1_ports(d) ||
+       !coissue_independent(b, c) || !coissue_independent(b, d))
       return false;
 
    if (coissue_independent(a, c)) {
@@ -399,13 +407,14 @@ bool pco_group_instrs(pco_shader *shader)
                   ? NULL
                   : list_entry(instr->link.next, pco_instr, link);
 
-            const bool pair_candidates = enable_coissue && !skip_next_pending &&
+            const bool pair_candidates = func_temps && !skip_next_pending &&
                is_coissue_alu_candidate(instr, func_temps) &&
                is_coissue_alu_candidate(next, func_temps);
             pco_instr *window[4] = { instr, next };
-            if (pair_candidates && coissue_independent(instr, next)) {
+            if (pair_candidates && coissue_p1_ports(next) &&
+                coissue_independent(instr, next)) {
                igrp = emit_coissue_pair(&b, instr, next, &offset_bytes);
-            } else if (pair_candidates && func_temps &&
+            } else if (pair_candidates &&
                        find_coissue_window(&pending_instrs, window, func_temps)) {
                emit_coissue_pair(&b, window[0], window[1], &offset_bytes);
                igrp = emit_coissue_pair(&b, window[2], window[3], &offset_bytes);

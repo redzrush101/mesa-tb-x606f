@@ -222,12 +222,12 @@ static void test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
    } cases[] = {
       { "GE8320 FS", MESA_SHADER_FRAGMENT, .wide = true },
       { "GE8320 VS", MESA_SHADER_VERTEX, .wide = true },
-      { "narrow compute fallback", MESA_SHADER_COMPUTE },
-      { "narrow internal fallback", MESA_SHADER_FRAGMENT, .internal = true },
-      { "narrow non-legalized fallback", MESA_SHADER_FRAGMENT, .unlegalized = true },
-      { "narrow preamble fallback", MESA_SHADER_FRAGMENT, .preamble = true },
-      { "narrow other-GPU fallback", MESA_SHADER_FRAGMENT, .other = true },
-      { "narrow context-less fallback", MESA_SHADER_FRAGMENT, .no_ctx = true },
+      { "excluded compute", MESA_SHADER_COMPUTE },
+      { "excluded internal", MESA_SHADER_FRAGMENT, .internal = true },
+      { "excluded non-legalized", MESA_SHADER_FRAGMENT, .unlegalized = true },
+      { "excluded preamble", MESA_SHADER_FRAGMENT, .preamble = true },
+      { "excluded other-GPU", MESA_SHADER_FRAGMENT, .other = true },
+      { "excluded context-less", MESA_SHADER_FRAGMENT, .no_ctx = true },
    };
    static const struct test_alu operands[] = {
       ALU(FADD, 3, 1, 2, 7), ALU(FADD, 32, 1, 2, 7),
@@ -258,7 +258,7 @@ static void test_dispatch(pco_ctx *ctx, pco_ctx *other_gpu)
             emit_test_alu(&b, &scalar_pair[1]);
             finish_pair(&b);
             CHECK(pco_group_instrs(shader));
-            const bool paired = enabled && (!kind || cases[i].wide);
+            const bool paired = enabled && cases[i].wide;
             CHECK(count_igrps(b.func) == (paired ? 3 : 4));
             pco_encode_ir(NULL, shader);
             if (!mode) {
@@ -403,10 +403,10 @@ static void test_skip_next(pco_ctx *ctx)
 
 static void test_banked_bypass(pco_ctx *ctx)
 {
-   enum { PAIR, OFF, INTERNAL, RAW, UPPER_C };
+   enum { PAIR, OFF, INTERNAL, RAW, UPPER_C, UPPER_COEFF };
    static const char *const names[] = {
       "banked MBYP", "banked MBYP disabled", "internal MBYP", "MBYP RAW",
-      "upper C bank overflow",
+      "upper C bank overflow", "upper C coefficient port",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
       test_case = names[i];
@@ -417,10 +417,12 @@ static void test_banked_bypass(pco_ctx *ctx)
       pco_ref src = pco_ref_hwreg(10, PCO_REG_CLASS_SHARED);
       pco_ref move_src = i == RAW ? temp(4) : pco_ref_neg(src);
       pco_instr *mad, *move;
-      if (i == UPPER_C) {
-         /* Encodable as a singleton, but upper C only has two bank bits. */
+      if (i == UPPER_C || i == UPPER_COEFF) {
+         /* Both addends are legal at S2, but SH exceeds the bank bits
+          * at S5 and COEFF has no S5 port even though its bank fits. */
+         pco_ref addend = i == UPPER_C ? src : pco_ref_hwreg(0, PCO_REG_CLASS_COEFF);
          move = pco_mbyp(&b, temp(10), move_src);
-         mad = pco_fmad(&b, temp(4), src, temp(1), src);
+         mad = pco_fmad(&b, temp(4), src, temp(1), addend);
       } else {
          mad = pco_fmad(&b, temp(4), src, temp(1), temp(2));
          move = pco_mbyp(&b, temp(10), move_src);
