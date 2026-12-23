@@ -15,8 +15,6 @@ struct pipe_context;
 
 struct powervr_blend_state {
    struct pipe_blend_state base;
-   uint32_t color_mask;
-   bool needs_dst;
 };
 
 struct powervr_dsa_state {

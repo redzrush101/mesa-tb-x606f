@@ -146,15 +146,6 @@ struct powervr_arena_cache {
    simple_mtx_t lock;
    struct powervr_arena_chunk *idle[POWERVR_ARENA_COUNT];
    unsigned idle_count[POWERVR_ARENA_COUNT];
-
-   /* Diagnostics: actual page-rounded leased capacity, not VA reservation. */
-   uint64_t leased_bytes;
-   uint64_t peak_leased_bytes;
-   uint64_t lease_count;
-   uint64_t idle_hits;
-   uint64_t refill_count;
-   uint64_t pressure_count;
-   uint64_t pressure_wait_count;
 };
 
 /* Pure bump reservation: align cursor, then check the payload fits. State is

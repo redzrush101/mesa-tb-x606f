@@ -26,11 +26,6 @@ powervr_create_blend_state(struct pipe_context *pctx,
       return NULL;
 
    blend->base = *state;
-   blend->color_mask = state->rt[0].colormask;
-   blend->needs_dst =
-      state->rt[0].blend_enable &&
-      (state->rt[0].rgb_dst_factor != PIPE_BLENDFACTOR_ZERO ||
-       state->rt[0].alpha_dst_factor != PIPE_BLENDFACTOR_ZERO);
 
    return blend;
 }

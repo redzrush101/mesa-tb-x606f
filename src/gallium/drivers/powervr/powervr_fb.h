@@ -83,13 +83,9 @@ struct powervr_attachment {
    /* Byte size of one layer, used by the ZLS load/store strides. */
    uint64_t layer_size;
 
-   /* Memory channel order is BGRA rather than RGBA. */
-   bool bgra;
    bool is_x8;
    bool twiddled;
    bool present;
-   /* Dense index among the present color attachments (PBE/EOT emit). */
-   uint32_t emit_index;
 };
 
 /* Retired framebuffer states kept for exact rebinds (A/B/A and multipass
@@ -149,20 +145,5 @@ struct powervr_framebuffer_state *
 powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
                                 const struct pipe_framebuffer_state *fb);
 void powervr_framebuffer_idle_fini(struct powervr_context *ctx);
-
-/* Dense index of the first present color attachment. The PBE pixel outputs
- * and the background load program are laid out over present attachments
- * only, so this may differ from the Gallium slot 0 when RT0 is a hole.
- */
-static inline unsigned
-powervr_framebuffer_first_rt(const struct powervr_framebuffer_state *fb)
-{
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present)
-         return i;
-   }
-
-   return PIPE_MAX_COLOR_BUFS;
-}
 
 #endif /* POWERVR_FB_H */

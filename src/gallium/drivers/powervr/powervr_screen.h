@@ -178,8 +178,6 @@ struct powervr_screen {
    /* Accepted writers, protected by writer_lock. */
    simple_mtx_t writer_lock;
    struct list_head writers;
-
-   uint32_t max_render_size;
 };
 
 bool powervr_global_fl_init(struct powervr_screen *screen);

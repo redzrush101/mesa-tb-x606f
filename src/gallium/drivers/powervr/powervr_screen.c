@@ -279,91 +279,57 @@ powervr_is_dmabuf_modifier_supported(UNUSED struct pipe_screen *pscreen,
 static void
 powervr_init_shader_caps(struct pipe_screen *pscreen)
 {
-   struct pipe_shader_caps *caps;
+   static const struct {
+      enum mesa_shader_stage stage;
+      unsigned max_inputs;
+      unsigned max_outputs;
+   } stages[] = {
+      { MESA_SHADER_VERTEX, 16, 16 },
+      { MESA_SHADER_FRAGMENT, 16, 4 },
+      { MESA_SHADER_COMPUTE, 0, 0 },
+   };
 
-   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_VERTEX];
-   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
-   /* PCO emits the Rogue integer ALU ops directly. Without this the GL
-    * frontend keeps ints as floats and e.g. a loop bound uniform arrives in
-    * the shader as 0x40a00000 instead of 5.
-    */
-   caps->integers = true;
-   /* Engineering caps: PCO does its own allocation, so these only bound
-    * what the frontend is allowed to hand us.
-    */
-   caps->max_instructions = 16384;
-   caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 1024;
-   caps->max_control_flow_depth = 8;
-   caps->max_inputs = 16;
-   caps->max_outputs = 16;
-   caps->max_const_buffer0_size = 4096;
-   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
-   caps->max_const_buffers = 13;
-   /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
-    * bank when the driver has no hardware atomic banks), and four images.
-    */
-   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
-   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
-   caps->max_hw_atomic_counters = 0;
-   caps->max_hw_atomic_counter_buffers = 0;
-   /* PCO carries a dynamic UBO index in descriptor lane 1. */
-   caps->indirect_const_addr = true;
-   caps->max_temps = 64;
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+      struct pipe_shader_caps *caps =
+         (struct pipe_shader_caps *)&pscreen->shader_caps[stages[i].stage];
 
-   /* ES2 requires at least one texture image unit in every stage even when
-    * the shader has no samplers. Texture sampling itself is not implemented
-    * yet; the units are only reservable so a context can be created and
-    * shaders that actually sample fail in PCO instead of asserting here.
-    */
-   caps->max_texture_samplers = 16;
-   caps->max_sampler_views = 16;
+      caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+      /* PCO emits the Rogue integer ALU ops directly. Without this the GL
+       * frontend keeps ints as floats and e.g. a loop bound uniform arrives in
+       * the shader as 0x40a00000 instead of 5.
+       */
+      caps->integers = true;
+      /* Engineering caps: PCO does its own allocation, so these only bound
+       * what the frontend is allowed to hand us.
+       */
+      caps->max_instructions = 16384;
+      caps->max_alu_instructions = 16384;
+      caps->max_tex_instructions = 1024;
+      caps->max_control_flow_depth = 8;
+      caps->max_inputs = stages[i].max_inputs;
+      caps->max_outputs = stages[i].max_outputs;
+      caps->max_const_buffer0_size = 4096;
+      /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
+      caps->max_const_buffers = 13;
+      /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
+       * bank when the driver has no hardware atomic banks), and four images.
+       */
+      caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
+      caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
+      caps->max_hw_atomic_counters = 0;
+      caps->max_hw_atomic_counter_buffers = 0;
+      /* PCO carries a dynamic UBO index in descriptor lane 1. */
+      caps->indirect_const_addr = true;
+      caps->max_temps = 64;
 
-   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_FRAGMENT];
-   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
-   caps->integers = true;
-   caps->max_instructions = 16384;
-   caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 1024;
-   caps->max_control_flow_depth = 8;
-   caps->max_inputs = 16;
-   caps->max_outputs = 4;
-   caps->max_const_buffer0_size = 4096;
-   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
-   caps->max_const_buffers = 13;
-   /* Four SSBOs plus four atomic-counter buffers (ST reserves half of the
-    * bank when the driver has no hardware atomic banks), and four images.
-    */
-   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
-   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
-   caps->max_hw_atomic_counters = 0;
-   caps->max_hw_atomic_counter_buffers = 0;
-   /* PCO carries a dynamic UBO index in descriptor lane 1. */
-   caps->indirect_const_addr = true;
-   caps->max_temps = 64;
-
-   caps->max_texture_samplers = 16;
-   caps->max_sampler_views = 16;
-
-   caps = (struct pipe_shader_caps *)&pscreen->shader_caps[MESA_SHADER_COMPUTE];
-   caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
-   caps->integers = true;
-   caps->max_instructions = 16384;
-   caps->max_alu_instructions = 16384;
-   caps->max_tex_instructions = 1024;
-   caps->max_control_flow_depth = 8;
-   caps->max_const_buffer0_size = 4096;
-   /* Ordinary default-uniform block plus 12 explicit uniform blocks. */
-   caps->max_const_buffers = 13;
-   caps->indirect_const_addr = true;
-   caps->max_temps = 64;
-   caps->max_texture_samplers = 16;
-   caps->max_sampler_views = 16;
-   /* Four SSBOs plus four atomic-counter buffers, and four images. */
-   caps->max_shader_buffers = POWERVR_MAX_SHADER_BUFFERS;
-   caps->max_shader_images = POWERVR_MAX_SHADER_IMAGES;
-   caps->max_hw_atomic_counters = 0;
-   caps->max_hw_atomic_counter_buffers = 0;
+      /* ES2 requires at least one texture image unit in every stage even
+       * when the shader has no samplers: the units are reservable so a
+       * context can be created and shaders that actually sample are handled
+       * by PCO.
+       */
+      caps->max_texture_samplers = 16;
+      caps->max_sampler_views = 16;
+   }
 }
 
 static void
@@ -513,8 +479,6 @@ powervr_init_caps(struct powervr_screen *screen)
    caps->max_stream_output_interleaved_components = 64;
    caps->stream_output_pause_resume = true;
    caps->max_vertex_streams = 1;
-
-   screen->max_render_size = 4096;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -777,6 +741,18 @@ powervr_resident_above(struct powervr_screen *screen, uint64_t request_B)
    return projected > screen->resident_waterline_B;
 }
 
+/* Reap signalled owners without blocking, then trim idle storage. */
+static void
+powervr_reap_trim_idle(struct powervr_context *ctx)
+{
+   powervr_context_reap_completed(ctx);
+   powervr_arena_trim(ctx->screen);
+   powervr_pool_trim(&ctx->screen->general_pool);
+   powervr_pool_trim(&ctx->screen->pds_pool);
+   powervr_pool_trim(&ctx->screen->usc_pool);
+   powervr_framebuffer_trim_idle(ctx);
+}
+
 bool
 powervr_resident_recover(struct powervr_context *ctx,
                          uint64_t request_B,
@@ -784,50 +760,23 @@ powervr_resident_recover(struct powervr_context *ctx,
 {
    struct powervr_screen *screen = ctx->screen;
    const bool over = powervr_resident_above(screen, request_B);
-   bool waited = false;
 
    if (!over && !alloc_failed)
       return false;
 
-   simple_mtx_lock(&screen->arena_cache.lock);
-   screen->arena_cache.pressure_count++;
-   simple_mtx_unlock(&screen->arena_cache.lock);
+   powervr_reap_trim_idle(ctx);
 
-   /* (1) Reap signalled render and CDM owners without blocking. */
-   powervr_context_reap_completed(ctx);
-
-   /* (2) Trim idle arena chunks and unreferenced long-lived pool blocks, then
-    * this context's idle framebuffer states.
-    */
-   powervr_arena_trim(screen);
-   powervr_pool_trim(&screen->general_pool);
-   powervr_pool_trim(&screen->pds_pool);
-   powervr_pool_trim(&screen->usc_pool);
-   powervr_framebuffer_trim_idle(ctx);
-
-   /* (3) Keep at most two excess submissions of either kind in flight.
-    * A real allocation failure can wait for one owner below the line.
+   /* Keep at most two excess submissions of either kind in flight. A real
+    * allocation failure can wait for one owner below the line.
     */
    const unsigned submitted = powervr_context_submitted_count(ctx);
 
    if ((over && submitted > 2) || (alloc_failed && submitted > 0)) {
-      simple_mtx_lock(&screen->arena_cache.lock);
-      screen->arena_cache.pressure_wait_count++;
-      simple_mtx_unlock(&screen->arena_cache.lock);
-
-      waited = powervr_context_wait_oldest(ctx);
-      if (!waited)
+      if (!powervr_context_wait_oldest(ctx))
          return false;
-   }
 
-   /* (4) One more non-blocking reap/trim after the oldest retired. */
-   if (waited) {
-      powervr_context_reap_completed(ctx);
-      powervr_arena_trim(screen);
-      powervr_pool_trim(&screen->general_pool);
-      powervr_pool_trim(&screen->pds_pool);
-      powervr_pool_trim(&screen->usc_pool);
-      powervr_framebuffer_trim_idle(ctx);
+      /* One more non-blocking reap/trim after the oldest retired. */
+      powervr_reap_trim_idle(ctx);
    }
 
    return true;

@@ -383,11 +383,10 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
 
    POWERVR_PACK (stream_ptr, CR_ISP_BGOBJDEPTH, value) {
       /* The register format must match ZLS_STORE_FORMAT; an out-of-range
-       * value is undefined behaviour in the ISP.
+       * value is undefined behaviour in the ISP. No producer overrides the
+       * background depth, so encode the 1.0 default.
        */
-      const float depth = params->bgobj_depth_present
-                             ? (float)params->bgobj_depth
-                             : 1.0f;
+      const float depth = 1.0f;
 
       switch ((enum ROGUE_CR_ZLS_FORMAT_TYPE)params->zls.zstore_format) {
       case ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT:
@@ -406,9 +405,8 @@ uint32_t powervr_vdm_pack_frag_stream(uint8_t *dst,
    POWERVR_PACK (stream_ptr, CR_ISP_BGOBJVALS, value) {
       value.enablebgtag = params->enable_bg_tag;
       value.mask = true;
-      value.stencil = params->bgobj_stencil_present
-                         ? params->bgobj_stencil & 0xff
-                         : 0xff;
+      /* No producer overrides the background stencil: clear to 0xff. */
+      value.stencil = 0xff;
    }
    stream_ptr += ROGUE_CR_ISP_BGOBJVALS_length;
 

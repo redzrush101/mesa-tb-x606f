@@ -134,11 +134,6 @@ struct powervr_frag_params {
 
    struct powervr_zls zls;
 
-   uint64_t bgobj_depth;
-   uint32_t bgobj_stencil;
-   bool bgobj_depth_present;
-   bool bgobj_stencil_present;
-
    bool enable_bg_tag;
    bool process_empty_tiles;
    /* No color writes at all in this fragment job (depth/stencil-only clear). */

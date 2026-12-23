@@ -245,7 +245,6 @@ powervr_border_table_init(struct powervr_job_ctx *job,
                           pvr_dev_addr_t addr)
 {
    job->border_addr = addr.addr;
-   job->border_used = 0;
 
    memset(job->border_map, 0, POWERVR_BORDER_TABLE_SIZE);
 
@@ -255,7 +254,6 @@ powervr_border_table_init(struct powervr_job_ctx *job,
                             PIPE_FORMAT_R8G8B8A8_UNORM,
                             powervr_border_builtin_color(i),
                             i & 1, false, true, dev_info);
-      job->border_used |= BITFIELD64_BIT(i);
    }
 }
 

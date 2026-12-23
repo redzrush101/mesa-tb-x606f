@@ -530,11 +530,6 @@ powervr_arena_cache_take(struct powervr_screen *screen,
          *link = chunk->next;
          chunk->next = NULL;
          cache->idle_count[heap]--;
-         cache->idle_hits++;
-         cache->leased_bytes += chunk->size;
-         cache->peak_leased_bytes =
-            MAX2(cache->peak_leased_bytes, cache->leased_bytes);
-         cache->lease_count++;
          /* A completed chunk restarts its bump cursor when re-leased. */
          chunk->cursor = 0;
          found = chunk;
@@ -560,9 +555,6 @@ powervr_arena_cache_return(struct powervr_screen *screen,
    bool keep = false;
 
    simple_mtx_lock(&cache->lock);
-
-   assert(cache->leased_bytes >= chunk->size);
-   cache->leased_bytes -= chunk->size;
 
    if (!chunk->oversize &&
        cache->idle_count[chunk->heap] < POWERVR_ARENA_IDLE_MAX) {
@@ -607,17 +599,6 @@ void powervr_arena_trim(struct powervr_screen *screen)
    }
 }
 
-static void
-powervr_arena_lease_counters(struct powervr_screen *screen, bool refill)
-{
-   struct powervr_arena_cache *cache = &screen->arena_cache;
-
-   simple_mtx_lock(&cache->lock);
-   if (refill)
-      cache->refill_count++;
-   simple_mtx_unlock(&cache->lock);
-}
-
 bool powervr_batch_arena_alloc(struct powervr_batch *batch,
                                enum powervr_arena_heap heap,
                                uint64_t bytes,
@@ -625,7 +606,7 @@ bool powervr_batch_arena_alloc(struct powervr_batch *batch,
                                struct powervr_pool_alloc *out)
 {
    struct powervr_screen *screen = batch->ctx->screen;
-   struct powervr_arena_chunk *chunk = batch->arena.current[heap];
+   struct powervr_arena_chunk *chunk;
    struct pvr_drm_heap *drm_heap;
    uint64_t offset = 0, next = 0;
    uint64_t page_size, size, va_alignment;
@@ -633,6 +614,8 @@ bool powervr_batch_arena_alloc(struct powervr_batch *batch,
 
    if (!out || heap >= POWERVR_ARENA_COUNT || !bytes)
       return false;
+
+   chunk = batch->arena.current[heap];
 
    /* Existing pool alignment for GENERAL/PDS/USC. */
    alignment = MAX2(alignment, (uint64_t)64);
@@ -688,16 +671,6 @@ bool powervr_batch_arena_alloc(struct powervr_batch *batch,
                                             oversize, &chunk))
                return false;
          }
-
-         simple_mtx_lock(&screen->arena_cache.lock);
-         screen->arena_cache.leased_bytes += chunk->size;
-         screen->arena_cache.peak_leased_bytes =
-            MAX2(screen->arena_cache.peak_leased_bytes,
-                 screen->arena_cache.leased_bytes);
-         screen->arena_cache.lease_count++;
-         simple_mtx_unlock(&screen->arena_cache.lock);
-
-         powervr_arena_lease_counters(screen, true);
       }
    }
 

@@ -298,7 +298,6 @@ bool powervr_job_ctx_init(struct powervr_screen *screen,
    int ret;
 
    memset(job, 0, sizeof(*job));
-   job->engine = POWERVR_JOB_RENDER;
 
    if (!powervr_bo_vma_create(screen,
                               POWERVR_VDM_CALLSTACK_SIZE,

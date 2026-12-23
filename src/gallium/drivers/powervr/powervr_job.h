@@ -27,10 +27,6 @@ struct powervr_screen;
 #define POWERVR_BORDER_TABLE_SIZE \
    (POWERVR_BORDER_TABLE_ENTRIES * POWERVR_BORDER_TABLE_ENTRY_SIZE)
 
-enum powervr_job_engine {
-   POWERVR_JOB_RENDER,
-};
-
 struct powervr_job_programs {
    struct powervr_pool_alloc sr_store_usc;
    struct powervr_pool_alloc sr_load_usc;
@@ -48,8 +44,6 @@ struct powervr_job_programs {
 };
 
 struct powervr_job_ctx {
-   enum powervr_job_engine engine;
-
    struct pvr_drm_ctx *ctx;
 
    struct pvr_drm_vma *callstack_vma;
@@ -65,9 +59,8 @@ struct powervr_job_ctx {
    struct pvr_drm_bo *border_bo;
    uint64_t border_addr;
 
-   /* CPU mapping and allocation bitmap of the border palette. */
+   /* CPU mapping of the border palette. */
    void *border_map;
-   uint64_t border_used;
 
    /* Shared-storing code and the store/resume USC binaries stay resident for
     * the lifetime of the render context; release them in fini.

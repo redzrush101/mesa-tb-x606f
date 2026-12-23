@@ -551,8 +551,6 @@ powervr_attachment_init(struct powervr_attachment *att,
                         const struct pipe_surface *surf)
 {
    struct powervr_resource *res = powervr_resource(surf->texture);
-   const struct util_format_description *desc =
-      util_format_description(surf->format);
    const uint64_t pitch = powervr_layout_pitch(&res->layout, surf->level);
 
    /* The PBE/TPU attachment pitch field is 32 bits. */
@@ -591,10 +589,6 @@ powervr_attachment_init(struct powervr_attachment *att,
                 util_format_get_component_bits(surf->format,
                                               UTIL_FORMAT_COLORSPACE_RGB,
                                               3) == 0;
-   att->bgra = util_format_get_component_bits(surf->format,
-                                             UTIL_FORMAT_COLORSPACE_RGB,
-                                             0) == 8 &&
-               desc->swizzle[0] == PIPE_SWIZZLE_Z;
    att->twiddled = res->layout.twiddled;
    /* Byte size of one layer: the layout already accounts for the sample
     * planes and any ZLS/array padding.
@@ -627,7 +621,7 @@ powervr_framebuffer_state_create(struct powervr_context *ctx,
          goto err_free;
 
       state->att[i].present = true;
-      state->att[i].emit_index = state->nr_present++;
+      state->nr_present++;
    }
 
    if (fb->zsbuf.texture) {
