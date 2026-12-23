@@ -841,6 +841,38 @@ test_point_sampler(void)
    CHECK_EQ(words[3], 0);
 }
 
+static void
+test_sampler_lod(void)
+{
+   struct powervr_sampler_state sampler = { 0 };
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word;
+   struct pipe_sampler_state state = {
+      .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+      .max_lod = 3.0f,
+   };
+
+   powervr_pack_sampler(&sampler, &state);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.minfilter, ROGUE_TEXSTATE_FILTER_LINEAR);
+   CHECK_EQ(word.magfilter, ROGUE_TEXSTATE_FILTER_POINT);
+   CHECK(!word.mipfilter);
+   CHECK_EQ(word.minlod, 0);
+   CHECK_EQ(word.maxlod, 16); /* 0.25 in 4.6 fixed point. */
+
+   state.max_lod = 0.0f;
+   powervr_pack_sampler(&sampler, &state);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.maxlod, 0);
+
+   state.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+   state.max_lod = 3.0f;
+   powervr_pack_sampler(&sampler, &state);
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(sampler.words, &word);
+   CHECK_EQ(word.maxlod, 3 * 64);
+}
+
 /* The X8 RGBX/BGRX/XRGB/XBGR scanout formats have no shared-table entry, so
  * the Gallium lookup must alias the matching A8 format. wlroots picks
  * DRM_FORMAT_XRGB8888 for its primary output buffer.
@@ -2236,6 +2268,7 @@ int main(void)
    test_xfb_counts();
    test_bg_load_plan();
    test_point_sampler();
+   test_sampler_lod();
    test_x8_formats();
    test_pds_size_units();
    test_clear_upload_size();

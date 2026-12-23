@@ -142,10 +142,16 @@ powervr_pack_sampler(struct powervr_sampler_state *sampler,
                                            min_dadjust, max_dadjust),
                                      ROGUE_TEXSTATE_DADJUST_FRACTIONAL_BITS);
    word0.anisoctl = powervr_hw_aniso(state->max_anisotropy);
-   word0.minlod = powervr_hw_lod_clamp(state->min_lod);
-   /* A sampler without mip filtering only ever reads level 0. */
-   word0.maxlod = powervr_hw_lod_clamp(
-      state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ? 0.0f : state->max_lod);
+   if (state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
+      /* Keep positive LOD for minification, but point mip selection
+       * must still round to level zero.
+       */
+      word0.minlod = powervr_hw_lod_clamp(MIN2(state->min_lod, 0.25f));
+      word0.maxlod = powervr_hw_lod_clamp(MIN2(state->max_lod, 0.25f));
+   } else {
+      word0.minlod = powervr_hw_lod_clamp(state->min_lod);
+      word0.maxlod = powervr_hw_lod_clamp(state->max_lod);
+   }
    word0.bordercolor_index = sampler->border_index;
 
    ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->words[0], &word0);
