@@ -1208,11 +1208,9 @@ powervr_generate_mipmap(struct pipe_context *pctx,
 /* CPU multisample resolve                                                */
 /* ---------------------------------------------------------------------- */
 
-/* Resolve a multisampled color source into a single-sample destination on the
- * CPU. The MS storage is a linear allocation of interleaved sample planes (the
- * layout accounts for the sample count), so each sample is read at its own
- * interleaved offset and averaged. Only used until the PBE downscale resolve
- * path covers blits.
+/* Linear CPU resolve. Average non-integer color unless sample zero was
+ * requested. Integer color and full-aspect Z/S use one sample verbatim,
+ * with the same sample chosen for both packed aspects.
  */
 static bool
 powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
@@ -1227,6 +1225,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
     */
    const unsigned samples = MAX2(src->nr_samples, 1);
    const unsigned bs = util_format_get_blocksize(src->format);
+   const bool zs = util_format_is_depth_or_stencil(src->format);
    const unsigned sw = info->src.box.width;
    /* A negative source height means the image is flipped: the region starts
     * at box.y and extends downwards.
@@ -1277,7 +1276,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (info->src.box.z || info->dst.box.z)
       return false;
 
-   if (info->scissor_enable || info->mask != PIPE_MASK_RGBA)
+   if (info->scissor_enable || info->mask != util_format_get_mask(src->format))
       return false;
 
    if (src_res->layout.twiddled || dst_res->layout.twiddled)
@@ -1287,9 +1286,14 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
        dst_res->layout.block_w != 1 || dst_res->layout.block_h != 1)
       return false;
 
-   if (util_format_is_depth_or_stencil(src->format) ||
-       util_format_is_depth_or_stencil(dst->format))
+   if (zs) {
+      if ((samples != 2 && samples != 4) || src->format != dst->format ||
+          src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
+          src_level || dst_level)
+         return false;
+   } else if (util_format_is_depth_or_stencil(dst->format)) {
       return false;
+   }
 
    if (util_format_get_blocksize(dst->format) != bs)
       return false;
@@ -1353,7 +1357,7 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
       for (unsigned x = 0; x < sw; x++) {
          if (samples > 1 &&
-             (info->sample0_only || util_format_is_pure_integer(src->format))) {
+             (zs || info->sample0_only || util_format_is_pure_integer(src->format))) {
             memcpy(dst_row + (uint64_t)x * bs,
                    src_row + (uint64_t)x * samples * bs, bs);
             continue;
