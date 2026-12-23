@@ -49,6 +49,17 @@ powervr_submit_recovery_test = executable(
 )
 test('powervr_submit_recovery', powervr_submit_recovery_test, suite : ['powervr'])
 
+# The transfer mock includes powervr_transfer.c to reach its static upload
+# path, so it links only the util pieces that path needs instead of the driver.
+powervr_transfer_test = executable(
+  'powervr_transfer_test', ['powervr_transfer_test.c', '../powervr_layout.c'],
+  include_directories : powervr_test_inc,
+  dependencies : [idep_nir, idep_mesautil, dep_libdrm, dep_thread],
+  c_args : [no_override_init_args],
+  link_args : ['-Wl,--gc-sections', '-Wl,--wrap=ioctl', '-Wl,--wrap=malloc'],
+)
+test('powervr_transfer', powervr_transfer_test, suite : ['powervr'])
+
 powervr_linked_cache = executable(
   'powervr_linked_cache', ['powervr_linked_cache.c', main_dispatch_h],
   include_directories : [powervr_test_inc, inc_mesa],

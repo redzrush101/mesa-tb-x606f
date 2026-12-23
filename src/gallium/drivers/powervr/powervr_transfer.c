@@ -365,11 +365,23 @@ powervr_transfer_create(struct pipe_context *pctx,
       return NULL;
    }
 
-   /* Order against pending GPU work before mapping, unless the caller
-    * promises it already did. UNSYNCHRONIZED skips ordering, not cache
-    * maintenance.
+   /* A private write-only staging map exposes only the CPU scratch buffer,
+    * not the backing BO. Keep the mmap/OOM checks here, but order before the
+    * first actual destination write in powervr_transfer_upload_box(). This
+    * also avoids splitting a pass for an explicit map that never flushes.
+    * DONTBLOCK and other special map contracts keep the original path.
     */
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+   const unsigned staged_write_flags = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE |
+      PIPE_MAP_DISCARD_WHOLE_RESOURCE | PIPE_MAP_FLUSH_EXPLICIT | PIPE_MAP_ONCE;
+   const unsigned special_storage = PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+      PIPE_RESOURCE_FLAG_MAP_COHERENT | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER;
+   const bool defer = !is_buffer && res->layout.twiddled && res->layout.samples == 1 &&
+      (usage & PIPE_MAP_WRITE) && !(usage & ~staged_write_flags) &&
+      !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+      !res->scanout && res->bo && !pvr_drm_bo_is_shared(res->bo);
+
+   /* UNSYNCHRONIZED skips ordering, not cache maintenance. */
+   if (!defer && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       const bool cpu_write = !!(usage & PIPE_MAP_WRITE);
 
       const enum powervr_wait_reason reason = ctx->indirect_draw_readback
