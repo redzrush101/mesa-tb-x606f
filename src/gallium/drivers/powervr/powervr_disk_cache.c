@@ -122,8 +122,10 @@ powervr_shader_digest(struct powervr_screen *screen,
        (src->xfb_info && shader->stage != MESA_SHADER_VERTEX))
       return;
 
-   /* Match the clone used for linking. Do NOT strip: we need variable
-    * locations and callable symbols. XFB gets a separate scalar record.
+   /* Preserve variable locations and callable symbols. XFB gets a separate
+    * scalar record. Drop only the diagnostic shader and I/O variable names:
+    * the GLSL cache does not serialize I/O intrinsic names, so st/mesa may
+    * reconstruct different names when it unlowers I/O after a cache hit.
     */
    nir_shader *nir = nir_shader_clone(NULL, src);
    if (!nir)
@@ -133,6 +135,8 @@ powervr_shader_digest(struct powervr_screen *screen,
    nir->xfb_info = NULL;
    memset(nir->info.source_blake3, 0, sizeof(nir->info.source_blake3));
    nir->info.hash_type = SHADER_INFO_HASH_TYPE_RAW;
+   nir_foreach_variable_with_modes (var, nir, nir_var_shader_in | nir_var_shader_out)
+      nir_variable_set_name(nir, var, NULL);
 #if __has_builtin(__builtin_clear_padding)
    __builtin_clear_padding(&nir->info);
    nir_foreach_variable_in_shader (var, nir)

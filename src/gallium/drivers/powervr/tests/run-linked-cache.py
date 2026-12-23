@@ -53,6 +53,14 @@ with tempfile.TemporaryDirectory(prefix='pvr-linked-') as tmp:
     if run('warm', MESA_SHADER_CACHE_DIR=str(restart))['USC'] != exit_cold['USC']:
         sys.exit('Expected all native entries to hit immediately after restart')
 
+    gl = Path(tmp) / 'gl'
+    gl.mkdir()
+    gl_env = dict(MESA_SHADER_CACHE_DIR=str(gl), MESA_GLES_VERSION_OVERRIDE='2.0')
+    run('gl-cold', **gl_env)
+    run('gl-warm', **gl_env, MALLOC_PERTURB_='173')
+    if len(list((gl / 'mesa_shader_cache').glob('[0-9a-f][0-9a-f]/*'))) != 2:
+        sys.exit('Expected exactly one GLSL program and one native variant')
+
     tex = Path(tmp) / 'tex'
     tex.mkdir()
     env.update(MESA_SHADER_CACHE_DIR=str(tex), POWERVR_FS_TEX_PROOF='true')

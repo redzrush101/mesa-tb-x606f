@@ -2,13 +2,19 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* The only simulated objects are the DRM identity and a pre-mapped USC
- * pool block. Count actual driver/compiler calls, not frontend cache hits.
+/* Compile/link real GLSL and NIR against a mock screen and pre-mapped USC
+ * pool. Count accepted native hits and actual compiler calls separately.
  */
 #include <stdio.h>
 #include <unistd.h>
 #include "common/pvr_device_info.h"
 #include "nir/nir_builder.h"
+#include "glapi/glapi/gen/api_exec_decl.h"
+#include "main/context.h"
+#include "main/shaderobj.h"
+#include "main/shader_types.h"
+#include "state_tracker/st_context.h"
+#include "state_tracker/st_program.h"
 #include "powervr_context.h"
 #include "powervr_disk_cache.h"
 #include "powervr_sampler.h"
@@ -16,6 +22,7 @@
 #include "powervr_state.h"
 #include "util/hash_table.h"
 #include "util/u_inlines.h"
+#include "util/u_upload_mgr.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); abort(); } } while (0)
 #define WRAP(name) extern __typeof__(name) __wrap_##name, __real_##name
@@ -205,6 +212,68 @@ make_shader(struct powervr_screen *screen, mesa_shader_stage stage, unsigned see
    return nir;
 }
 
+static bool
+mock_format_supported(struct pipe_screen *screen, enum pipe_format format,
+                      enum pipe_texture_target target, unsigned samples,
+                      unsigned storage_samples, unsigned bind)
+{
+   return true;
+}
+
+static void
+link_glsl(struct powervr_context *ctx, bool warm)
+{
+   struct pipe_screen *screen = &ctx->screen->base;
+   struct pipe_context *p = &ctx->base;
+   struct pipe_caps *caps = (struct pipe_caps *)&screen->caps;
+   caps->glsl_feature_level = 130;
+   caps->essl_feature_level = 300;
+   caps->max_texture_2d_size = 4096;
+   caps->max_texture_cube_levels = 13;
+   caps->max_render_targets = 4;
+   caps->max_viewports = 1;
+   caps->npot_textures = true;
+   screen->is_format_supported = mock_format_supported;
+   const mesa_shader_stage stages[] = { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT };
+   for (unsigned j = 0; j < ARRAY_SIZE(stages); j++) {
+      const mesa_shader_stage i = stages[j];
+      struct pipe_shader_caps *sc = (struct pipe_shader_caps *)&screen->shader_caps[i];
+      sc->max_instructions = 16384;
+      sc->max_inputs = sc->max_outputs = 16;
+      sc->max_const_buffer0_size = 16384;
+      sc->max_const_buffers = 16;
+      sc->max_texture_samplers = sc->max_sampler_views = 16;
+      sc->supported_irs = 1 << PIPE_SHADER_IR_NIR;
+   }
+   p->screen = screen;
+   p->stream_uploader = p->const_uploader = u_upload_create_default(p);
+   struct st_context *st = st_create_context(API_OPENGLES2, p, NULL, NULL,
+                                              &(struct st_config_options){0},
+                                              false, false);
+   CHECK(st && _mesa_make_current(st->ctx, NULL, NULL));
+   /* The cold program preserves these I/O names while deserialized NIR
+    * falls back to slot names. That must not affect its native cache key.
+    */
+   const char *vs_src = "attribute vec4 pos; varying vec2 uv; uniform mat4 m;"
+                        "void main() { gl_Position = m * pos; uv = pos.xy; }";
+   const char *fs_src = "precision mediump float; varying vec2 uv; uniform sampler2D s;"
+                        "void main() { gl_FragColor = texture2D(s, uv) * 0.75; }";
+   const GLuint vs = _mesa_CreateShader(GL_VERTEX_SHADER);
+   const GLuint fs = _mesa_CreateShader(GL_FRAGMENT_SHADER);
+   _mesa_ShaderSource(vs, 1, &vs_src, NULL);
+   _mesa_ShaderSource(fs, 1, &fs_src, NULL);
+   _mesa_CompileShader(vs);
+   _mesa_CompileShader(fs);
+   const GLuint id = _mesa_CreateProgram();
+   _mesa_AttachShader(id, vs);
+   _mesa_AttachShader(id, fs);
+   _mesa_LinkProgram(id);
+   struct gl_shader_program *prog = _mesa_lookup_shader_program(st->ctx, id);
+   CHECK(prog && prog->data->LinkStatus == (warm ? LINKING_SKIPPED : LINKING_SUCCESS));
+   ctx->vs = prog->_LinkedShaders[MESA_SHADER_VERTEX]->Program->variants->driver_shader;
+   ctx->fs = prog->_LinkedShaders[MESA_SHADER_FRAGMENT]->Program->variants->driver_shader;
+}
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "off";
@@ -265,6 +334,16 @@ int main(int argc, char **argv)
    };
    struct pipe_context *p = &ctx.base;
    powervr_shader_context_init(p);
+   if (!strncmp(mode, "gl-", 3)) {
+      const bool gl_warm = !strcmp(mode, "gl-warm");
+      link_glsl(&ctx, gl_warm);
+      elems.elements[0].src_format = PIPE_FORMAT_R32G32B32_FLOAT;
+      struct powervr_variant *gfx = powervr_variant_get(&ctx, ctx.vs, ctx.fs, false);
+      CHECK(gfx && gfx->vs_data.vs.attribs[VERT_ATTRIB_GENERIC0].count == 3);
+      printf("%s hits=%u compile=%u\n", mode, hits, compiles);
+      CHECK(hits == gl_warm && compiles == !gl_warm);
+      return 0;
+   }
    struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
    state.ir.nir = make_shader(s, MESA_SHADER_VERTEX, seed, depth, tex);
    ctx.vs = p->create_vs_state(p, &state);

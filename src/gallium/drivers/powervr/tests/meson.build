@@ -39,10 +39,10 @@ powervr_prepared_test = executable(
 test('powervr_prepared', powervr_prepared_test, suite : ['powervr'])
 
 powervr_linked_cache = executable(
-  'powervr_linked_cache', 'powervr_linked_cache.c',
-  include_directories : powervr_test_inc,
-  link_with : powervr_test_libs,
-  dependencies : powervr_test_deps,
+  'powervr_linked_cache', ['powervr_linked_cache.c', main_dispatch_h],
+  include_directories : [powervr_test_inc, inc_mesa],
+  link_with : [powervr_test_libs, libmesa, libglapi],
+  dependencies : [powervr_test_deps, idep_libglsl],
   c_args : [no_override_init_args],
   link_args : [ld_args_build_id,
     '-Wl,--wrap=pvr_drm_info,--wrap=pvr_drm_runtime,--wrap=pvr_drm_vma_addr',
