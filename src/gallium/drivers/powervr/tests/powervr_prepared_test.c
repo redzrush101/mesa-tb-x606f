@@ -184,7 +184,7 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    const struct pipe_draw_start_count_bias draw = { .count = 4 };
    const struct pipe_vertex_buffer vb = { .buffer.resource = &res->base };
    const unsigned offset = 4;
-   const uint64_t base = res->dev_addr.addr + 16 + offset;
+   const uint64_t base = res->dev_addr.addr + 256 + offset;
    nir_xfb_info *xfb_info = rzalloc_size(NULL, nir_xfb_info_size(1));
    CHECK(xfb_info);
    xfb_info->output_count = 1;
@@ -202,7 +202,7 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
    ctx->base.screen = &ctx->screen->base;
    res->base.width0 = 512;
    struct pipe_stream_output_target *target =
-      ctx->base.create_stream_output_target(&ctx->base, &res->base, 16, 256);
+      ctx->base.create_stream_output_target(&ctx->base, &res->base, 256, 64);
    CHECK(target);
    ctx->recording = NULL;
    ctx->base.set_stream_output_targets(&ctx->base, 1, &target, &offset, info.mode);

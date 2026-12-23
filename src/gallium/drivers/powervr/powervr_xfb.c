@@ -336,7 +336,7 @@ powervr_set_stream_output_targets(struct pipe_context *pctx,
       if (!t->buffer ||
           t->buffer_size > t->buffer->width0 ||
           t->buffer_offset % 4 ||
-          t->buffer_offset > t->buffer_size) {
+          t->buffer_offset > t->buffer->width0 - t->buffer_size) {
          mesa_loge("powervr: invalid stream-out target %u", i);
          return;
       }
