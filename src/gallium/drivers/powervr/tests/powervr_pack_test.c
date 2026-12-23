@@ -1741,6 +1741,61 @@ test_cb0_bound_nir(void)
    }
 }
 
+/* The fixed-function VS is internal but its legacy input semantics can be
+ * sparse. Each input must follow its compact driver location, while an
+ * explicit generic location on a hand-built shader stays untouched.
+ */
+static void
+test_internal_vs_input_locations(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                  "ff-vs-inputs");
+   nir_shader *vs = b.shader;
+
+   CHECK(vs->info.internal);
+
+   nir_variable *pos = nir_variable_create(vs, nir_var_shader_in,
+                                           glsl_vec4_type(), "pos");
+   pos->data.location = VERT_ATTRIB_POS;
+   pos->data.driver_location = 0;
+   nir_variable *tex = nir_variable_create(vs, nir_var_shader_in,
+                                           glsl_vec4_type(), "tex0");
+   tex->data.location = VERT_ATTRIB_TEX0;
+   tex->data.driver_location = 1;
+   nir_variable *gen = nir_variable_create(vs, nir_var_shader_in,
+                                           glsl_vec4_type(), "generic5");
+   gen->data.location = VERT_ATTRIB_GENERIC0 + 5;
+   gen->data.driver_location = 5;
+
+   powervr_nir_prepare(vs, NULL, true);
+
+   CHECK_EQ(pos->data.location, VERT_ATTRIB_GENERIC0 + 0);
+   CHECK_EQ(tex->data.location, VERT_ATTRIB_GENERIC0 + 1);
+   CHECK_EQ(gen->data.location, VERT_ATTRIB_GENERIC0 + 5);
+
+   /* Non-internal GLSL with sparse legacy semantics is compacted as well. */
+   nir_builder c = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                  "gl-vs-inputs");
+   nir_shader *gl_vs = c.shader;
+   gl_vs->info.internal = false;
+   nir_variable *color = nir_variable_create(gl_vs, nir_var_shader_in,
+                                             glsl_vec4_type(), "color");
+   color->data.location = VERT_ATTRIB_COLOR0;
+   color->data.driver_location = 0;
+   nir_variable *tex1 = nir_variable_create(gl_vs, nir_var_shader_in,
+                                            glsl_vec4_type(), "tex0");
+   tex1->data.location = VERT_ATTRIB_TEX0;
+   tex1->data.driver_location = 1;
+
+   powervr_nir_prepare(gl_vs, NULL, true);
+
+   CHECK_EQ(color->data.location, VERT_ATTRIB_GENERIC0 + 0);
+   CHECK_EQ(tex1->data.location, VERT_ATTRIB_GENERIC0 + 1);
+
+   ralloc_free(vs);
+   ralloc_free(gl_vs);
+}
+
 /* Scalar authority oracle for layout copies: one element at a time through
  * the exported Morton order.
  */
@@ -1957,6 +2012,7 @@ int main(void)
    test_arena_bump();
    test_cb0_address_record();
    test_cb0_bound_nir();
+   test_internal_vs_input_locations();
    test_strided_twiddle_upload();
 
    if (failures) {
