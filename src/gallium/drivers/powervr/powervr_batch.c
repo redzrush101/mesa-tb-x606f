@@ -1561,12 +1561,10 @@ powervr_full_target(void)
 }
 
 static bool
-powervr_batch_can_clip(const struct powervr_batch *batch)
+powervr_batch_can_skip_empty_tiles(const struct powervr_batch *batch)
 {
    const struct powervr_framebuffer_state *fb = batch->fb;
-   /* Pre-TERMINATE partial renders need a hardware preservation test. */
    if (powervr_full_target() ||
-       !debug_get_bool_option("POWERVR_REPAINT_CLIP", false) ||
        batch->has_clear || batch->non_pbe_write || fb->has_zs ||
        fb->base.samples > 1 || fb->nr_present != 1 ||
        !batch->rt_load_mask || !batch->raster_bounds.maxx)
@@ -1628,7 +1626,12 @@ powervr_batch_submit(struct powervr_batch *batch)
       .maxx = MAX2(fb->base.width, 1), .maxy = MAX2(fb->base.height, 1),
    };
    const struct pipe_scissor_state *raster = &batch->raster_bounds;
-   const bool clipped = powervr_batch_can_clip(batch) &&
+   const bool area_bounded = powervr_batch_can_skip_empty_tiles(batch);
+   /* Pre-TERMINATE partial renders need a hardware preservation test before
+    * clipping becomes the default.
+    */
+   const bool clipped = area_bounded &&
+      debug_get_bool_option("POWERVR_REPAINT_CLIP", false) &&
       (raster->minx || raster->miny ||
        raster->maxx < bounds.maxx || raster->maxy < bounds.maxy);
    if (clipped)
@@ -1813,7 +1816,14 @@ powervr_batch_submit(struct powervr_batch *batch)
          return false;
 
       frag.enable_bg_tag = true;
-      frag.process_empty_tiles = !clipped;
+      /* In a load-only 2D color pass, an empty tile already contains the
+       * right data in memory. This also applies when the conservative
+       * viewport/scissor union is full-size: coverage can still be sparse.
+       * Keep the background program for touched tiles (including in PR).
+       */
+      frag.process_empty_tiles =
+         !(area_bounded &&
+           debug_get_bool_option("POWERVR_SKIP_EMPTY_TILES", false));
    }
    if (pr_restore) {
       if (!powervr_batch_setup_background(batch, batch->rt_store_mask,
