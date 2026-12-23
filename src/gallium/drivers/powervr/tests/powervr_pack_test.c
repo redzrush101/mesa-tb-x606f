@@ -250,6 +250,13 @@ test_clear_color(void)
    powervr_get_hw_clear_color(PIPE_FORMAT_B5G5R5A1_UNORM, &color, packed);
    CHECK_EQ(packed[0], 0xff8000ff);
    CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_B5G5R5A1_UNORM), 1);
+
+   color = (union pipe_color_union){ .ui = { 1, 2, 3, 2 } };
+   powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
+   CHECK_EQ(packed[0], 0x80300801);
+   color.ui[3] = 5;
+   powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
+   CHECK_EQ(packed[0], 0xc0300801);
 }
 
 static void

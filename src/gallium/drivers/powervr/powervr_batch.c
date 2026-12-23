@@ -149,26 +149,10 @@ void powervr_get_hw_clear_color(enum pipe_format format,
          packed.i16[i] = color->i[i];
       break;
 
-   case PVR_PBE_ACCUM_FORMAT_U1010102: {
-      uint32_t v[4];
-
-      if (util_format_is_pure_integer(format)) {
-         memcpy(v, color->ui, sizeof(v));
-      } else {
-         v[0] = _mesa_float_to_unorm(color->f[0], 10);
-         v[1] = _mesa_float_to_unorm(color->f[1], 10);
-         v[2] = _mesa_float_to_unorm(color->f[2], 10);
-         v[3] = _mesa_float_to_unorm(color->f[3], 2);
-      }
-
-      uint32_t p = util_bitpack_uint(v[3] & BITSET_MASK(2), 30, 31);
-
-      p |= util_bitpack_uint(v[0] & BITSET_MASK(10), 20, 29);
-      p |= util_bitpack_uint(v[1] & BITSET_MASK(10), 10, 19);
-      p |= util_bitpack_uint(v[2] & BITSET_MASK(10), 0, 9);
-      packed.u32[0] = p;
+   case PVR_PBE_ACCUM_FORMAT_U1010102:
+      /* The PBE stores a raw U32 here, not four separate components. */
+      util_format_pack_rgba(format, &packed.u32[0], color->ui, 1);
       break;
-   }
 
    case PVR_PBE_ACCUM_FORMAT_F32:
       for (unsigned i = 0; i < 4; i++)
