@@ -378,6 +378,7 @@ powervr_format_is_renderable(enum pipe_format format)
    case PIPE_FORMAT_A8B8G8R8_SRGB:
    case PIPE_FORMAT_R8_UNORM:
    case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_B5G6R5_UNORM:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
    case PIPE_FORMAT_B10G10R10A2_UNORM:
@@ -393,8 +394,14 @@ powervr_format_is_renderable(enum pipe_format format)
     */
    case PIPE_FORMAT_R8_UINT:
    case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
    case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
    case PIPE_FORMAT_R16G16B16A16_SINT:
    /* Integer 32-bit targets: the PBE accumulator has UINT32/SINT32

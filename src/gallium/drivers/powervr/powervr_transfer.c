@@ -1395,13 +1395,19 @@ powervr_integer_rgba_pair(enum pipe_format src, enum pipe_format dst)
 {
    switch (src) {
    case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8G8_UINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_UINT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
    case PIPE_FORMAT_R32_UINT:
    case PIPE_FORMAT_R32G32_UINT:
       return dst == PIPE_FORMAT_R32G32B32A32_UINT;
    case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_SINT:
    case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_SINT:
    case PIPE_FORMAT_R16G16B16A16_SINT:
    case PIPE_FORMAT_R32_SINT:
    case PIPE_FORMAT_R32G32_SINT:
