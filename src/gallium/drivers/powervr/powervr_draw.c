@@ -1521,19 +1521,30 @@ powervr_dsa_params(struct powervr_context *ctx,
 }
 
 static bool
-powervr_fs_writes_color(struct powervr_variant *variant,
-                        struct powervr_framebuffer_state *fb)
+powervr_fs_writes_color(const struct powervr_variant *variant,
+                        const struct powervr_framebuffer_state *fb,
+                        bool blend_only)
 {
    for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (!fb->att[i].present)
-         continue;
-      if (!(variant->fs_rt_mask & BITFIELD_BIT(i)))
-         continue;
-      if (variant->fs_data.fs.blend_opts.rt[i].colormask)
+      if (fb->att[i].present && (variant->fs_rt_mask & BITFIELD_BIT(i)) &&
+          variant->fs_data.fs.blend_opts.rt[i].colormask &&
+          (!blend_only || variant->key.logicop_enable ||
+           variant->key.blend_rt[i].blend_enable))
          return true;
    }
 
    return false;
+}
+
+bool
+powervr_draw_disables_pixel_merge(const struct powervr_variant *variant,
+                                   const struct powervr_framebuffer_state *fb)
+{
+   /* Keep explicit destination reads, including masked writes and reads
+    * without writes. Raw blend state only matters for live color outputs.
+    */
+   return variant->fs_data.fs.uses.fbfetch ||
+          powervr_fs_writes_color(variant, fb, true);
 }
 
 static bool
@@ -1630,7 +1641,7 @@ powervr_prepare_ppp(struct powervr_batch *batch,
          !variant->fs_data.common.uses.side_effects;
 
       params.tagwrite_disable =
-         skip_fs && !powervr_fs_writes_color(variant, fb);
+         skip_fs && !powervr_fs_writes_color(variant, fb, false);
    }
 
    params.so = *so;
@@ -2028,28 +2039,8 @@ powervr_record_draw(struct powervr_batch *batch,
 
    powervr_vdm_emit_index(&batch->vdm, &params->index);
 
-   /* Partial color masks lower to destination reads even with GL blending
-    * off. Like blending, they preclude pixel merging for the entire job.
-    */
-   if (variant->fs_data.fs.uses.fbfetch) {
-      batch->has_blend = true;
-   } else if (ctx->blend) {
-      const struct pipe_blend_state *blend = &ctx->blend->base;
-
-      if (blend->logicop_enable) {
-         batch->has_blend = true;
-      } else {
-         for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
-            const struct pipe_rt_blend_state *rt =
-               &blend->rt[blend->independent_blend_enable ? i : 0];
-
-            if (rt->blend_enable) {
-               batch->has_blend = true;
-               break;
-            }
-         }
-      }
-   }
+   if (!batch->has_blend)
+      batch->has_blend = powervr_draw_disables_pixel_merge(variant, batch->fb);
 
    batch->max_shared_regs = MAX3(batch->max_shared_regs,
                                  variant->vs_data.common.shareds,

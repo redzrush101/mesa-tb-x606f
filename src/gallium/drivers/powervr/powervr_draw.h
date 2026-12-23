@@ -14,10 +14,14 @@
 struct pdsc_descriptor_arguments;
 struct pipe_context;
 struct powervr_batch;
+struct powervr_framebuffer_state;
 struct powervr_variant;
 typedef struct _pco_data pco_data;
 
 void powervr_draw_init(struct pipe_context *pctx);
+
+bool powervr_draw_disables_pixel_merge(const struct powervr_variant *variant,
+                                       const struct powervr_framebuffer_state *fb);
 
 /* Descriptor-bank uploads shared between the draw and compute paths. Each
  * function appends one PDS DMA span per used bank to args and returns false

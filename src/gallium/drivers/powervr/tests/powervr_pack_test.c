@@ -39,6 +39,7 @@
 #include "powervr_context.h"
 #include "powervr_compute.h"
 #include "powervr_disk_cache.h"
+#include "powervr_draw.h"
 #include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
@@ -432,6 +433,42 @@ test_fragment_feedback(const struct pvr_device_info *info)
       ralloc_free(b.shader);
    }
    ralloc_free(pco);
+}
+
+static void
+test_pixel_merge(void)
+{
+   const struct powervr_framebuffer_state fb = {
+      .nr_atts = 2,
+      .nr_present = 1,
+      .att[0].present = true,
+   };
+   struct powervr_variant variant = { 0 };
+   variant.key.blend_rt[1].blend_enable = true;
+   variant.fs_data.fs.blend_opts.rt[0].colormask = 0xf;
+   variant.fs_data.fs.blend_opts.rt[1].colormask = 0xf;
+   variant.fs_rt_mask = BITFIELD_MASK(2);
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* hole */
+
+   variant.key.blend_rt[0].blend_enable = true;
+   variant.fs_rt_mask = BITFIELD_BIT(1);
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* unwritten */
+
+   variant.fs_rt_mask = BITFIELD_BIT(0);
+   variant.fs_data.fs.blend_opts.rt[0].colormask = 0;
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* masked out */
+   variant.fs_data.fs.blend_opts.rt[0].colormask = 0xf;
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* live blend */
+
+   variant.key.blend_rt[0].blend_enable = false;
+   variant.key.logicop_enable = true;
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* live logic op */
+   variant.fs_rt_mask = 0;
+   CHECK(!powervr_draw_disables_pixel_merge(&variant, &fb)); /* colorless */
+
+   variant.key.logicop_enable = false;
+   variant.fs_data.fs.uses.fbfetch = true;
+   CHECK(powervr_draw_disables_pixel_merge(&variant, &fb)); /* read-only */
 }
 
 static void
@@ -2573,6 +2610,7 @@ int main(void)
    test_clear_color();
    test_integer_clear_shader(&info);
    test_fragment_feedback(&info);
+   test_pixel_merge();
    test_ppp_depth_feedback();
    test_ppp_depth_bias();
    test_ppp_terminate();
