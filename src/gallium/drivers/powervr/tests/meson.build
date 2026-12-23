@@ -36,9 +36,15 @@ powervr_prepared_test = executable(
     '-Wl,--wrap=pvr_drm_render_submit_checked,--wrap=pvr_drm_submit_checked',
     '-Wl,--wrap=pvr_drm_fd,--wrap=drmGetCap,--wrap=drmSyncobjCreate',
     '-Wl,--wrap=drmSyncobjDestroy,--wrap=ioctl',
+    '-Wl,--wrap=pvr_drm_bo_export,--wrap=drmIoctl,--wrap=drmSyncobjImportSyncFile,--wrap=poll',
   ],
 )
 test('powervr_prepared', powervr_prepared_test, suite : ['powervr'])
+foreach case : ['einval', 'enomem', 'stuck-inbound', 'stuck-publish',
+                'cpu-map', 'kms-open', 'discard-late-share', 'submit-reject']
+  test('powervr_implicit_' + case, powervr_prepared_test, suite : ['powervr'],
+       env : ['POWERVR_SYNC_REGRESSION=' + case])
+endforeach
 
 powervr_submit_recovery_test = executable(
   'powervr_submit_recovery_test', 'powervr_submit_recovery_test.c',

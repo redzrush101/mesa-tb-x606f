@@ -7,12 +7,16 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <xf86drm.h>
 
+#include "drm-uapi/dma-buf.h"
+#include "frontend/winsys_handle.h"
+#include "renderonly/renderonly.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "common/pvr_device_info.h"
@@ -35,6 +39,7 @@
 #include "powervr_state.h"
 #include "powervr_vdm.h"
 #include "powervr_xfb.h"
+#include "util/libsync.h"
 #include "util/u_math.h"
 #include "util/u_inlines.h"
 #include "winsys/pvr_drm_private.h"
@@ -56,6 +61,102 @@ static alignas(64) uint8_t arena[65536];
 static int mock_fd, wait_ret, wait_once_ret;
 static unsigned handles, live_handles, waits;
 static uint64_t waited_point, waited_deadline;
+
+static bool check_shared, expect_wait;
+static unsigned exports, imports, merges, prime_exports, submits, fence_exports;
+static uint32_t export_flags[8], import_flags[8];
+static int prime_error, export_error, import_error, merge_error;
+static uint32_t imported_handle;
+static bool poll_timeout;
+static int waited_poll_ms;
+static struct powervr_screen *poll_share_screen;
+static struct pvr_drm_bo *poll_share_bo;
+
+WRAP(poll);
+extern __typeof__(poll) __real_poll;
+int __wrap_poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+   if (!poll_timeout && !poll_share_bo)
+      return __real_poll(fds, n, timeout);
+
+   CHECK(n == 1 && fcntl(fds[0].fd, F_GETFD) != -1);
+   if (!timeout)
+      return 0;
+
+   waited_poll_ms = timeout;
+   if (poll_timeout)
+      return 0;
+
+   /* Model another context winning first export during the unlocked wait. */
+   CHECK(powervr_share_bo(poll_share_screen, poll_share_bo));
+   poll_share_bo = NULL;
+   fds[0].revents = fds[0].events;
+   return 1;
+}
+
+WRAP(pvr_drm_bo_export);
+int __wrap_pvr_drm_bo_export(struct pvr_drm_bo *bo, int *out)
+{
+   CHECK(check_shared);
+   ++prime_exports;
+   if (prime_error)
+      return -prime_error;
+   *out = fcntl(mock_fd, F_DUPFD_CLOEXEC, 0);
+   CHECK(*out >= 0);
+   return 0;
+}
+
+WRAP(drmIoctl);
+extern __typeof__(drmIoctl) __real_drmIoctl;
+int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
+{
+   if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
+      struct dma_buf_export_sync_file *export = arg;
+      CHECK(check_shared && fcntl(fd, F_GETFD) != -1);
+      CHECK(exports < ARRAY_SIZE(export_flags));
+      export_flags[exports++] = export->flags;
+      if (export_error) {
+         errno = export_error;
+         return -1;
+      }
+      export->fd = fcntl(mock_fd, F_DUPFD_CLOEXEC, 0);
+      CHECK(export->fd >= 0);
+      return 0;
+   }
+   if (request == DMA_BUF_IOCTL_IMPORT_SYNC_FILE) {
+      const struct dma_buf_import_sync_file *import = arg;
+      CHECK(check_shared && submits && fcntl(fd, F_GETFD) != -1);
+      CHECK(imports < ARRAY_SIZE(import_flags) && fcntl(import->fd, F_GETFD) != -1);
+      import_flags[imports++] = import->flags;
+      if (import_error) {
+         errno = import_error;
+         return -1;
+      }
+      return 0;
+   }
+   return __real_drmIoctl(fd, request, arg);
+}
+
+WRAP(drmSyncobjImportSyncFile);
+int __wrap_drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
+{
+   CHECK(check_shared && fd == mock_fd && fcntl(sync_file_fd, F_GETFD) != -1);
+   imported_handle = handle;
+   return 0;
+}
+
+static void
+check_submit_syncs(const struct pvr_drm_syncs *syncs)
+{
+   if (!check_shared)
+      return;
+   ++submits;
+   CHECK(syncs->wait_count == 1 + (unsigned)expect_wait);
+   CHECK(syncs->waits[0].handle == 42 && syncs->waits[0].timeline);
+   if (expect_wait)
+      CHECK(imported_handle && syncs->waits[1].handle == imported_handle &&
+            !syncs->waits[1].timeline);
+}
 
 WRAP(pvr_drm_fd);
 int __wrap_pvr_drm_fd(const struct pvr_drm *drm) { return mock_fd; }
@@ -89,6 +190,19 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
    va_start(ap, request);
    void *arg = va_arg(ap, void *);
    va_end(ap);
+
+   if (request == SYNC_IOC_MERGE) {
+      struct sync_merge_data *merge = arg;
+      CHECK(check_shared && fcntl(fd, F_GETFD) != -1 && fcntl(merge->fd2, F_GETFD) != -1);
+      ++merges;
+      if (merge_error) {
+         errno = merge_error;
+         return -1;
+      }
+      merge->fence = fcntl(mock_fd, F_DUPFD_CLOEXEC, 0);
+      CHECK(merge->fence >= 0);
+      return 0;
+   }
 
    if (request != DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT &&
        request != DRM_IOCTL_SYNCOBJ_WAIT)
@@ -196,6 +310,7 @@ int __wrap_pvr_drm_render_submit_checked(struct pvr_drm_ctx *ctx,
                                      bool *uncertain)
 {
    mock_distinct_final = submit->frag.bytes != submit->pr.bytes;
+   check_submit_syncs(&submit->geom_syncs);
    *uncertain = mock_submit_uncertain;
    return mock_submit_ret;
 }
@@ -205,8 +320,88 @@ int __wrap_pvr_drm_submit_checked(struct pvr_drm_ctx *ctx,
                               const struct pvr_drm_syncs *syncs,
                               bool *uncertain)
 {
+   check_submit_syncs(syncs);
    *uncertain = mock_submit_uncertain;
    return mock_submit_ret;
+}
+
+static int
+mock_fence_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fence)
+{
+   CHECK(fence);
+   ++fence_exports;
+   int fd = fcntl(mock_fd, F_DUPFD_CLOEXEC, 0);
+   CHECK(fd >= 0);
+   return fd;
+}
+
+static void
+test_shared_sync(struct powervr_screen *screen)
+{
+   struct powervr_context ctx = { .base.screen = &screen->base, .screen = screen };
+   const struct pvr_drm_point tail = { .handle = 42, .timeline = true, .value = 7 };
+   const struct pvr_drm_syncs syncs = { .waits = &tail, .wait_count = 1 };
+   const struct pvr_drm_render_submit render = { .geom_syncs = syncs };
+   const struct pvr_drm_stream stream = { 0 };
+   const struct powervr_submit_payload payloads[] = {
+      { .engine = POWERVR_SUBMIT_RENDER, .render = &render },
+      { .engine = POWERVR_SUBMIT_CDM, .cdm = &stream, .cdm_syncs = &syncs },
+   };
+   int (*saved_get_fd)(struct pipe_screen *, struct pipe_fence_handle *) =
+      screen->base.fence_get_fd;
+   screen->base.fence_get_fd = mock_fence_fd;
+   check_shared = true;
+   mock_submit_ret = 0;
+   mock_submit_uncertain = false;
+
+   for (unsigned i = 0; i < 7; i++) {
+      struct pvr_drm_bo src = { .shared = i != 0 }, dst = { .shared = i != 0 };
+      struct powervr_batch *batch = CALLOC_STRUCT(powervr_batch);
+      CHECK(batch);
+      batch->ctx = &ctx;
+      batch->vis_slot = UINT32_MAX;
+      powervr_batch_refs_init(batch);
+      batch->fence = powervr_fence_create(&ctx, false);
+      CHECK(batch->fence);
+      CHECK(powervr_batch_add_bo(batch, &src, false));
+      CHECK(powervr_batch_add_bo(batch, &dst, false));
+      CHECK(powervr_batch_add_bo(batch, &dst, true)); /* alias upgrade */
+      exports = imports = merges = prime_exports = submits = fence_exports = 0;
+      imported_handle = 0;
+      expect_wait = i == 1 || i == 6;
+      export_error = i == 2 ? ENOTTY : i == 3 ? EMFILE : 0;
+      import_error = i == 2 ? ENOTTY : 0;
+      prime_error = i == 4 ? EMFILE : 0;
+      merge_error = i == 5 ? EMFILE : 0;
+      unsigned prev_waits = waits, prev_handles = live_handles;
+      CHECK(powervr_submit_batch(&ctx, batch, &payloads[i % 2]) ==
+            (prime_error ? POWERVR_SUBMIT_REJECTED : POWERVR_SUBMIT_ACCEPTED));
+      CHECK(live_handles == prev_handles && !screen->num_unpublished);
+      if (i == 0) {
+         CHECK(!prime_exports && !exports && !imports && !fence_exports);
+         wait_ret = -ETIME;
+         CHECK(powervr_share_bo(screen, &src));
+         wait_ret = 0;
+         CHECK(src.shared && imports == 1 && import_flags[0] == DMA_BUF_SYNC_READ);
+         CHECK(powervr_share_bo(screen, &src) && imports == 1);
+      } else if (i == 4) {
+         CHECK(!submits && prime_exports == 1 && !exports && !imports);
+      } else {
+         CHECK(submits == 1 && fence_exports == 1);
+         CHECK(exports == (i == 2 || i == 3 ? 1 : 2));
+         CHECK(export_flags[0] == DMA_BUF_SYNC_READ);
+         CHECK(imports == (i == 2 ? 1 : 2) && import_flags[0] == DMA_BUF_SYNC_READ);
+         if (exports == 2)
+            CHECK(export_flags[1] == DMA_BUF_SYNC_WRITE && merges == 1);
+         if (imports == 2)
+            CHECK(import_flags[1] == DMA_BUF_SYNC_WRITE);
+         CHECK(waits == prev_waits + (i == 2));
+      }
+      powervr_batch_destroy(batch);
+      CHECK(list_is_empty(&screen->accesses));
+   }
+   check_shared = false;
+   screen->base.fence_get_fd = saved_get_fd;
 }
 
 static void
@@ -267,6 +462,128 @@ test_invalidate(struct powervr_screen *screen)
    CHECK(!batch.rt_discard_mask && batch.discard_zs);
    powervr_batch_cancel_discard(&batch);
    CHECK(!batch.rt_discard_mask && !batch.discard_zs);
+}
+
+static void
+test_sync_regression(struct powervr_screen *screen, const char *which)
+{
+   struct powervr_context ctx = { .base.screen = &screen->base, .screen = screen };
+   struct powervr_context map = { .base.screen = &screen->base, .screen = screen };
+   list_inithead(&ctx.submitted);
+   list_inithead(&map.submitted);
+   struct pvr_drm_bo bo = { .shared = 1 }, late_dst = { 0 };
+   struct powervr_batch *batch = CALLOC_STRUCT(powervr_batch);
+   CHECK(batch);
+   batch->ctx = &ctx;
+   batch->vis_slot = UINT32_MAX;
+   powervr_batch_refs_init(batch);
+   CHECK(powervr_batch_add_bo(batch, &bo, true));
+   batch->fence = powervr_fence_create(&ctx, false);
+   CHECK(batch->fence);
+   const struct pvr_drm_point tail = { .handle = 42, .timeline = true, .value = 7 };
+   const struct pvr_drm_syncs syncs = { .waits = &tail, .wait_count = 1 };
+   uint8_t pr, final;
+   struct pvr_drm_render_submit render = { .geom_syncs = syncs };
+   const struct powervr_submit_payload payload = {
+      .engine = POWERVR_SUBMIT_RENDER, .render = &render,
+   };
+   int (*saved_get_fd)(struct pipe_screen *, struct pipe_fence_handle *) =
+      screen->base.fence_get_fd;
+   screen->base.fence_get_fd = mock_fence_fd;
+   check_shared = true;
+   exports = imports = prime_exports = submits = fence_exports = 0;
+   export_error = import_error = prime_error = merge_error = 0;
+   imported_handle = 0;
+   expect_wait = false;
+   mock_submit_ret = 0;
+   mock_submit_uncertain = false;
+
+   if (!strcmp(which, "einval") || !strcmp(which, "enomem")) {
+      export_error = !strcmp(which, "einval") ? EINVAL : ENOMEM;
+      CHECK(powervr_submit_batch(&ctx, batch, &payload) == POWERVR_SUBMIT_ACCEPTED);
+      CHECK(submits == 1 && exports == 1 && imports == 1 && !imported_handle);
+   } else if (!strcmp(which, "stuck-inbound")) {
+      export_error = ENOTTY;
+      poll_timeout = true;
+      CHECK(powervr_submit_batch(&ctx, batch, &payload) == POWERVR_SUBMIT_REJECTED);
+      CHECK(waited_poll_ms > 0);
+      CHECK(!submits && !imports && !ctx.unproven && ctx.sync_failed);
+      CHECK(!powervr_context_flush(&ctx, NULL, 0));
+      poll_timeout = false;
+   } else if (!strcmp(which, "stuck-publish")) {
+      expect_wait = true;
+      import_error = EINVAL;
+      wait_ret = -ETIME;
+      CHECK(powervr_submit_batch(&ctx, batch, &payload) == POWERVR_SUBMIT_UNCERTAIN);
+      CHECK(waited_deadline > 0 && waited_deadline < INT64_MAX);
+      CHECK(submits == 1 && ctx.unproven == batch && batch->unpublished);
+      CHECK(!powervr_share_bo(screen, &bo));
+      p_atomic_set(&screen->submit_unproven, 0);
+      p_atomic_set(&screen->retain_on_teardown, 0);
+      screen->num_unpublished = 0;
+      batch->unpublished = false;
+      wait_ret = 0;
+   } else if (!strcmp(which, "cpu-map")) {
+      /* This is the state between IMPORT_SYNC_FILE failure and the original
+       * submitter proving completion off-lock. DMA_BUF_SYNC cannot see it.
+       */
+      batch->access_tracked = batch->unpublished = true;
+      list_addtail(&batch->access_link, &screen->accesses);
+      screen->num_unpublished = 1;
+      wait_ret = -ETIME;
+      CHECK(!powervr_context_sync_bo(&map, &bo, false, true, POWERVR_WAIT_MAP_READ));
+      CHECK(waited_deadline == 0);
+      wait_ret = 0;
+      CHECK(powervr_context_sync_bo(&map, &bo, false, true, POWERVR_WAIT_MAP_READ));
+      screen->num_unpublished = 0;
+      batch->unpublished = false;
+   } else if (!strcmp(which, "kms-open")) {
+      struct renderonly ro = { 0 };
+      struct renderonly_scanout scanout = { .handle = 123, .stride = 256 };
+      struct powervr_resource res = { .bo = &bo, .scanout = &scanout };
+      struct winsys_handle handle = { .type = WINSYS_HANDLE_TYPE_KMS };
+      screen->ro = &ro;
+      powervr_resource_screen_init(&screen->base);
+      ctx.recording = batch;
+      batch->has_draws = true;
+      mock_submit_ok = false;
+      /* Do not hand out a handle if flushing this recording fails. */
+      CHECK(!screen->base.resource_get_handle(&screen->base, &ctx.base, &res.base,
+                                               &handle, 0));
+      CHECK(!ctx.recording && !handle.handle);
+      screen->ro = NULL;
+      batch = NULL;
+   } else if (!strcmp(which, "discard-late-share")) {
+      struct powervr_resource res = { .bo = &late_dst };
+      struct powervr_framebuffer_state fb = { .nr_atts = 1 };
+      fb.base.cbufs[0].texture = &res.base;
+      batch->fb = &fb;
+      batch->rt_discard_mask = 1;
+      CHECK(powervr_batch_add_bo(batch, &late_dst, true));
+      render.pr.bytes = &pr;
+      render.frag.bytes = &final;
+      export_error = ENOTTY;
+      poll_share_screen = screen;
+      poll_share_bo = &late_dst;
+      mock_submit_ret = -EIO; /* No lifetime needed for this stream check. */
+      CHECK(powervr_submit_batch(&ctx, batch, &payload) == POWERVR_SUBMIT_REJECTED);
+      CHECK(!poll_share_bo && late_dst.shared && submits == 1 && !mock_distinct_final);
+      batch->fb = NULL;
+   } else if (!strcmp(which, "submit-reject")) {
+      expect_wait = true;
+      mock_submit_ret = -ENOMEM;
+      unsigned prev_handles = live_handles;
+      CHECK(powervr_submit_batch(&ctx, batch, &payload) == POWERVR_SUBMIT_REJECTED);
+      CHECK(imported_handle && submits == 1 && live_handles == prev_handles);
+      CHECK(!imports && !fence_exports && !ctx.unproven && !batch->access_tracked);
+   } else {
+      CHECK(false);
+   }
+
+   powervr_batch_destroy(batch);
+   CHECK(list_is_empty(&screen->accesses));
+   check_shared = false;
+   screen->base.fence_get_fd = saved_get_fd;
 }
 
 static void
@@ -1261,6 +1578,10 @@ int main(void)
    powervr_vs_pds_cache_fini(&ctx.vs_pds_cache);
    for (unsigned i = 0; i < ARRAY_SIZE(screen.pds_templates); i++)
       ralloc_free(screen.pds_templates[i]);
+   test_shared_sync(&screen);
+   const char *regression = getenv("POWERVR_SYNC_REGRESSION");
+   if (regression)
+      test_sync_regression(&screen, regression);
    simple_mtx_destroy(&screen.program_lock);
    simple_mtx_destroy(&screen.writer_lock);
    powervr_sync_fini(&screen);
