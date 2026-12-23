@@ -1004,6 +1004,35 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
                  .mcu_cache_mode_ld = get_ld_cache_mode(intr));
 }
 
+static bool inline_ubo_can_forward(const nir_intrinsic_instr *intr)
+{
+   if (!list_is_singular(&intr->def.uses))
+      return false;
+
+   nir_foreach_use (use, &intr->def) {
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->block != intr->instr.block || instr->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         return false;
+
+      switch (alu->op) {
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_frcp:
+      case nir_op_frsq:
+         return use == &alu->src[0].src;
+      case nir_op_ffma:
+         return use == &alu->src[0].src || use == &alu->src[2].src;
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
 static pco_instr *trans_load_common_store(trans_ctx *tctx,
                                           nir_intrinsic_instr *intr,
                                           pco_ref dest,
@@ -1034,6 +1063,13 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
       assert(offset < range->count);
 
       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
+      /* Inline UBO SH is immutable throughout the shader. Let the usual
+       * MOV propagation consume it directly when the ALU port admits SH. */
+      if (tctx->stage == MESA_SHADER_FRAGMENT && !tctx->shader->is_internal &&
+          intr->intrinsic == nir_intrinsic_load_ubo && chans == 1 &&
+          src.val <= ROGUE_MAX_REG_OFFSET && inline_ubo_can_forward(intr))
+         return pco_mov(&tctx->b, dest, src);
+
       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
    }
 

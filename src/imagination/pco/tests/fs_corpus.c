@@ -164,7 +164,8 @@ test_tint(pco_ctx *ctx)
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_nir_options(),
                                                      "%s", names[variant]);
-      b.shader->info.internal = true;
+      /* Real application fragment, not an internal helper shader. */
+      b.shader->info.internal = false;
       pco_data data = { 0 };
       setup_ubo_data(&data, bindings, inl);
       data.common.preamble.count = dynamic ? 12 : 10;
