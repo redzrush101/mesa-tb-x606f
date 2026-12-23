@@ -12,6 +12,8 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_state.h"
 
+#include "pvr_limits.h"
+
 struct pipe_context;
 struct powervr_batch;
 struct powervr_context;
@@ -23,30 +25,62 @@ struct powervr_variant;
  */
 struct powervr_xfb_state;
 
+/* Whole-primitive capture plan of one draw. start[] is relative to the
+ * target's bound range; bytes[] is a multiple of the group's bytes per
+ * primitive, so all groups capture the same primitive count.
+ */
+struct powervr_xfb_draw {
+   uint64_t generated;
+   uint64_t writable;
+   uint64_t start[PVR_XFB_MAX_BUFFERS];
+   uint64_t bytes[PVR_XFB_MAX_BUFFERS];
+   uint32_t mask;
+};
+
 void powervr_xfb_init(struct pipe_context *pctx);
 void powervr_xfb_fini(struct pipe_context *pctx);
 
-/* Whether the current draw has transform feedback targets and a stream-out
- * program to run.
- */
+/* Whether stream-out is bound and the shader writes outputs at all. */
 bool powervr_xfb_active(struct powervr_context *ctx);
 
-/* Record the one-shot stream-out init record and fill the stream-out fields
- * of the following main PPP record for this draw.
+/* Complete primitives assembled from a vertex count for one topology.
+ * Returns false for unknown topologies instead of assuming triangles.
  */
-bool powervr_xfb_prepare_draw(struct powervr_batch *batch,
-                             struct powervr_variant *variant,
-                             struct powervr_ppp_params *ppp);
+bool powervr_xfb_primitive_count(enum mesa_prim mode, uint64_t count,
+                                uint64_t *out);
 
-/* Record the one-shot stream-out end record after the geometry.
+/* Primitive count over index runs split by primitive restart. */
+bool powervr_xfb_count_restart(enum mesa_prim mode, const void *indices,
+                              uint64_t count, unsigned index_size,
+                              uint32_t cut, uint64_t *out);
+
+/* Compute the capture plan of one draw (generated primitives already
+ * counted). Never emits STM for a referenced but unbound group.
  */
-bool powervr_xfb_finish_draw(struct powervr_batch *batch);
+bool powervr_xfb_plan_draw(struct powervr_context *ctx,
+                          const struct powervr_variant *variant,
+                          uint64_t generated,
+                          struct powervr_xfb_draw *plan);
 
-/* Count one draw for the active transform feedback queries. */
-void powervr_xfb_account_draw(struct powervr_context *ctx,
-                             enum mesa_prim mode,
-                             unsigned count,
-                             unsigned instance_count);
+/* Whether the current plan has a programmed stream-out with capacity. */
+bool powervr_xfb_active_for_draw(struct powervr_context *ctx);
+
+/* Plan of the draw currently being emitted, or NULL. */
+const struct powervr_xfb_draw *
+powervr_xfb_current_plan(struct powervr_context *ctx);
+
+/* Emit the stream-out PDS program and fill the PPP stream-out fields.
+ * Registers every nonempty capture range as a GPU write first.
+ */
+bool powervr_xfb_emit_draw(struct powervr_batch *batch,
+                          const struct powervr_xfb_draw *plan,
+                          struct powervr_ppp_params *ppp);
+
+/* Commit a successfully emitted (or deliberately skipped) draw: advances the
+ * segment counters and the active XFB query from the same plan values.
+ */
+void powervr_xfb_commit_draw(struct powervr_context *ctx,
+                            const struct powervr_xfb_draw *plan);
 
 /* Transform feedback query delegation. */
 bool powervr_xfb_query_begin(struct powervr_context *ctx,

@@ -156,10 +156,10 @@ bool pvr_rogue_uscgen_background_clear(
    return true;
 }
 
-bool pvr_rogue_uscgen_background_load(
+bool pvr_rogue_uscgen_background_load_multi(
    pco_ctx *ctx,
-   enum pipe_format format,
-   unsigned output_dwords,
+   const struct pvr_rogue_bg_load_rt *rts,
+   unsigned count,
    bool msaa,
    struct pvr_rogue_usc_binary *const binary_out)
 {
@@ -169,21 +169,18 @@ bool pvr_rogue_uscgen_background_load(
    pco_data data = { 0 };
    nir_variable *pos;
    nir_def *coords;
-   nir_def *tex_state, *smp_state;
-   pco_smp_params params = { 0 };
-   nir_intrinsic_instr *smp;
    pco_shader *shader;
 
-   data.fs.output_formats[FRAG_RESULT_DATA0] = format;
-   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
-      .start = 0,
-      .count = MAX2(output_dwords, 1),
-   };
+   if (!count || count > PVR_MAX_COLOR_ATTACHMENTS)
+      return false;
 
-   nir_create_variable_with_location(b.shader,
-                                     nir_var_shader_out,
-                                     FRAG_RESULT_DATA0,
-                                     glsl_vec4_type());
+   for (unsigned i = 0; i < count; i++) {
+      data.fs.output_formats[FRAG_RESULT_DATA0 + i] = rts[i].format;
+      data.fs.outputs[FRAG_RESULT_DATA0 + i] = (pco_range){
+         .start = rts[i].reg,
+         .count = MAX2(rts[i].dwords, 1),
+      };
+   }
 
    /* The x/y fragment position comes from the ISP special registers, so the
     * background program needs no varying coefficients.
@@ -195,37 +192,49 @@ bool pvr_rogue_uscgen_background_load(
    pos->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
    coords = nir_channels(&b, nir_load_var(&b, pos), 0x3);
 
-   /* Image record (state at 0, metadata at 4) and sampler record (state at
-    * 12) as laid out by the texture uniform program.
-    */
-   tex_state = nir_load_preamble(&b, 4, 32, .base = 0);
-   smp_state = nir_load_preamble(&b, 4, 32, .base = 12);
+   for (unsigned i = 0; i < count; i++) {
+      /* Image record (state at 0, metadata at 4) and sampler record (state
+       * at 12) as laid out by the texture uniform program, one 28-DW record
+       * per densely indexed target.
+       */
+      nir_def *tex_state =
+         nir_load_preamble(&b, 4, 32, .base = 28 * i);
+      nir_def *smp_state =
+         nir_load_preamble(&b, 4, 32, .base = 28 * i + 12);
+      const bool is_sint = util_format_is_pure_sint(rts[i].format);
+      const bool is_uint = util_format_is_pure_uint(rts[i].format);
+      const bool is_int = is_sint || is_uint;
+      const nir_alu_type type = is_sint ? nir_type_int32
+                              : is_uint ? nir_type_uint32
+                                        : nir_type_float32;
 
-   params = (pco_smp_params){
-      .tex_state = tex_state,
-      .smp_state = smp_state,
-      .dest_type = nir_type_float32,
-      .sampler_dim = GLSL_SAMPLER_DIM_2D,
-      .nncoords = true,
-      .coords = coords,
-   };
-   /* Multisampled attachments need each covered sample's own stored value.
-    * The kick runs at full sample rate, so the sample ID is the current
-    * sample and the TPU selects that plane through the lookup word.
-    */
-   if (msaa)
-      params.ms_index = nir_load_sample_id(&b);
-   smp = pco_emit_nir_smp(&b, &params);
+      pco_smp_params params = {
+         .tex_state = tex_state,
+         .smp_state = smp_state,
+         .dest_type = type,
+         .sampler_dim = GLSL_SAMPLER_DIM_2D,
+         .nncoords = true,
+         .coords = coords,
+      };
+      /* Multisampled attachments need each covered sample's own stored
+       * value. The kick runs at full sample rate, so the sample ID is the
+       * current sample and the TPU selects that plane through the lookup
+       * word.
+       */
+      if (msaa)
+         params.ms_index = nir_load_sample_id(&b);
+      nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);
 
-   nir_store_output(&b,
-                    nir_channels(&b, &smp->def, 0xf),
-                    nir_imm_int(&b, 0),
-                    .base = 0,
-                    .component = 0,
-                    .src_type = nir_type_float32,
-                    .write_mask = 0xf,
-                    .io_semantics.location = FRAG_RESULT_DATA0,
-                    .io_semantics.num_slots = 1);
+      nir_store_output(&b,
+                       nir_channels(&b, &smp->def, 0xf),
+                       nir_imm_int(&b, 0),
+                       .base = 0,
+                       .component = 0,
+                       .src_type = is_int ? type : nir_type_float32,
+                       .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0 + i,
+                       .io_semantics.num_slots = 1);
+   }
 
    nir_jump(&b, nir_jump_return);
 
@@ -235,6 +244,23 @@ bool pvr_rogue_uscgen_background_load(
 
    pvr_rogue_usc_binary_init(shader, binary_out);
    return true;
+}
+
+bool pvr_rogue_uscgen_background_load(
+   pco_ctx *ctx,
+   enum pipe_format format,
+   unsigned output_dwords,
+   bool msaa,
+   struct pvr_rogue_usc_binary *const binary_out)
+{
+   const struct pvr_rogue_bg_load_rt rt = {
+      .format = format,
+      .reg = 0,
+      .dwords = output_dwords,
+   };
+
+   return pvr_rogue_uscgen_background_load_multi(ctx, &rt, 1, msaa,
+                                                 binary_out);
 }
 
 bool pvr_rogue_uscgen_color_clear(

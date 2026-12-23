@@ -48,6 +48,26 @@ bool pvr_rogue_uscgen_background_clear(pco_ctx *ctx,
                                       unsigned dwords,
                                       struct pvr_rogue_usc_binary *binary_out);
 
+/* One render target of a sparse background load: its native surface format
+ * and the PBE output register range it feeds.
+ */
+struct pvr_rogue_bg_load_rt {
+   enum pipe_format format;
+   unsigned reg;
+   unsigned dwords;
+};
+
+/* Background load program for a sparse set of render targets. Each densely
+ * indexed target owns its image record at shared register 28*i and sampler
+ * record at 28*i+12, and stores to FRAG_RESULT_DATA0+i.
+ */
+bool pvr_rogue_uscgen_background_load_multi(
+   pco_ctx *ctx,
+   const struct pvr_rogue_bg_load_rt *rts,
+   unsigned count,
+   bool msaa,
+   struct pvr_rogue_usc_binary *binary_out);
+
 /* Background load program: samples the current render target using the image
  * record at shared registers 0..3 and the sampler record at 12..15, writing
  * the result to output register zero. Used to seed the tile buffer with the

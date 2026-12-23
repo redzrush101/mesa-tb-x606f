@@ -722,7 +722,8 @@ powervr_blit_render(struct pipe_context *pctx,
        dst_box->width == (int)fb.width && dst_box->height == (int)fb.height &&
        !alpha_blend && !scissor_enable && (mask & 0xf) == 0xf &&
        powervr_batch_ensure(ctx))
-      ctx->recording->color_initialized = true;
+      powervr_batch_note_color(ctx->recording, BITFIELD_BIT(0),
+                               BITFIELD_BIT(0));
 
    info.mode = MESA_PRIM_TRIANGLE_STRIP;
    info.instance_count = 1;

@@ -34,8 +34,9 @@ struct powervr_query_segment {
 struct powervr_query_generation {
    struct util_dynarray segments;
 
-   /* Result is cached once every segment completed so a second
-    * get_query_result returns the same value after the slots are released.
+   /* Accumulated value of the removed prefix segments. Once every segment is
+    * folded the result is cached, so a repeated get_query_result returns the
+    * same value without rereading (possibly reused) slots.
     */
    uint64_t result;
    bool ready;
@@ -78,6 +79,11 @@ struct powervr_query_state {
     */
    struct list_head queries;
 
+   /* Queries whose last completion could not be proved on destroy. Their
+    * slots stay owned until a later sweep proves them complete.
+    */
+   struct list_head orphaned_queries;
+
    /* GL conditional render state. */
    struct pipe_query *render_cond_query;
    bool render_cond_condition;
@@ -87,12 +93,14 @@ struct powervr_query_state {
 void powervr_query_init(struct pipe_context *pctx);
 void powervr_query_fini(struct pipe_context *pctx);
 
-/* Reserve the visibility slot of this batch (once per batch) and return the
- * visreg value for TA_STATE_ISPCTL. Returns UINT32_MAX when no query is
- * active.
+/* Reserve the visibility slot of this batch (once per batch). Returns true
+ * with *slot_out = UINT32_MAX when no query is active, and false when a slot
+ * is required but unavailable: the draw must then be rejected rather than
+ * silently disabling visibility.
  */
-uint32_t powervr_query_prepare_batch(struct powervr_context *ctx,
-                                    struct powervr_batch *batch);
+bool powervr_query_prepare_batch(struct powervr_context *ctx,
+                                struct powervr_batch *batch,
+                                uint32_t *slot_out);
 
 /* Attach the batch fence to the visibility segment it used, if any. */
 void powervr_query_batch_submitted(struct powervr_context *ctx,

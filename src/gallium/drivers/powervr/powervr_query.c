@@ -71,23 +71,64 @@ powervr_vis_slot_read(struct powervr_context *ctx, uint32_t slot)
    return ctx->query.vis_map[slot];
 }
 
+static struct powervr_query_generation *
+powervr_query_current_generation(struct powervr_query *q);
+
 static bool
-powervr_query_segments_done(struct powervr_query_generation *gen, bool wait)
+powervr_query_fold_prefix(struct powervr_context *ctx,
+                          struct powervr_query_generation *gen,
+                          bool wait,
+                          bool active)
 {
-   util_dynarray_foreach (&gen->segments, struct powervr_query_segment, seg) {
-      if (!seg->fence)
+   const unsigned seg_size = sizeof(struct powervr_query_segment);
+   const unsigned count = gen->segments.size / seg_size;
+   unsigned folded = 0;
+   uint64_t value = gen->result;
+
+   for (unsigned i = 0; i < count; i++) {
+      struct powervr_query_segment *seg =
+         util_dynarray_element(&gen->segments, struct powervr_query_segment, i);
+
+      if (seg->slot == UINT32_MAX) {
+         /* Explicit abort: no slot, no fence. */
+         folded++;
          continue;
+      }
 
-      struct powervr_screen *screen =
-         ((struct powervr_fence *)seg->fence)->screen;
+      /* A live slot with no fence is still recording, not completed. */
+      if (!seg->fence)
+         break;
 
-      if (!powervr_fence_wait(screen,
-                              seg->fence,
+      struct powervr_fence *f = (struct powervr_fence *)seg->fence;
+
+      if (!powervr_fence_wait(f->screen, seg->fence,
                               wait ? OS_TIMEOUT_INFINITE : 0))
-         return false;
+         break;
+
+      value += powervr_vis_slot_read(ctx, seg->slot);
+      powervr_vis_slot_free(ctx, seg->slot);
+      ctx->base.screen->fence_reference(ctx->base.screen, &seg->fence, NULL);
+      seg->slot = UINT32_MAX;
+      folded++;
    }
 
-   return true;
+   gen->result = value;
+
+   /* One compaction per call instead of a second pass over the array. */
+   if (folded) {
+      memmove(gen->segments.data,
+              (uint8_t *)gen->segments.data + (size_t)folded * seg_size,
+              gen->segments.size - (size_t)folded * seg_size);
+      gen->segments.size -= (size_t)folded * seg_size;
+   }
+
+   /* End/read finalize only after no segments are left; the active
+    * generation can be folded but never becomes ready.
+    */
+   if (!gen->segments.size && !active)
+      gen->ready = true;
+
+   return gen->ready;
 }
 
 static void
@@ -105,33 +146,76 @@ powervr_query_generation_release(struct powervr_context *ctx,
    }
 
    util_dynarray_fini(&gen->segments);
+   gen->segments = (struct util_dynarray){ 0 };
 }
 
-static bool
-powervr_query_generation_complete(struct powervr_context *ctx,
-                                  struct powervr_query_generation *gen)
+/* Drop generations that already delivered their result, preserving the
+ * current index. */
+static void
+powervr_query_compact(struct powervr_context *ctx, struct powervr_query *q)
 {
-   if (gen->ready)
-      return true;
+   const unsigned gen_size = sizeof(struct powervr_query_generation);
+   const unsigned count = q->generations.size / gen_size;
+   unsigned dst = 0;
 
-   if (!powervr_query_segments_done(gen, false))
-      return false;
+   for (unsigned i = 0; i < count; i++) {
+      struct powervr_query_generation *gen =
+         util_dynarray_element(&q->generations,
+                               struct powervr_query_generation, i);
 
-   uint64_t value = 0;
+      if (i != q->current && gen->ready) {
+         powervr_query_generation_release(ctx, gen);
+         continue;
+      }
 
-   util_dynarray_foreach (&gen->segments, struct powervr_query_segment, seg) {
-      if (seg->slot != UINT32_MAX)
-         value += powervr_vis_slot_read(ctx, seg->slot);
+      if (dst != i) {
+         struct powervr_query_generation *out =
+            util_dynarray_element(&q->generations,
+                                  struct powervr_query_generation, dst);
+         *out = *gen;
+
+         if (q->current == i)
+            q->current = dst;
+      }
+
+      dst++;
    }
 
-   gen->result = value;
-   gen->ready = true;
-
-   return true;
+   q->generations.size = (size_t)dst * gen_size;
 }
 
-/* Release every completed generation of every query so their visibility
- * slots become reusable. Only called when the bank is full.
+static void
+powervr_query_reap_orphans(struct powervr_context *ctx)
+{
+   struct powervr_query_state *qs = &ctx->query;
+
+   list_for_each_entry_safe (struct powervr_query, q, &qs->orphaned_queries,
+                             link) {
+      bool done = true;
+
+      util_dynarray_foreach (&q->generations, struct powervr_query_generation,
+                            gen) {
+         if (!gen->ready && !powervr_query_fold_prefix(ctx, gen, false, false)) {
+            done = false;
+            break;
+         }
+      }
+
+      if (!done)
+         continue;
+
+      util_dynarray_foreach (&q->generations, struct powervr_query_generation,
+                            gen)
+         powervr_query_generation_release(ctx, gen);
+
+      util_dynarray_fini(&q->generations);
+      list_del(&q->link);
+      FREE(q);
+   }
+}
+
+/* Fold every completed prefix of every query so their visibility slots become
+ * reusable. The active generation may be folded, but cannot become ready.
  */
 static void
 powervr_query_sweep(struct powervr_context *ctx)
@@ -139,18 +223,23 @@ powervr_query_sweep(struct powervr_context *ctx)
    struct powervr_query_state *qs = &ctx->query;
 
    list_for_each_entry (struct powervr_query, q, &qs->queries, link) {
-      if (q->active)
-         continue;
+      struct powervr_query_generation *current =
+         powervr_query_current_generation(q);
 
       util_dynarray_foreach (&q->generations, struct powervr_query_generation,
                             gen) {
          if (gen->ready)
             continue;
 
-         if (powervr_query_generation_complete(ctx, gen))
-            powervr_query_generation_release(ctx, gen);
+         const bool active = q->active && gen == current;
+
+         powervr_query_fold_prefix(ctx, gen, false, active);
       }
+
+      powervr_query_compact(ctx, q);
    }
+
+   powervr_query_reap_orphans(ctx);
 }
 
 static struct powervr_query_generation *
@@ -233,17 +322,39 @@ powervr_destroy_query(struct pipe_context *pctx, struct pipe_query *pq)
 {
    struct powervr_context *ctx = powervr_context(pctx);
    struct powervr_query *q = (struct powervr_query *)pq;
+   bool proven = true;
 
    if (q->active)
       pctx->end_query(pctx, pq);
 
-   /* Every segment must be final before its slot can be reused. */
+   /* Geometry recorded so far must be submitted before completion can be
+    * judged.
+    */
+   powervr_query_flush(ctx);
+
+   /* Every segment must be final before its slot can be reused. A query
+    * whose completion cannot be proved moves to the orphan list: its slots
+    * stay owned until a later sweep proves them.
+    */
    util_dynarray_foreach (&q->generations, struct powervr_query_generation,
                          gen) {
-      if (!gen->ready)
-         powervr_query_segments_done(gen, true);
-      powervr_query_generation_release(ctx, gen);
+      if (!gen->ready &&
+          !powervr_query_fold_prefix(ctx, gen, true, false)) {
+         proven = false;
+         break;
+      }
    }
+
+   if (!proven) {
+      mesa_loge("powervr: query completion unproven; retaining its slots");
+      list_del(&q->link);
+      list_addtail(&q->link, &ctx->query.orphaned_queries);
+      return;
+   }
+
+   util_dynarray_foreach (&q->generations, struct powervr_query_generation,
+                         gen)
+      powervr_query_generation_release(ctx, gen);
 
    util_dynarray_fini(&q->generations);
    list_del(&q->link);
@@ -268,6 +379,9 @@ powervr_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
       if (!powervr_xfb_query_begin(ctx, q->type, 0))
          return false;
    } else {
+      /* A new begin before the previous result was fetched keeps the old
+       * generation alive; drop only generations that already delivered. */
+      powervr_query_compact(ctx, q);
       powervr_query_new_generation(q);
       ctx->query.active = q;
    }
@@ -320,16 +434,13 @@ powervr_get_query_result(struct pipe_context *pctx,
 
    if (!gen->ready) {
       if (wait) {
-         if (!powervr_query_segments_done(gen, true))
+         if (!powervr_query_fold_prefix(ctx, gen, true, false))
             return false;
-      } else if (!powervr_query_generation_complete(ctx, gen)) {
+      } else if (!powervr_query_fold_prefix(ctx, gen, false, false)) {
          /* Kick the work but never block or read a pending counter. */
          powervr_query_flush(ctx);
          return false;
       }
-
-      if (!powervr_query_generation_complete(ctx, gen))
-         return false;
    }
 
    switch (q->type) {
@@ -412,33 +523,48 @@ powervr_query_render_condition(struct powervr_context *ctx)
    return result.b == qs->render_cond_condition;
 }
 
-uint32_t
+bool
 powervr_query_prepare_batch(struct powervr_context *ctx,
-                            struct powervr_batch *batch)
+                            struct powervr_batch *batch,
+                            uint32_t *slot_out)
 {
    struct powervr_query_state *qs = &ctx->query;
    struct powervr_query *q = qs->active;
    struct powervr_query_generation *gen;
 
-   if (!q || qs->paused)
-      return UINT32_MAX;
+   *slot_out = UINT32_MAX;
 
-   if (batch->vis_slot != UINT32_MAX)
-      return batch->vis_slot;
+   if (!q || qs->paused)
+      return true;
+
+   if (batch->vis_slot != UINT32_MAX) {
+      *slot_out = batch->vis_slot;
+      return true;
+   }
 
    gen = powervr_query_current_generation(q);
    if (!gen)
-      return UINT32_MAX;
+      return false;
 
    uint32_t slot = powervr_vis_slot_alloc(ctx);
-   if (slot == UINT32_MAX) {
-      if (!powervr_context_wait_idle(ctx))
-         return UINT32_MAX;
 
+   if (slot == UINT32_MAX) {
+      /* Poll-fold everything first; only then block on the oldest submitted
+       * blocking prefix (or the whole context once) and retry once.
+       */
       powervr_query_sweep(ctx);
       slot = powervr_vis_slot_alloc(ctx);
-      if (slot == UINT32_MAX)
-         return UINT32_MAX;
+
+      if (slot == UINT32_MAX) {
+         if (!powervr_context_wait_idle(ctx))
+            return false;
+
+         powervr_query_sweep(ctx);
+         slot = powervr_vis_slot_alloc(ctx);
+
+         if (slot == UINT32_MAX)
+            return false;
+      }
    }
 
    /* The visibility bank is written by the fragment job, so it belongs to
@@ -446,7 +572,7 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
     */
    if (!powervr_batch_add_bo(batch, ctx->query.vis_bo, true)) {
       powervr_vis_slot_free(ctx, slot);
-      return UINT32_MAX;
+      return false;
    }
 
    struct powervr_query_segment seg = {
@@ -457,7 +583,9 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
    batch->vis_slot = slot;
    batch->vis_query = q;
 
-   return slot;
+   *slot_out = slot;
+
+   return true;
 }
 
 void
@@ -528,6 +656,7 @@ powervr_query_init(struct pipe_context *pctx)
    int ret;
 
    list_inithead(&qs->queries);
+   list_inithead(&qs->orphaned_queries);
 
    pctx->create_query = powervr_create_query;
    pctx->destroy_query = powervr_destroy_query;
@@ -603,16 +732,33 @@ powervr_query_fini(struct pipe_context *pctx)
    struct powervr_context *ctx = powervr_context(pctx);
    struct powervr_query_state *qs = &ctx->query;
 
-   if (qs->vis_map)
-      pvr_drm_bo_unmap(qs->vis_bo, false);
+   /* Only drop the bank mapping and its owners once the render is confirmed
+    * idle; otherwise retain them rather than unmap live memory.
+    */
+   const bool idle = powervr_context_wait_idle(ctx);
 
-   if (qs->vis_vma) {
-      pvr_drm_vma_unmap(qs->vis_vma);
-      pvr_drm_vma_free(qs->vis_vma);
+   /* A last chance to prove orphaned completions. */
+   powervr_query_reap_orphans(ctx);
+
+   if (!idle) {
+      mesa_loge("powervr: query teardown could not prove the GPU is idle; "
+                "retaining the visibility bank");
+   } else {
+      if (qs->vis_map)
+         pvr_drm_bo_unmap(qs->vis_bo, false);
+
+      if (qs->vis_vma) {
+         pvr_drm_vma_unmap(qs->vis_vma);
+         pvr_drm_vma_free(qs->vis_vma);
+      }
+
+      if (qs->vis_bo)
+         pvr_drm_bo_unref(qs->vis_bo);
    }
 
-   if (qs->vis_bo)
-      pvr_drm_bo_unref(qs->vis_bo);
+   qs->vis_map = NULL;
+   qs->vis_vma = NULL;
+   qs->vis_bo = NULL;
 
    free(qs->vis_used);
    qs->vis_used = NULL;

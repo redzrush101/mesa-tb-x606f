@@ -46,6 +46,7 @@
 #include "powervr_sampler.h"
 #include "powervr_transfer.h"
 #include "powervr_vdm.h"
+#include "powervr_xfb.h"
 #include "powervr_vs_pds.h"
 
 #include "pdsc/pdsc.h"
@@ -1266,6 +1267,116 @@ test_transfer_sync_flags(void)
             DMA_BUF_SYNC_READ);
 }
 
+/* Whole-primitive XFB accounting: each topology assembles a different
+ * number of complete primitives, and restart splits index runs. */
+static void
+test_xfb_counts(void)
+{
+   uint64_t out = 0;
+
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_POINTS, 5, &out));
+   CHECK_EQ(out, 5);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_LINES, 5, &out));
+   CHECK_EQ(out, 2);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_LINE_STRIP, 5, &out));
+   CHECK_EQ(out, 4);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_LINE_STRIP, 0, &out));
+   CHECK_EQ(out, 0);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_LINE_LOOP, 5, &out));
+   CHECK_EQ(out, 5);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_LINE_LOOP, 1, &out));
+   CHECK_EQ(out, 0);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_TRIANGLES, 8, &out));
+   CHECK_EQ(out, 2);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_TRIANGLE_STRIP, 2, &out));
+   CHECK_EQ(out, 0);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_TRIANGLE_STRIP, 5, &out));
+   CHECK_EQ(out, 3);
+   CHECK(powervr_xfb_primitive_count(MESA_PRIM_TRIANGLE_FAN, 5, &out));
+   CHECK_EQ(out, 3);
+   /* Unknown topologies are rejected, not treated as triangles. */
+   CHECK(!powervr_xfb_primitive_count(MESA_PRIM_QUADS, 8, &out));
+
+   /* Restart splits runs; consecutive and trailing cuts count empty runs. */
+   {
+      const uint16_t idx[] = { 1, 2, 0, 1, 2, 3, 0 };
+
+      CHECK(powervr_xfb_count_restart(MESA_PRIM_TRIANGLE_STRIP, idx,
+                                      ARRAY_SIZE(idx), 2, 0, &out));
+      /* [1,2] = 0, [1,2,3] = 1, trailing empty run = 0. */
+      CHECK_EQ(out, 1);
+   }
+   {
+      /* A cut value that the u8 element width cannot represent never
+       * matches.
+       */
+      const uint8_t idx[] = { 0xad, 0xde, 0xad, 0xde };
+
+      CHECK(powervr_xfb_count_restart(MESA_PRIM_TRIANGLES, idx,
+                                      ARRAY_SIZE(idx), 1, 0xdead, &out));
+      CHECK_EQ(out, 1);
+   }
+   {
+      const uint32_t idx[] = { 5, 6, 7, 0xffffffffu, 8, 9, 10 };
+
+      CHECK(powervr_xfb_count_restart(MESA_PRIM_TRIANGLES, idx,
+                                      ARRAY_SIZE(idx), 4, 0xffffffffu,
+                                      &out));
+      CHECK_EQ(out, 2);
+   }
+   /* Unaligned u16 loads and invalid element widths. */
+   {
+      const uint8_t raw[] = { 0xff, 1, 0, 2, 0, 3, 0, 0xff, 4, 0, 5, 0 };
+
+      /* Elements: 0x01ff (cut), then five vertices -> one triangle. */
+      CHECK(powervr_xfb_count_restart(MESA_PRIM_TRIANGLES, raw, 6, 2,
+                                      0x01ff, &out));
+      CHECK_EQ(out, 1);
+      CHECK(!powervr_xfb_count_restart(MESA_PRIM_TRIANGLES, raw, 4, 3, 0,
+                                       &out));
+      CHECK(!powervr_xfb_count_restart(MESA_PRIM_TRIANGLES, NULL, 1, 2, 0,
+                                       &out));
+   }
+}
+
+/* Sparse MRT load plan: register ranges follow the prefix sum over present
+ * attachments, and untouched slots produce no record. */
+static void
+test_bg_load_plan(void)
+{
+   const struct powervr_attachment atts[4] = {
+      { .present = true, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
+      { .present = false, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
+      { .present = true, .format = PIPE_FORMAT_R16G16B16A16_FLOAT },
+      { .present = true, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
+   };
+   struct pvr_rogue_bg_load_rt rts[4];
+
+   CHECK_EQ(powervr_bg_load_plan(atts, 4, BITFIELD_BIT(2) | BITFIELD_BIT(3),
+                                rts, ARRAY_SIZE(rts)),
+            2);
+   CHECK_EQ(rts[0].format, PIPE_FORMAT_R16G16B16A16_FLOAT);
+   CHECK_EQ(rts[0].reg, 1);
+   CHECK_EQ(rts[0].dwords, 2);
+   CHECK_EQ(rts[1].reg, 3);
+   CHECK_EQ(rts[1].dwords, 1);
+
+   /* Slot 3 alone still starts at its prefix register, not zero. */
+   CHECK_EQ(powervr_bg_load_plan(atts, 4, BITFIELD_BIT(3), rts,
+                                ARRAY_SIZE(rts)),
+            1);
+   CHECK_EQ(rts[0].reg, 3);
+
+   CHECK_EQ(powervr_bg_load_plan(atts, 4, 0, rts, ARRAY_SIZE(rts)), 0);
+
+   /* A bounded output array never overflows. */
+   CHECK_EQ(powervr_bg_load_plan(atts, 4,
+                                BITFIELD_BIT(0) | BITFIELD_BIT(2) |
+                                   BITFIELD_BIT(3),
+                                rts, 1),
+            1);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -1285,6 +1396,8 @@ int main(void)
    test_layout();
    test_layout_external_pitch();
    test_transfer_sync_flags();
+   test_xfb_counts();
+   test_bg_load_plan();
    test_point_sampler();
    test_x8_formats();
    test_pds_size_units();

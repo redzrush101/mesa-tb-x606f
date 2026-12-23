@@ -90,6 +90,11 @@ struct powervr_draw_params {
    uint32_t base_vertex;
 
    unsigned max_vertex;
+
+   /* Complete primitives this logical draw assembles, for XFB accounting
+    * and queries even when nothing is captured.
+    */
+   uint64_t xfb_generated;
 };
 
 static pvr_dev_addr_t
@@ -1233,7 +1238,7 @@ powervr_emit_vs_descriptor(struct powervr_batch *batch,
       ROGUE_VDMCTRL_PDS_STATE0_pack(state0_out, &state0);
 
       state1.pds_data_addr = PVR_DEV_ADDR(descriptor.data_offset);
-      if (powervr_xfb_active(ctx)) {
+      if (powervr_xfb_active_for_draw(ctx)) {
          /* The stream-out PDS program follows the descriptor program. */
          state1.sd_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
          state1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
@@ -1834,16 +1839,27 @@ powervr_emit_ppp(struct powervr_batch *batch,
          skip_fs && !powervr_fs_writes_color(variant, fb);
    }
 
-   params.visreg = powervr_query_prepare_batch(ctx, batch);
-   params.vistest = params.visreg != UINT32_MAX;
-   /* The 14-bit ISPCTL.visreg field is packed even when the visibility test
-    * is disabled; never feed it the no-query sentinel.
-    */
-   if (!params.vistest)
-      params.visreg = 0;
+   {
+      uint32_t vis_slot;
 
-   if (!powervr_xfb_prepare_draw(batch, variant, &params))
-      return false;
+      if (!powervr_query_prepare_batch(ctx, batch, &vis_slot))
+         return false;
+
+      params.visreg = vis_slot;
+      params.vistest = vis_slot != UINT32_MAX;
+      /* The 14-bit ISPCTL.visreg field is packed even when the visibility
+       * test is disabled; never feed it the no-query sentinel.
+       */
+      if (!params.vistest)
+         params.visreg = 0;
+   }
+
+   {
+      const struct powervr_xfb_draw *plan = powervr_xfb_current_plan(ctx);
+
+      if (plan && !powervr_xfb_emit_draw(batch, plan, &params))
+         return false;
+   }
 
    word_count = powervr_ppp_pack_draw(ppp, &params);
 
@@ -1979,21 +1995,39 @@ powervr_emit_draw(struct powervr_batch *batch,
    struct powervr_vs_pds_out vs = { 0 };
    struct powervr_fs_pds fs = { 0 };
    struct pipe_scissor_state rect;
+   struct powervr_xfb_draw xfb_plan = { 0 };
    uint32_t vs_desc_state0, vs_desc_state1, vs_desc_state2;
    uint32_t fs_meta;
    bool ok = false;
 
+   /* The capture plan must exist before the VS descriptor decides whether a
+    * stream-out PDS program follows it.
+    */
+   if (!powervr_xfb_plan_draw(ctx, variant, params->xfb_generated,
+                              &xfb_plan))
+      return false;
+
    powervr_draw_scissor_rect(ctx, params->prim, &rect);
-   if (rect.minx >= rect.maxx || rect.miny >= rect.maxy)
+   if (rect.minx >= rect.maxx || rect.miny >= rect.maxy) {
+      /* Nothing is rasterized, but the primitives were still assembled:
+       * account generated primitives and zero writes. */
+      xfb_plan.writable = 0;
+      memset(xfb_plan.bytes, 0, sizeof(xfb_plan.bytes));
+      powervr_xfb_commit_draw(ctx, &xfb_plan);
       return true;
+   }
 
    /* Culling both faces rejects every primitive that has a facing; points
     * and lines are not culled.
     */
    if (ctx->rasterizer &&
        ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK &&
-       powervr_prim_has_facing(params->prim))
+       powervr_prim_has_facing(params->prim)) {
+      xfb_plan.writable = 0;
+      memset(xfb_plan.bytes, 0, sizeof(xfb_plan.bytes));
+      powervr_xfb_commit_draw(ctx, &xfb_plan);
       return true;
+   }
 
    /* One fragment stream carries every draw of the batch, so a single
     * blended draw disables pixel merging for all of them. */
@@ -2098,9 +2132,6 @@ powervr_emit_draw(struct powervr_batch *batch,
 
    powervr_vdm_emit_index(&batch->vdm, &params->index);
 
-   if (!powervr_xfb_finish_draw(batch))
-      goto out;
-
    for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
       if (!batch->fb->att[i].present)
          continue;
@@ -2111,6 +2142,12 @@ powervr_emit_draw(struct powervr_batch *batch,
 
    batch->has_draws = true;
    batch->has_color_writes |= batch->fb->nr_atts != 0;
+
+   /* Only a complete draw commits the stream-out write pointers and the
+    * query counters.
+    */
+   powervr_xfb_commit_draw(ctx, &xfb_plan);
+
    ok = true;
 
 out:
@@ -2194,13 +2231,31 @@ powervr_wide_mrt_replay_needed(const struct powervr_context *ctx)
    return ctx->fb && powervr_fb_color_dwords(ctx->fb) > max_src_regs;
 }
 
+static bool
+powervr_replay_bo_is_attachment(struct powervr_context *ctx,
+                               struct pvr_drm_bo *bo)
+{
+   if (!bo)
+      return false;
+
+   for (unsigned j = 0; j < ctx->fb->nr_atts; j++) {
+      if (ctx->fb->att[j].present && ctx->fb->base.cbufs[j].texture &&
+          powervr_resource(ctx->fb->base.cbufs[j].texture)->bo == bo)
+         return true;
+   }
+
+   return false;
+}
+
 /* Replaying a draw once per color target is only valid when no state makes
  * the duplication observable: depth/stencil writes, occlusion queries,
- * transform feedback, shader buffer/image writes, or a sampled texture that
- * aliases a render target.
+ * transform feedback, shader writes, or any resource that aliases a render
+ * target BO. Aliases are checked by BO identity, not pipe-resource identity:
+ * distinct offsets or views of one BO still repeat side effects.
  */
 static bool
-powervr_can_replay_wide_mrt(struct powervr_context *ctx)
+powervr_can_replay_wide_mrt(struct powervr_context *ctx,
+                            const struct pipe_draw_info *info)
 {
    if (ctx->fb->has_zs)
       return false;
@@ -2211,22 +2266,61 @@ powervr_can_replay_wide_mrt(struct powervr_context *ctx)
    if (powervr_xfb_active(ctx))
       return false;
 
-   if (ctx->fs && ctx->fs->nir->info.writes_memory)
+   if ((ctx->vs && ctx->vs->nir->info.writes_memory) ||
+       (ctx->fs && ctx->fs->nir->info.writes_memory))
       return false;
 
    for (unsigned stage = 0; stage < MESA_SHADER_STAGES; stage++) {
       for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++) {
          const struct pipe_sampler_view *view = ctx->sampler_views[stage][i];
 
-         if (!view || !view->texture)
-            continue;
+         if (view && view->texture &&
+             powervr_replay_bo_is_attachment(
+                ctx, powervr_resource(view->texture)->bo))
+            return false;
+      }
 
-         for (unsigned j = 0; j < ctx->fb->nr_atts; j++) {
-            if (ctx->fb->base.cbufs[j].texture == view->texture)
-               return false;
-         }
+      for (unsigned i = 0; i < ctx->stage[stage].num_images; i++) {
+         const struct pipe_image_view *iv = &ctx->stage[stage].images[i];
+
+         if (iv->resource &&
+             powervr_replay_bo_is_attachment(
+                ctx, powervr_resource(iv->resource)->bo))
+            return false;
+      }
+
+      for (unsigned i = 0; i < ctx->stage[stage].num_shader_buffers; i++) {
+         const struct pipe_shader_buffer *sb =
+            &ctx->stage[stage].shader_buffers[i];
+
+         if (sb->buffer &&
+             powervr_replay_bo_is_attachment(
+                ctx, powervr_resource(sb->buffer)->bo))
+            return false;
+      }
+
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->stage[stage].const_bufs); i++) {
+         const struct pipe_constant_buffer *cb =
+            &ctx->stage[stage].const_bufs[i];
+
+         if (cb->buffer &&
+             powervr_replay_bo_is_attachment(
+                ctx, powervr_resource(cb->buffer)->bo))
+            return false;
       }
    }
+
+   for (unsigned i = 0; i < ctx->num_vbufs; i++) {
+      struct pipe_resource *vb = ctx->vbufs[i].buffer.resource;
+
+      if (vb && powervr_replay_bo_is_attachment(ctx, powervr_resource(vb)->bo))
+         return false;
+   }
+
+   if (info->index_size && info->index.resource &&
+       powervr_replay_bo_is_attachment(
+          ctx, powervr_resource(info->index.resource)->bo))
+      return false;
 
    return true;
 }
@@ -2279,20 +2373,19 @@ powervr_replay_wide_mrt(struct powervr_context *ctx,
       }
 
       powervr_batch_add_variant(ctx->recording, variant);
-      ctx->recording->rt_store_mask |= variant->fs_rt_mask;
-
-      if (ctx->fb->nr_present) {
-         const unsigned load_rt = powervr_framebuffer_first_rt(ctx->fb);
-
-         if (!ctx->recording->color_initialized) {
-            ctx->recording->needs_color_load = true;
-            ctx->recording->rt_load_mask |= BITFIELD_BIT(load_rt);
-         }
-         ctx->recording->color_initialized = true;
-      }
 
       params->variant = variant;
-      powervr_emit_draw(ctx->recording, variant, params);
+      if (powervr_emit_draw(ctx->recording, variant, params)) {
+         uint32_t present = 0;
+
+         for (unsigned i = 0; i < ctx->fb->nr_atts; i++) {
+            if (ctx->fb->att[i].present)
+               present |= BITFIELD_BIT(i);
+         }
+
+         powervr_batch_note_color(ctx->recording,
+                                  variant->fs_rt_mask & present, 0);
+      }
       powervr_variant_unref(ctx, variant);
       powervr_context_flush(ctx, NULL, 0);
    }
@@ -2350,6 +2443,13 @@ powervr_draw_direct(struct pipe_context *pctx,
       params.prim = info->mode;
       params.base_instance = info->start_instance;
       params.base_vertex = info->index_size ? draw->index_bias : 0;
+      {
+         uint64_t generated = 0;
+
+         if (powervr_xfb_primitive_count(info->mode, draw->count,
+                                         &generated))
+            params.xfb_generated = generated * (uint64_t)info->instance_count;
+      }
       params.index = (struct powervr_vdm_index){
          .indexed = info->index_size != 0,
          .index_u32 = info->index_size == 4,
@@ -2429,10 +2529,8 @@ powervr_draw_direct(struct pipe_context *pctx,
        * cannot source every target from the PIXOUT window.
        */
       if (powervr_wide_mrt_replay_needed(ctx) &&
-          powervr_can_replay_wide_mrt(ctx)) {
+          powervr_can_replay_wide_mrt(ctx, info)) {
          powervr_replay_wide_mrt(ctx, &params, clip_halfz);
-         powervr_xfb_account_draw(ctx, info->mode, draw->count,
-                                  info->instance_count);
          if (!powervr_batch_ensure(ctx))
             return;
          continue;
@@ -2458,27 +2556,29 @@ powervr_draw_direct(struct pipe_context *pctx,
          powervr_batch_add_variant(ctx->recording, variant);
       }
 
-      ctx->recording->rt_store_mask |= variant->fs_rt_mask;
-
-      /* The tile buffer starts undefined; preserving previously stored
-       * contents requires a background load before the first draw. The
-       * load program covers the first present attachment, which is not
-       * necessarily Gallium slot 0 when RT0 is a hole.
+      /* Record which attachments this successful draw actually stored. A
+       * target whose tile contents were not defined yet must be loaded from
+       * memory before shading; a target already defined is preserved by its
+       * own earlier store.
        */
-      if (ctx->fb->nr_present) {
-         const unsigned load_rt = powervr_framebuffer_first_rt(ctx->fb);
+      uint32_t stores = 0;
 
-         if (!ctx->recording->color_initialized) {
-            ctx->recording->needs_color_load = true;
-            ctx->recording->rt_load_mask |= BITFIELD_BIT(load_rt);
+      if (ctx->fb->nr_present) {
+         uint32_t present = 0;
+
+         for (unsigned i = 0; i < ctx->fb->nr_atts; i++) {
+            if (ctx->fb->att[i].present)
+               present |= BITFIELD_BIT(i);
          }
-         ctx->recording->color_initialized = true;
+
+         stores = variant->fs_rt_mask & present;
       }
 
       params.variant = variant;
       if (powervr_emit_draw(ctx->recording, variant, &params)) {
          /* Only a complete draw proves the shadow was consumed. */
          powervr_dirty_commit(ctx);
+         powervr_batch_note_color(ctx->recording, stores, 0);
 
          if (fast_eligible) {
             ctx->fast_batch = ctx->recording;
@@ -2490,9 +2590,6 @@ powervr_draw_direct(struct pipe_context *pctx,
       } else {
          powervr_dirty_rollback(ctx);
       }
-
-      powervr_xfb_account_draw(ctx, info->mode, draw->count,
-                               info->instance_count);
 
 next:
       if (!variant_pinned)
@@ -2907,12 +3004,16 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
 
    batch->has_draws = true;
    if (has_color && color_mask) {
+      uint32_t present = 0;
+
+      for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
+         if (batch->fb->att[i].present)
+            present |= BITFIELD_BIT(i);
+      }
+
       batch->has_color_writes = true;
-      batch->rt_store_mask |= color_rt_mask;
-      if (!batch->color_initialized)
-         batch->needs_color_load = true;
-      /* The load program covers every pixel of the target. */
-      batch->color_initialized = true;
+      /* Clears implemented as geometry are partial unless proven full. */
+      powervr_batch_note_color(batch, color_rt_mask & present, 0);
    }
 
    return true;

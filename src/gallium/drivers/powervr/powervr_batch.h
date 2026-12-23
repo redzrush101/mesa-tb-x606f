@@ -17,10 +17,13 @@
 #include "pvr_types.h"
 #include "winsys/pvr_drm.h"
 
+#include "pco/pvr_rogue_usc.h"
+
 #include "powervr_pool.h"
 #include "powervr_screen.h"
 
 struct powervr_context;
+struct powervr_attachment;
 struct powervr_dataset;
 struct powervr_query;
 struct powervr_framebuffer_state;
@@ -92,10 +95,11 @@ struct powervr_batch {
     * not be merged before the PBE write.
     */
    bool has_blend;
-   /* RT0 tile contents must be loaded from memory before shading. */
-   bool needs_color_load;
-   /* RT0 tile contents are known to be fully defined (a full clear). */
-   bool color_initialized;
+   /* Color tile contents that are known to be defined (a full clear or a
+    * draw that stored them) and that must be loaded from memory before
+    * shading. Indexed by Gallium color buffer slot.
+    */
+   uint32_t rt_defined_mask;
    /* Which render targets received writes / need their stored contents
     * loaded, indexed by Gallium color buffer slot. */
    uint32_t rt_store_mask;
@@ -139,6 +143,15 @@ bool powervr_batch_add_variant(struct powervr_batch *batch,
 bool powervr_batch_add_bo(struct powervr_batch *batch,
                           struct pvr_drm_bo *bo,
                           bool write);
+
+/* Record a color operation that stored `stores` attachments. `overwrite` is a
+ * subset whose previous contents provably do not matter (full-surface
+ * overwrite): those bits request no load. A load requested by an earlier
+ * operation is never retracted.
+ */
+void powervr_batch_note_color(struct powervr_batch *batch,
+                              uint32_t stores,
+                              uint32_t overwrite);
 
 /* Record a full-target color clear. Returns false if the batch already has
  * geometry and the caller must flush first.
@@ -210,6 +223,14 @@ bool powervr_pds_raw_layout(uint32_t data_size, uint32_t code_size,
 
 /* Dwords of accumulated color stored by the background clear program. */
 uint32_t powervr_clear_color_dwords(enum pipe_format format);
+
+/* Dense register plan for a sparse background load: fills rts[] in attachment
+ * order and returns the number of entries. */
+unsigned powervr_bg_load_plan(const struct powervr_attachment *atts,
+                              unsigned nr_atts,
+                              uint32_t load_mask,
+                              struct pvr_rogue_bg_load_rt *rts,
+                              unsigned max_rts);
 
 bool powervr_batch_pds_raw_upload(struct powervr_batch *batch,
                                   const uint32_t *data,

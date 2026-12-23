@@ -55,10 +55,15 @@
 /* EOP lives in bit 43 of the 64-bit STM SRC3, i.e. bit 11 of its high word. */
 #define POWERVR_XFB_SRC3_EOP_BIT_HI32 BITFIELD_BIT(11)
 
+/* The STM address/limit fields carry a 40-bit GPU VA. */
+#define POWERVR_XFB_ADDR_LIMIT ((UINT64_C(1) << 40) - 1)
+
 struct powervr_xfb_target {
    struct pipe_stream_output_target base;
 
-   /* Bytes already written into the bound range by completed segments. */
+   /* Bytes already written into the bound range by completed segments,
+    * committed across target bindings.
+    */
    uint64_t written;
 };
 
@@ -78,17 +83,20 @@ struct powervr_xfb_state {
    unsigned num_targets;
    enum mesa_prim output_prim;
 
-   /* Bookkeeping between the init record and the matching end record. */
-   bool in_draw;
-   uint32_t varying_count;
    struct powervr_xfb_varying varyings[PVR_XFB_MAX_TOTAL_VARYINGS];
-   uint32_t group_count;
+   uint32_t varying_count;
    uint32_t group_varyings[PVR_XFB_MAX_BUFFERS];
    uint32_t buffer_stride[PVR_XFB_MAX_BUFFERS];
-   uint32_t prim_vertices;
 
-   /* Draw state of the open capture, reused by the end record. */
-   struct powervr_ppp_params ppp;
+   /* Bytes written by the draws recorded since the targets were bound.
+    * Folded into the target at the next binding change (pause, end, rebind)
+    * so the next segment starts where this one stopped.
+    */
+   uint64_t segment_bytes[PVR_XFB_MAX_BUFFERS];
+
+   /* The plan of the draw currently being emitted. */
+   struct powervr_xfb_draw draw;
+   bool draw_valid;
 
    /* CPU-side primitive accounting for the active transform feedback
     * queries. The GPU counters stay authoritative for buffer offsets.
@@ -98,23 +106,30 @@ struct powervr_xfb_state {
    unsigned query_index;
    uint64_t query_generated;
    uint64_t query_written;
-   uint64_t query_bytes[PVR_XFB_MAX_BUFFERS];
    bool query_overflow;
-
-   /* Bytes written by the draws recorded since the targets were bound.
-    * Folded into the target at the next binding change (pause, end,
-    * rebind) so the next segment starts where this one stopped.
-    */
-   uint64_t draw_bytes[PVR_XFB_MAX_BUFFERS];
-
-   /* Set while the draw that opened a capture is recorded. */
-   bool captured;
 };
 
 static struct powervr_xfb_state *
 powervr_xfb(struct powervr_context *ctx)
 {
    return ctx->xfb;
+}
+
+bool
+powervr_xfb_active(struct powervr_context *ctx)
+{
+   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
+
+   return xfb && xfb->num_targets > 0 && ctx->vs &&
+          ctx->vs->base.stream_output.num_outputs > 0;
+}
+
+const struct powervr_xfb_draw *
+powervr_xfb_current_plan(struct powervr_context *ctx)
+{
+   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
+
+   return xfb && xfb->draw_valid ? &xfb->draw : NULL;
 }
 
 static uint32_t
@@ -127,9 +142,106 @@ powervr_xfb_prim_vertices(enum mesa_prim prim)
    case MESA_PRIM_LINE_LOOP:
    case MESA_PRIM_LINE_STRIP:
       return 2;
-   default:
+   case MESA_PRIM_TRIANGLES:
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
       return 3;
+   default:
+      return 0;
    }
+}
+
+/* Number of complete primitives assembled from count vertices. */
+bool
+powervr_xfb_primitive_count(enum mesa_prim mode, uint64_t count,
+                           uint64_t *out)
+{
+   uint64_t prims;
+
+   switch (mode) {
+   case MESA_PRIM_POINTS:
+      prims = count;
+      break;
+   case MESA_PRIM_LINES:
+      prims = count / 2;
+      break;
+   case MESA_PRIM_LINE_STRIP:
+      prims = count > 0 ? count - 1 : 0;
+      break;
+   case MESA_PRIM_LINE_LOOP:
+      prims = count >= 2 ? count : 0;
+      break;
+   case MESA_PRIM_TRIANGLES:
+      prims = count / 3;
+      break;
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
+      prims = count > 2 ? count - 2 : 0;
+      break;
+   default:
+      /* Unknown topologies are not triangles: reject them explicitly. */
+      return false;
+   }
+
+   *out = prims;
+   return true;
+}
+
+/* Count primitives over index runs split by primitive restart. */
+bool
+powervr_xfb_count_restart(enum mesa_prim mode, const void *indices,
+                         uint64_t count, unsigned index_size, uint32_t cut,
+                         uint64_t *out)
+{
+   const uint8_t *bytes = indices;
+   uint64_t total = 0;
+   uint64_t run = 0;
+
+   if (!indices && count)
+      return false;
+
+   if (index_size != 1 && index_size != 2 && index_size != 4)
+      return false;
+
+   /* A restart value that the element width cannot represent never cuts. */
+   const bool compare =
+      index_size == 4 ? true
+                      : cut < (index_size == 2 ? (1u << 16) : (1u << 8));
+
+   for (uint64_t i = 0; i < count; i++) {
+      uint32_t index;
+
+      /* Unaligned element loads. */
+      if (index_size == 1) {
+         index = bytes[i];
+      } else if (index_size == 2) {
+         uint16_t v;
+         memcpy(&v, bytes + i * 2, sizeof(v));
+         index = v;
+      } else {
+         memcpy(&index, bytes + i * 4, sizeof(index));
+      }
+
+      if (compare && index == cut) {
+         uint64_t prims;
+
+         if (!powervr_xfb_primitive_count(mode, run, &prims))
+            return false;
+         total += prims;
+         run = 0;
+         continue;
+      }
+
+      run++;
+   }
+
+   uint64_t prims;
+
+   if (!powervr_xfb_primitive_count(mode, run, &prims))
+      return false;
+
+   *out = total + prims;
+   return true;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -172,23 +284,43 @@ powervr_stream_output_target_offset(struct pipe_stream_output_target *target)
 {
    struct powervr_xfb_target *t = (struct powervr_xfb_target *)target;
 
-   return target->buffer_offset + t->written;
+   if (t->written > UINT32_MAX - target->buffer_offset)
+      return UINT32_MAX;
+
+   return target->buffer_offset + (uint32_t)t->written;
 }
 
-/* Wait for all submitted stream-out work so the shared counters are final. */
-static void
+/* Wait for all submitted stream-out work so the shared counters are final.
+ * Returns false when completion cannot be proven; callers must then reject the
+ * rebind instead of folding speculative bytes.
+ */
+static bool
 powervr_xfb_sync(struct powervr_context *ctx)
 {
    struct pipe_fence_handle *fence = NULL;
 
-   powervr_context_flush(ctx, &fence, 0);
+   if (!powervr_context_flush(ctx, &fence, 0))
+      return false;
+
    if (fence) {
-      ctx->base.screen->fence_finish(ctx->base.screen,
-                                    NULL,
-                                    fence,
-                                    OS_TIMEOUT_INFINITE);
+      const bool ok =
+         ctx->base.screen->fence_finish(ctx->base.screen, NULL, fence,
+                                       OS_TIMEOUT_INFINITE);
+
       ctx->base.screen->fence_reference(ctx->base.screen, &fence, NULL);
+
+      if (!ok)
+         return false;
    }
+
+   return true;
+}
+
+/* Saturating byte addition: a counter never wraps. */
+static uint64_t
+powervr_xfb_saturate_add(uint64_t a, uint64_t b)
+{
+   return b > UINT64_MAX - a ? UINT64_MAX : a + b;
 }
 
 static void
@@ -204,25 +336,59 @@ powervr_set_stream_output_targets(struct pipe_context *pctx,
    if (!xfb)
       return;
 
+   /* Validate every binding before touching any state. NULL holes are
+    * legal; explicit offsets must be dword aligned and inside the target.
+    */
+   if (num_targets > MIN2(PIPE_MAX_SO_BUFFERS, PVR_XFB_MAX_BUFFERS)) {
+      mesa_loge("powervr: too many stream-out targets (%u)", num_targets);
+      return;
+   }
+
+   for (unsigned i = 0; i < num_targets; i++) {
+      struct pipe_stream_output_target *t = targets[i];
+
+      if (!t)
+         continue;
+
+      if (!t->buffer ||
+          t->buffer_size > t->buffer->width0 ||
+          t->buffer_offset % 4 ||
+          t->buffer_offset > t->buffer_size) {
+         mesa_loge("powervr: invalid stream-out target %u", i);
+         return;
+      }
+
+      if (offsets && offsets[i] != UINT_MAX) {
+         if (offsets[i] % 4 || offsets[i] > t->buffer_size) {
+            mesa_loge("powervr: invalid stream-out offset %u", offsets[i]);
+            return;
+         }
+      }
+   }
+
    /* The counters are written asynchronously by the end program; settle the
     * previous segment before reusing or rebinding them.
     */
-   powervr_xfb_sync(ctx);
+   if (!powervr_xfb_sync(ctx)) {
+      mesa_loge("powervr: stream-out rebind after a failed sync");
+      powervr_context_mark_sync_failed(ctx);
+      return;
+   }
 
-   /* Fold the bytes written by the draws of this segment into the target
-    * before rebinding, so a resume with offset ~0 continues where it
-    * stopped.
+   /* Fold the bytes written by this segment into the target before
+    * rebinding, so a resume with offset ~0 continues where it stopped.
     */
    for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
       struct powervr_xfb_target *old =
          (struct powervr_xfb_target *)xfb->targets[i];
 
       if (old) {
-         old->written = MIN2(old->written + xfb->draw_bytes[i],
+         old->written = MIN2(powervr_xfb_saturate_add(old->written,
+                                                      xfb->segment_bytes[i]),
                              old->base.buffer_size);
       }
 
-      xfb->draw_bytes[i] = 0;
+      xfb->segment_bytes[i] = 0;
    }
 
    for (unsigned i = 0; i < num_targets; i++) {
@@ -231,8 +397,20 @@ powervr_set_stream_output_targets(struct pipe_context *pctx,
 
       pipe_so_target_reference(&xfb->targets[i], targets[i]);
 
+      if (!t)
+         continue;
+
       if (offsets && offsets[i] != (unsigned)-1)
          t->written = offsets[i];
+
+      /* The Gallium target offset is an unsigned 32-bit value: reject a
+       * binding whose absolute offset would truncate.
+       */
+      if (t->written > UINT32_MAX - t->base.buffer_offset) {
+         mesa_loge("powervr: stream-out target %u offset exceeds 32 bits", i);
+         pipe_so_target_reference(&xfb->targets[i], NULL);
+         return;
+      }
    }
 
    for (unsigned i = num_targets; i < PIPE_MAX_SO_BUFFERS; i++)
@@ -245,22 +423,29 @@ powervr_set_stream_output_targets(struct pipe_context *pctx,
 }
 
 /* ---------------------------------------------------------------------- */
-/* Capture configuration                                                  */
+/* Capture planning                                                       */
 /* ---------------------------------------------------------------------- */
 
 /* Sort the stream-out outputs by buffer and offset, then merge runs that are
  * contiguous in both UVS registers and destination bytes. Mirrors
  * pvr_xfb_build_varyings().
  */
-static uint32_t
+static bool
 powervr_xfb_build_varyings(const pco_vs_data *vs,
-                           struct powervr_xfb_varying *varyings)
+                           struct powervr_xfb_varying *varyings,
+                           uint32_t *count_out)
 {
    const nir_xfb_info *info = vs->xfb_info;
    uint32_t indices[PVR_XFB_MAX_TOTAL_VARYINGS];
    uint32_t count = 0;
 
-   assert(info && info->output_count <= PVR_XFB_MAX_TOTAL_VARYINGS);
+   if (!info || info->output_count > PVR_XFB_MAX_TOTAL_VARYINGS)
+      return false;
+
+   if (!info->output_count) {
+      *count_out = 0;
+      return true;
+   }
 
    for (uint32_t i = 0; i < info->output_count; i++)
       indices[i] = i;
@@ -305,10 +490,14 @@ powervr_xfb_build_varyings(const pco_vs_data *vs,
           run.reg_start + run.reg_count == reg_start &&
           run.offset + run.reg_count * sizeof(uint32_t) == out->offset &&
           run.stride == info->buffers[out->buffer].stride &&
+          run.stride &&
           run.reg_count + reg_count <= run.stride / sizeof(uint32_t)) {
          run.reg_count += reg_count;
          continue;
       }
+
+      if (count >= PVR_XFB_MAX_TOTAL_VARYINGS)
+         return false;
 
       varyings[count++] = run;
       run = (struct powervr_xfb_varying){
@@ -320,27 +509,148 @@ powervr_xfb_build_varyings(const pco_vs_data *vs,
       };
    }
 
+   if (count >= PVR_XFB_MAX_TOTAL_VARYINGS)
+      return false;
+
    varyings[count++] = run;
 
-   return count;
+   *count_out = count;
+   return true;
+}
+
+bool
+powervr_xfb_plan_draw(struct powervr_context *ctx,
+                      const struct powervr_variant *variant,
+                      uint64_t generated,
+                      struct powervr_xfb_draw *plan)
+{
+   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
+   const pco_vs_data *vs = &variant->vs_data.vs;
+   const uint32_t prim_vertices = powervr_xfb_prim_vertices(xfb
+                                                               ? xfb->output_prim
+                                                               : MESA_PRIM_TRIANGLES);
+
+   memset(plan, 0, sizeof(*plan));
+   plan->generated = generated;
+
+   if (!xfb || !xfb->num_targets || !vs->xfb_info ||
+       !vs->xfb_info->output_count)
+      return true;
+
+   if (!powervr_xfb_build_varyings(vs, xfb->varyings, &xfb->varying_count))
+      return false;
+
+   if (!xfb->varying_count)
+      return true;
+
+   memset(xfb->group_varyings, 0, sizeof(xfb->group_varyings));
+   memset(xfb->buffer_stride, 0, sizeof(xfb->buffer_stride));
+
+   for (unsigned i = 0; i < xfb->varying_count; i++) {
+      const uint32_t buffer = xfb->varyings[i].buffer;
+
+      if (buffer >= PVR_XFB_MAX_BUFFERS)
+         return false;
+
+      if (!xfb->buffer_stride[buffer])
+         xfb->buffer_stride[buffer] = xfb->varyings[i].stride;
+      else if (xfb->buffer_stride[buffer] != xfb->varyings[i].stride)
+         return false;
+
+      xfb->group_varyings[buffer]++;
+   }
+
+   uint64_t writable = generated;
+
+   for (unsigned g = 0; g < PVR_XFB_MAX_BUFFERS; g++) {
+      if (!xfb->group_varyings[g])
+         continue;
+
+      plan->mask |= BITFIELD_BIT(g);
+
+      /* Every referenced buffer slot must be bound: never emit STM with a
+       * zero or uninitialized address.
+       */
+      struct powervr_xfb_target *target =
+         (struct powervr_xfb_target *)xfb->targets[g];
+
+      if (!target || !xfb->buffer_stride[g] || !prim_vertices) {
+         mesa_loge("powervr: stream-out buffer %u referenced but not bound",
+                   g);
+         plan->mask = 0;
+         plan->writable = 0;
+         return true;
+      }
+
+      const uint64_t bpp =
+         (uint64_t)xfb->buffer_stride[g] * prim_vertices;
+      const uint64_t start = powervr_xfb_saturate_add(target->written,
+                                                      xfb->segment_bytes[g]);
+      const uint64_t room = target->base.buffer_size > start
+                               ? target->base.buffer_size - start
+                               : 0;
+
+      plan->start[g] = start;
+      writable = MIN2(writable, room / bpp);
+   }
+
+   plan->writable = writable;
+
+   for (unsigned g = 0; g < PVR_XFB_MAX_BUFFERS; g++) {
+      if (!xfb->group_varyings[g])
+         continue;
+
+      const uint64_t bpp =
+         (uint64_t)xfb->buffer_stride[g] * prim_vertices;
+
+      if (bpp && writable > UINT64_MAX / bpp)
+         return false;
+
+      plan->bytes[g] = writable * bpp;
+   }
+
+   xfb->draw = *plan;
+   xfb->draw_valid = true;
+
+   return true;
+}
+
+bool
+powervr_xfb_active_for_draw(struct powervr_context *ctx)
+{
+   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
+
+   return xfb && xfb->draw_valid && xfb->draw.mask &&
+          xfb->draw.writable;
+}
+
+void
+powervr_xfb_commit_draw(struct powervr_context *ctx,
+                        const struct powervr_xfb_draw *plan)
+{
+   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
+
+   if (!xfb)
+      return;
+
+   for (unsigned g = 0; g < PVR_XFB_MAX_BUFFERS; g++)
+      xfb->segment_bytes[g] =
+         powervr_xfb_saturate_add(xfb->segment_bytes[g], plan->bytes[g]);
+
+   if (xfb->query_active) {
+      xfb->query_generated =
+         powervr_xfb_saturate_add(xfb->query_generated, plan->generated);
+      xfb->query_written =
+         powervr_xfb_saturate_add(xfb->query_written, plan->writable);
+      xfb->query_overflow |= plan->writable != plan->generated;
+   }
+
+   xfb->draw_valid = false;
 }
 
 /* ---------------------------------------------------------------------- */
 /* PDS record emission                                                    */
 /* ---------------------------------------------------------------------- */
-
-/* ---------------------------------------------------------------------- */
-/* Draw hooks                                                             */
-/* ---------------------------------------------------------------------- */
-
-bool
-powervr_xfb_active(struct powervr_context *ctx)
-{
-   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
-
-   return xfb && xfb->num_targets > 0 && ctx->vs &&
-          ctx->vs->base.stream_output.num_outputs > 0;
-}
 
 static pdsc_program *
 powervr_xfb_gen(struct powervr_xfb_state *xfb)
@@ -425,18 +735,24 @@ powervr_xfb_gen(struct powervr_xfb_state *xfb)
    return p;
 }
 
-static bool
-powervr_xfb_setup_main(struct powervr_batch *batch,
-                       struct powervr_variant *variant,
-                       struct powervr_ppp_params *ppp)
+bool
+powervr_xfb_emit_draw(struct powervr_batch *batch,
+                      const struct powervr_xfb_draw *plan,
+                      struct powervr_ppp_params *ppp)
 {
    struct powervr_xfb_state *xfb = powervr_xfb(batch->ctx);
-   pdsc_program *p = powervr_xfb_gen(xfb);
+   const uint32_t prim_vertices = powervr_xfb_prim_vertices(xfb->output_prim);
+   pdsc_program *p;
    struct powervr_pds_upload upload;
    struct pdsc_stm_src2 src2[PVR_XFB_MAX_TOTAL_VARYINGS];
    struct powervr_pool_alloc ptemp_alloc[PVR_XFB_MAX_BUFFERS];
    pvr_dev_addr_t ptemp_addrs[PVR_XFB_MAX_BUFFERS];
    bool ok = false;
+
+   if (!plan->mask)
+      return true;
+
+   p = powervr_xfb_gen(xfb);
 
    for (unsigned i = 0; i < xfb->varying_count; i++) {
       src2[i] = (struct pdsc_stm_src2){
@@ -457,7 +773,7 @@ powervr_xfb_setup_main(struct powervr_batch *batch,
          struct powervr_xfb_target *target =
             (struct powervr_xfb_target *)xfb->targets[g];
          uint64_t *values;
-         uint32_t stride = xfb->buffer_stride[g];
+         const uint32_t stride = xfb->buffer_stride[g];
 
          values = powervr_batch_upload(
             batch, &batch->ctx->screen->general_pool,
@@ -468,10 +784,35 @@ powervr_xfb_setup_main(struct powervr_batch *batch,
 
          ptemp_addrs[g] = ptemp_alloc[g].dev_addr;
 
-         if (target && xfb->group_varyings[g]) {
-            const uint64_t buffer_addr =
-               powervr_resource(target->base.buffer)->dev_addr.addr +
-               target->base.buffer_offset + target->written;
+         /* Unused groups keep their numbering with a complete zero record. */
+         memset(values, 0,
+                sizeof(uint64_t) * PVR_XFB_PTEMP_ENTRIES_PER_VARYING);
+
+         if (target && xfb->group_varyings[g] && plan->bytes[g]) {
+            struct powervr_resource *res =
+               powervr_resource(target->base.buffer);
+
+            if (target->base.buffer_offset > UINT64_MAX - plan->start[g])
+               goto out;
+
+            const uint64_t offset =
+               (uint64_t)target->base.buffer_offset + plan->start[g];
+            const uint64_t buffer_addr = res->dev_addr.addr + offset;
+            const uint64_t limit = buffer_addr + plan->bytes[g];
+
+            /* 40-bit address/limit fields, dword alignment. */
+            if (offset > UINT64_MAX - plan->bytes[g] ||
+                buffer_addr > POWERVR_XFB_ADDR_LIMIT ||
+                limit > POWERVR_XFB_ADDR_LIMIT ||
+                (buffer_addr % 4) || (limit % 4))
+               goto out;
+
+            /* The GPU writes this range: register the resource and the
+             * canonical BO write before emitting the program.
+             */
+            if (!powervr_batch_add_resource(batch, target->base.buffer) ||
+                !powervr_batch_add_bo(batch, res->bo, true))
+               goto out;
 
             struct pdsc_stm_src0 src0 = {
                .ptemp_prim_needed_written = pdsc_ref_ptemp64(
@@ -483,11 +824,10 @@ powervr_xfb_setup_main(struct powervr_batch *batch,
             values[0] = pdsc_stm_src0_pack(p, &src0);
 
             struct pdsc_stm_src3 src3 = {
-               .primtype = (enum pdsc_primtype)xfb->prim_vertices,
+               .primtype = (enum pdsc_primtype)prim_vertices,
                .vosize = stride / sizeof(uint32_t),
                .eop = false,
-               .limit = powervr_resource(target->base.buffer)->dev_addr.addr +
-                        target->base.buffer_offset + target->base.buffer_size,
+               .limit = limit,
             };
             values[2] = pdsc_stm_src3_pack(p, &src3);
          }
@@ -534,7 +874,7 @@ powervr_xfb_setup_main(struct powervr_batch *batch,
       .ta_output = batch->fb->nr_atts > 0,
       .sync = false,
       .pds_data_size = PVR_DW_TO_BYTES(upload.data_size),
-      .pds_temp_size = pdsc_program_temps_used(p),
+      .pds_temp_size = PVR_DW_TO_BYTES(pdsc_program_temps_used(p)),
       .pds_data_addr = upload.data_offset,
    };
 
@@ -545,175 +885,9 @@ out:
    return ok;
 }
 
-bool
-powervr_xfb_prepare_draw(struct powervr_batch *batch,
-                         struct powervr_variant *variant,
-                         struct powervr_ppp_params *ppp)
-{
-   struct powervr_xfb_state *xfb = powervr_xfb(batch->ctx);
-   const pco_vs_data *vs = &variant->vs_data.vs;
-
-   if (!xfb || !xfb->num_targets || !vs->xfb_info ||
-       !vs->xfb_info->output_count)
-      return true;
-
-   xfb->varying_count = powervr_xfb_build_varyings(vs, xfb->varyings);
-   if (!xfb->varying_count)
-      return true;
-
-   /* Group the sorted varyings by capture buffer. All four buffer groups
-    * are programmed so a sparse binding set keeps the counter dword indices
-    * equal to the buffer indices.
-    */
-   xfb->group_count = PVR_XFB_MAX_BUFFERS;
-   memset(xfb->group_varyings, 0, sizeof(xfb->group_varyings));
-   memset(xfb->buffer_stride, 0, sizeof(xfb->buffer_stride));
-
-   for (unsigned i = 0; i < xfb->varying_count; i++) {
-      const uint32_t buffer = xfb->varyings[i].buffer;
-
-      xfb->group_varyings[buffer]++;
-      xfb->buffer_stride[buffer] = xfb->varyings[i].stride;
-   }
-
-   xfb->prim_vertices = powervr_xfb_prim_vertices(xfb->output_prim);
-   xfb->ppp = *ppp;
-   xfb->captured = true;
-
-   for (unsigned i = 0; i < PVR_XFB_MAX_BUFFERS; i++) {
-      if (xfb->targets[i])
-         powervr_batch_add_resource(batch, xfb->targets[i]->buffer);
-   }
-
-
-   if (!powervr_xfb_setup_main(batch, variant, ppp))
-      return false;
-
-   xfb->in_draw = true;
-
-   return true;
-}
-
-bool
-powervr_xfb_finish_draw(struct powervr_batch *batch)
-{
-   struct powervr_xfb_state *xfb = powervr_xfb(batch->ctx);
-
-   if (!xfb || !xfb->in_draw)
-      return true;
-
-   xfb->in_draw = false;
-
-   return true;
-}
-
 /* ---------------------------------------------------------------------- */
 /* Transform feedback queries                                            */
 /* ---------------------------------------------------------------------- */
-
-static uint64_t
-powervr_xfb_prims_for_draw(enum mesa_prim mode, unsigned count)
-{
-   switch (mode) {
-   case MESA_PRIM_POINTS:
-      return count;
-   case MESA_PRIM_LINES:
-   case MESA_PRIM_LINE_LOOP:
-   case MESA_PRIM_LINE_STRIP:
-      return count / 2;
-   case MESA_PRIM_TRIANGLES:
-      return count / 3;
-   case MESA_PRIM_TRIANGLE_STRIP:
-   case MESA_PRIM_TRIANGLE_FAN:
-      return count > 2 ? count - 2 : 0;
-   default:
-      return count / 3;
-   }
-}
-
-void
-powervr_xfb_account_draw(struct powervr_context *ctx,
-                         enum mesa_prim mode,
-                         unsigned count,
-                         unsigned instance_count)
-{
-   struct powervr_xfb_state *xfb = powervr_xfb(ctx);
-   uint64_t prims;
-   uint64_t vertices;
-
-   if (!xfb)
-      return;
-
-   prims = powervr_xfb_prims_for_draw(mode, count) * MAX2(instance_count, 1);
-   vertices = prims * powervr_xfb_prim_vertices(mode);
-
-   /* Track the target write pointers even without a query: the stream-out
-    * hardware advances them and the next segment must resume there.
-    */
-   if (xfb->captured) {
-   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
-      struct powervr_xfb_target *t =
-         (struct powervr_xfb_target *)xfb->targets[i];
-
-      if (!t || !xfb->buffer_stride[i])
-         continue;
-
-      const uint64_t bytes = vertices * xfb->buffer_stride[i];
-      const uint64_t used = t->written + xfb->draw_bytes[i];
-      const uint64_t room = t->base.buffer_size > used
-                               ? t->base.buffer_size - used
-                               : 0;
-
-      xfb->draw_bytes[i] += MIN2(bytes, room);
-   }
-   xfb->captured = false;
-   }
-
-   if (!xfb->query_active)
-      return;
-
-   xfb->query_generated += prims;
-
-   /* Check the writable range of every bound buffer. XFB drops whole
-    * primitives, so the lowest buffer capacity limits the written count.
-    */
-   uint64_t writable = prims;
-   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
-      struct powervr_xfb_target *t =
-         (struct powervr_xfb_target *)xfb->targets[i];
-      uint32_t stride;
-
-      if (!t)
-         continue;
-
-      stride = xfb->buffer_stride[i];
-      if (!stride)
-         continue;
-
-      const uint64_t bytes_per_prim =
-         (uint64_t)stride * powervr_xfb_prim_vertices(mode);
-      const uint64_t used = t->written + xfb->query_bytes[i];
-      const uint64_t capacity =
-         t->base.buffer_size > used
-            ? (t->base.buffer_size - used) / MAX2(bytes_per_prim, 1)
-            : 0;
-
-      writable = MIN2(writable, capacity);
-   }
-
-   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++) {
-      struct powervr_xfb_target *t =
-         (struct powervr_xfb_target *)xfb->targets[i];
-
-      if (t && xfb->buffer_stride[i]) {
-         xfb->query_bytes[i] +=
-            writable * xfb->buffer_stride[i] * powervr_xfb_prim_vertices(mode);
-      }
-   }
-
-   xfb->query_written += writable;
-   xfb->query_overflow |= writable != prims;
-}
 
 bool
 powervr_xfb_query_begin(struct powervr_context *ctx,
@@ -725,7 +899,8 @@ powervr_xfb_query_begin(struct powervr_context *ctx,
    if (!xfb)
       return false;
 
-   powervr_xfb_sync(ctx);
+   if (!powervr_xfb_sync(ctx))
+      return false;
 
    xfb->query_active = true;
    xfb->query_type = type;
@@ -733,7 +908,6 @@ powervr_xfb_query_begin(struct powervr_context *ctx,
    xfb->query_index = index;
    xfb->query_generated = 0;
    xfb->query_written = 0;
-   memset(xfb->query_bytes, 0, sizeof(xfb->query_bytes));
    xfb->query_overflow = false;
 
    return true;
@@ -750,7 +924,9 @@ powervr_xfb_query_end(struct powervr_context *ctx)
    /* Geometry recorded so far must be submitted before the counters can
     * be considered final.
     */
-   powervr_xfb_sync(ctx);
+   if (!powervr_xfb_sync(ctx))
+      powervr_context_mark_sync_failed(ctx);
+
    xfb->query_active = false;
    powervr_dirty_mark(ctx, POWERVR_DIRTY_XFB | POWERVR_DIRTY_QUERY);
 }

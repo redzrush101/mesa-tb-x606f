@@ -91,6 +91,9 @@ static bool powervr_usc_cache_use(struct powervr_batch *batch,
                                   uint64_t key,
                                   const struct pvr_rogue_usc_binary *usc,
                                   struct powervr_usc_info *info);
+static bool powervr_usc_cache_fallback(struct powervr_batch *batch,
+                                       const struct pvr_rogue_usc_binary *usc,
+                                       struct powervr_usc_info *info);
 
 void powervr_get_hw_clear_color(enum pipe_format format,
                                const union pipe_color_union *color,
@@ -686,6 +689,18 @@ powervr_zls_format(enum pipe_format format)
    }
 }
 
+void
+powervr_batch_note_color(struct powervr_batch *batch,
+                         uint32_t stores,
+                         uint32_t overwrite)
+{
+   const uint32_t newly_stored = stores & ~batch->rt_defined_mask;
+
+   batch->rt_load_mask |= newly_stored & ~overwrite;
+   batch->rt_defined_mask |= stores;
+   batch->rt_store_mask |= stores;
+}
+
 bool powervr_batch_clear(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          enum pipe_format format)
@@ -695,8 +710,8 @@ bool powervr_batch_clear(struct powervr_batch *batch,
 
    batch->has_clear = true;
    batch->has_color_writes = true;
-   batch->color_initialized = true;
-   batch->rt_store_mask |= 1u;
+   /* A full-target clear defines RT0 without loading anything. */
+   powervr_batch_note_color(batch, BITFIELD_BIT(0), BITFIELD_BIT(0));
    powervr_get_hw_clear_color(format, color, batch->clear_color);
 
    return true;
@@ -805,6 +820,41 @@ uint32_t powervr_clear_color_dwords(enum pipe_format format)
  * USC program, constants record and shared-register minimum differ, and the
  * two keys stay distinct (bit 63 marks a clear program).
  */
+/* Dense register plan for a sparse background load mask. Present attachments
+ * consume accumulator dwords in order even when they are not loaded, so a
+ * target's output register range is its prefix sum among present targets.
+ */
+unsigned
+powervr_bg_load_plan(const struct powervr_attachment *atts,
+                     unsigned nr_atts,
+                     uint32_t load_mask,
+                     struct pvr_rogue_bg_load_rt *rts,
+                     unsigned max_rts)
+{
+   uint32_t reg = 0;
+   unsigned count = 0;
+
+   for (unsigned i = 0; i < nr_atts; i++) {
+      const struct powervr_attachment *att = &atts[i];
+
+      if (!att->present)
+         continue;
+
+      if ((load_mask & BITFIELD_BIT(i)) && count < max_rts) {
+         rts[count] = (struct pvr_rogue_bg_load_rt){
+            .format = att->format,
+            .reg = reg,
+            .dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1),
+         };
+         count++;
+      }
+
+      reg += powervr_pbe_accum_dwords(att->format);
+   }
+
+   return count;
+}
+
 static bool
 powervr_batch_setup_background(struct powervr_batch *batch,
                                uint64_t bgnd_words[3],
@@ -816,55 +866,102 @@ powervr_batch_setup_background(struct powervr_batch *batch,
    struct powervr_screen *screen = batch->ctx->screen;
    struct powervr_framebuffer_state *fb = batch->fb;
    const bool load = !batch->has_clear;
+   struct pvr_rogue_bg_load_rt rts[PVR_MAX_COLOR_ATTACHMENTS];
    struct powervr_usc_info bg;
    struct powervr_pds_upload kick, tex;
    enum pipe_format format = PIPE_FORMAT_NONE;
    uint64_t constants_addr;
-   uint32_t min_shareds, dwords;
+   uint32_t min_shareds, dwords = 0;
+   unsigned load_count = 0;
    bool msaa = false;
-   uint64_t key;
+   bool cacheable = false;
+   uint64_t key = 0;
    pdsc_program *p;
 
    if (load) {
       const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
-      struct powervr_sampler_view view = { 0 };
+      const struct pipe_sampler_state templ = {
+         .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .max_lod = 0.0f,
+      };
       struct powervr_sampler_state sampler = { 0 };
       struct powervr_pool_alloc const_alloc;
-      const struct powervr_attachment *att = NULL;
-      struct pipe_resource *texture = NULL;
+      unsigned count = 0;
       uint32_t *constants;
       void *map;
 
-      /* The load program writes the first pixel-output register set, which
-       * the PBE maps to the first present attachment: RT0 may be a hole.
-       */
-      for (unsigned i = 0; i < fb->nr_atts; i++) {
-         if (fb->att[i].present && fb->base.cbufs[i].texture) {
-            att = &fb->att[i];
-            texture = fb->base.cbufs[i].texture;
-            break;
+      powervr_pack_sampler(&sampler, &templ);
+
+      /* Dense list of the sparse load mask, in attachment order. */
+      {
+         uint32_t mask = batch->rt_load_mask;
+
+         for (unsigned i = 0; i < fb->nr_atts; i++) {
+            if (!fb->base.cbufs[i].texture)
+               mask &= ~BITFIELD_BIT(i);
          }
+
+         count = powervr_bg_load_plan(fb->att, fb->nr_atts, mask, rts,
+                                      ARRAY_SIZE(rts));
       }
 
-      if (!att)
+      if (!count || count > PVR_MAX_COLOR_ATTACHMENTS)
          return false;
 
-      {
-         const struct pipe_sampler_view templ = {
-            .format = att->format,
-            .target = texture->target,
-            .swizzle_r = PIPE_SWIZZLE_X,
-            .swizzle_g = PIPE_SWIZZLE_Y,
-            .swizzle_b = PIPE_SWIZZLE_Z,
-            .swizzle_a = PIPE_SWIZZLE_W,
-            .u.tex = {
-               .first_level = att->level,
-               .last_level = att->level,
-            },
-         };
+      load_count = count;
 
-         if (!powervr_pack_image_view(&view, texture, &templ, dev_info))
-            return false;
+      map = powervr_batch_upload(batch,
+                                 &screen->general_pool,
+                                 28 * count * sizeof(uint32_t),
+                                 16,
+                                 &const_alloc);
+      if (!map)
+         return false;
+
+      constants = map;
+
+      unsigned slot = 0;
+
+      for (unsigned i = 0; i < fb->nr_atts; i++) {
+         const struct powervr_attachment *att = &fb->att[i];
+         struct powervr_sampler_view view = { 0 };
+         struct pipe_resource *texture;
+
+         if (!att->present)
+            continue;
+
+         if (!(batch->rt_load_mask & BITFIELD_BIT(i)) ||
+             !fb->base.cbufs[i].texture) {
+            continue;
+         }
+
+         if (slot >= count)
+            break;
+
+         texture = fb->base.cbufs[i].texture;
+
+         {
+            const struct pipe_sampler_view view_templ = {
+               .format = att->format,
+               .target = texture->target,
+               .swizzle_r = PIPE_SWIZZLE_X,
+               .swizzle_g = PIPE_SWIZZLE_Y,
+               .swizzle_b = PIPE_SWIZZLE_Z,
+               .swizzle_a = PIPE_SWIZZLE_W,
+               .u.tex = {
+                  .first_level = att->level,
+                  .last_level = att->level,
+               },
+            };
+
+            if (!powervr_pack_image_view(&view, texture, &view_templ, dev_info))
+               return false;
+         }
 
          /* Select the attached layer by adjusting the base address. */
          if (att->first_layer) {
@@ -888,45 +985,28 @@ powervr_batch_setup_background(struct powervr_batch *batch,
             }
             memcpy(&view.words[1], w1, sizeof(w1));
          }
+
+         powervr_fill_image_record(&constants[28 * slot], &view);
+         powervr_fill_sampler_record(&constants[28 * slot + 12], &sampler);
+         slot++;
       }
-
-      {
-         const struct pipe_sampler_state templ = {
-            .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-            .min_img_filter = PIPE_TEX_FILTER_NEAREST,
-            .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
-            .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
-            .max_lod = 0.0f,
-         };
-
-         powervr_pack_sampler(&sampler, &templ);
-      }
-
-      /* Image record (12 DW) followed by the sampler record (16 DW). */
-      map = powervr_batch_upload(batch,
-                                 &screen->general_pool,
-                                 28 * sizeof(uint32_t),
-                                 16,
-                                 &const_alloc);
-      if (!map)
-         return false;
-
-      constants = map;
-      powervr_fill_image_record(constants, &view);
-      powervr_fill_sampler_record(&constants[12], &sampler);
 
       constants_addr = const_alloc.dev_addr.addr;
-      min_shareds = 28;
-      format = powervr_fs_output_format(att->format);
-      dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1);
+      min_shareds = 28 * count;
       msaa = MAX2(fb->base.samples, 1) > 1;
-      /* Bit 63 is clear for load programs; bit 31 marks the multisample
-       * variant, the format and output width fill the rest.
-       */
-      key = ((uint64_t)format << 32) |
-            (msaa ? BITFIELD_BIT(31) : 0) | dwords;
+
+      /* Only the single reg-0 load keeps the existing cache key; anything
+       * else is generated privately to avoid a truncated key. */
+      if (count == 1 && rts[0].reg == 0) {
+         cacheable = true;
+         format = powervr_fs_output_format(rts[0].format);
+         dwords = rts[0].dwords;
+         /* Bit 63 is clear for load programs; bit 31 marks the multisample
+          * variant, the format and output width fill the rest.
+          */
+         key = ((uint64_t)format << 32) |
+               (msaa ? BITFIELD_BIT(31) : 0) | dwords;
+      }
    } else {
       struct powervr_pool_alloc color_alloc;
       uint32_t *color;
@@ -949,19 +1029,27 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       min_shareds = dwords;
       /* Bit 63 separates clear programs from load programs. */
       key = BITFIELD64_BIT(63) | dwords;
+      cacheable = true;
    }
 
-   if (!powervr_usc_cache_get(batch, POWERVR_USC_CACHE_BG, key, &bg)) {
+   if (cacheable &&
+       powervr_usc_cache_get(batch, POWERVR_USC_CACHE_BG, key, &bg)) {
+      /* cached */
+   } else {
       struct pvr_rogue_usc_binary usc;
       bool ok = load
-                   ? pvr_rogue_uscgen_background_load(screen->pco, format,
-                                                     dwords, msaa, &usc)
+                   ? pvr_rogue_uscgen_background_load_multi(screen->pco, rts,
+                                                           load_count, msaa,
+                                                           &usc)
                    : pvr_rogue_uscgen_background_clear(screen->pco, dwords,
                                                       &usc);
       if (!ok)
          return false;
 
-      ok = powervr_usc_cache_use(batch, POWERVR_USC_CACHE_BG, key, &usc, &bg);
+      ok = cacheable
+              ? powervr_usc_cache_use(batch, POWERVR_USC_CACHE_BG, key, &usc,
+                                      &bg)
+              : powervr_usc_cache_fallback(batch, &usc, &bg);
       ralloc_free(usc.shader);
       if (!ok)
          return false;
@@ -1391,7 +1479,10 @@ powervr_batch_submit(struct powervr_batch *batch,
    {
       unsigned output_reg = 0;
       unsigned emit = 0;
-      const uint32_t live = batch->rt_store_mask | batch->rt_load_mask;
+      /* Only attachments that store have anything for the PBE to write
+       * back; loaded but untouched tile contents are discarded.
+       */
+      const uint32_t live = batch->rt_store_mask;
 
       for (unsigned i = 0; i < fb->nr_atts; i++) {
          const struct powervr_attachment *att = &fb->att[i];
@@ -1544,7 +1635,7 @@ powervr_batch_submit(struct powervr_batch *batch,
    memcpy(frag.pbe_reg_words[0], pbe_reg_words,
           nr_pbe * ROGUE_NUM_PBESTATE_REG_WORDS * sizeof(uint64_t));
 
-   if (batch->has_clear || batch->needs_color_load) {
+   if (batch->has_clear || batch->rt_load_mask) {
       if (!powervr_batch_setup_background(batch, bgnd_words, &kick, &tex,
                                           &shareds, &temps))
          return false;
