@@ -152,6 +152,20 @@ static const struct pvr_format powervr_x8_formats[] = {
 
 #undef X8_FORMAT
 
+/* DRM_FORMAT_BGRA8888 maps to A8R8G8B8_UNORM in the DRI image table. The
+ * shared Rogue table covers its byte-reversed sibling A8B8G8R8 but not this
+ * one, so phoc's BGRA scanout buffers failed format enumeration before the
+ * render allowlist was consulted. The TPU format only encodes component
+ * sizes; the channel order comes from the format swizzle, and the PBE
+ * derives its packing from the same uniform 8-bit layout.
+ */
+static const struct pvr_format powervr_a8r8g8b8_unorm_format = {
+   .tex_format = ROGUE_TEXSTATE_FORMAT_U8U8U8U8,
+   .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+   .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+   .bind = PVR_BIND_SAMPLER_VIEW | PVR_BIND_RENDER_TARGET,
+};
+
 /* Stencil-aspect sampler views of a packed depth/stencil resource. These are
  * sampling-only aliases: ST asks for them when GL_DEPTH_STENCIL_TEXTURE_MODE
  * selects the stencil aspect, and the TPU needs the stencil-only format
@@ -184,6 +198,9 @@ powervr_rogue_format(enum pipe_format format)
    if (format < ARRAY_SIZE(powervr_x8_formats) &&
        powervr_x8_formats[format].bind)
       return &powervr_x8_formats[format];
+
+   if (format == PIPE_FORMAT_A8R8G8B8_UNORM)
+      return &powervr_a8r8g8b8_unorm_format;
 
    if (format < ARRAY_SIZE(powervr_stencil_formats) &&
        powervr_stencil_formats[format].bind)

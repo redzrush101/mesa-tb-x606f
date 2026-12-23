@@ -25,6 +25,7 @@
 #include "csbgen/rogue/kmd_stream.h"
 #include "csbgen/rogue/pbestate.h"
 #include "csbgen/rogue/ppp.h"
+#include "csbgen/rogue/texstate.h"
 #include "csbgen/rogue/vdm.h"
 
 #include "common/pvr_rogue_format.h"
@@ -719,6 +720,43 @@ test_clear_upload_size(void)
    CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8_UNORM), 1);
 }
 
+/* DRM_FORMAT_BGRA8888 maps to A8R8G8B8_UNORM. The shared Rogue table has no
+ * entry for it, so the Gallium driver supplies one; the TPU and PBE only
+ * encode component sizes and the channel order stays in the format swizzle.
+ */
+static void
+test_a8r8g8b8_format(void)
+{
+   const enum pipe_format format = PIPE_FORMAT_A8R8G8B8_UNORM;
+   const struct util_format_description *desc = util_format_description(format);
+   const struct pvr_format *pvr_format = powervr_rogue_format(format);
+
+   CHECK(pvr_format != NULL);
+   if (!pvr_format)
+      return;
+
+   CHECK(pvr_format->bind & PVR_BIND_SAMPLER_VIEW);
+   CHECK(pvr_format->bind & PVR_BIND_RENDER_TARGET);
+   CHECK(powervr_format_is_renderable(format));
+
+   /* U8U8U8U8 TPU. Memory order is [A,R,G,B], so the logical RGBA selectors
+    * are [Y,Z,W,X]; the USC packing already handles that and must not be
+    * rotated again.
+    */
+   CHECK_EQ(powervr_rogue_format_tex_format(format),
+            ROGUE_TEXSTATE_FORMAT_U8U8U8U8);
+   CHECK_EQ(desc->swizzle[0], PIPE_SWIZZLE_Y);
+   CHECK_EQ(desc->swizzle[1], PIPE_SWIZZLE_Z);
+   CHECK_EQ(desc->swizzle[2], PIPE_SWIZZLE_W);
+   CHECK_EQ(desc->swizzle[3], PIPE_SWIZZLE_X);
+
+   /* The PBE packing follows the uniform 8-bit channel layout. */
+   CHECK_EQ(powervr_format_pbe_packmode(format),
+            ROGUE_PBESTATE_PACKMODE_U8U8U8U8);
+   CHECK_EQ(powervr_format_pbe_accum_format(format), PVR_PBE_ACCUM_FORMAT_U8);
+   CHECK_EQ(powervr_pbe_accum_dwords(format), 1);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -740,6 +778,7 @@ int main(void)
    test_x8_formats();
    test_pds_size_units();
    test_clear_upload_size();
+   test_a8r8g8b8_format();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);
