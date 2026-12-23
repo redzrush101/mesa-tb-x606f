@@ -779,6 +779,28 @@ test_a8r8g8b8_format(void)
    CHECK_EQ(powervr_pbe_accum_dwords(format), 1);
 }
 
+static void
+test_cdm_end(void)
+{
+   const struct powervr_pds_upload fence = {
+      .data_offset = 0x120, .code_offset = 0x140, .data_size = 4,
+   };
+   uint32_t words[16] = { 0 };
+   uint32_t *dw = words;
+   words[8] = 0xfeedface;
+   powervr_cdm_emit_end(&dw, &fence);
+   CHECK_EQ(dw - words, 8);
+   CHECK_EQ(words[0], 7); /* 1 data unit, ANY, fence */
+   CHECK_EQ(words[1], 0x126); /* data, PDS dependency, shared */
+   CHECK_EQ(words[2], 0x140);
+   CHECK_EQ(words[3], 0);
+   CHECK_EQ(words[4], 0);
+   CHECK_EQ(words[5], 0);
+   CHECK_EQ(words[6], 8u << 27);
+   CHECK_EQ(words[7], 2u << 30);
+   CHECK_EQ(words[8], 0xfeedface);
+}
+
 /* The CDM context store/terminate/resume fields take 16-byte units, while
  * the PDS data size is tracked in dwords. Dividing dwords by the byte unit
  * truncates 4 DW to zero; the conversion must go through bytes.
@@ -1998,6 +2020,7 @@ int main(void)
    test_pds_size_units();
    test_clear_upload_size();
    test_a8r8g8b8_format();
+   test_cdm_end();
    test_cdm_pds_data_units();
    test_cdm_fw_stream_lengths(&info);
    test_fence_deadline();

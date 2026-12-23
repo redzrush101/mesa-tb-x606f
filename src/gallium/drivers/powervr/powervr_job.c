@@ -1094,6 +1094,7 @@ powervr_cdm_kernel(uint32_t **dw,
                    enum ROGUE_CDMCTRL_USC_TARGET usc_target,
                    enum ROGUE_CDMCTRL_SD_TYPE sd_type,
                    bool common_shared,
+                   bool fence,
                    const uint32_t grid[3],
                    const uint32_t local[3],
                    uint32_t max_instances,
@@ -1116,7 +1117,7 @@ powervr_cdm_kernel(uint32_t **dw,
          DIV_ROUND_UP(data_dw * 4,
                       ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
       v.usc_target = usc_target;
-      v.fence = false;
+      v.fence = fence;
    }
 
    POWERVR_CDM_PACK(*dw, KERNEL1) {
@@ -1160,6 +1161,26 @@ powervr_cdm_kernel(uint32_t **dw,
       v.workgroup_size_y = local[1] - 1;
       v.workgroup_size_z = local[2] - 1;
    }
+}
+
+void
+powervr_cdm_emit_end(uint32_t **dw, const struct powervr_pds_upload *fence)
+{
+   const uint32_t one[3] = { 1, 1, 1 };
+
+   /* A zero-size shared allocation releases the dispatch's shareds.
+    * With no coefficients and one work-item, the slot fits the CDM limit.
+    */
+   powervr_cdm_kernel(dw,
+                      PVR_DEV_ADDR(fence->data_offset),
+                      PVR_DEV_ADDR(fence->code_offset),
+                      0, 0, 0, fence->data_size,
+                      ROGUE_CDMCTRL_USC_TARGET_ANY,
+                      ROGUE_CDMCTRL_SD_TYPE_PDS,
+                      true, true, one, one,
+                      ROGUE_CDM_MAX_PACKED_WORKGROUPS_PER_TASK,
+                      PVR_DEV_ADDR_INVALID);
+   POWERVR_CDM_PACK(*dw, STREAM_TERMINATE) {}
 }
 
 static uint32_t
@@ -1366,6 +1387,7 @@ powervr_compute_desc_kernel(struct powervr_context *ctx,
                          ROGUE_CDMCTRL_USC_TARGET_ALL,
                          ROGUE_CDMCTRL_SD_TYPE_NONE,
                          true,
+                         false,
                          grid,
                          local,
                          max_instances,
@@ -1795,13 +1817,29 @@ powervr_launch_grid(struct pipe_context *pctx,
                                ? ROGUE_CDMCTRL_SD_TYPE_USC
                                : ROGUE_CDMCTRL_SD_TYPE_NONE,
                             false,
+                            false,
                             grid,
                             (const uint32_t[]){ local_size, 1, 1 },
                             max_instances,
                             indirect_addr);
       }
 
-      POWERVR_CDM_PACK(dw, STREAM_TERMINATE) {}
+      /* The static context's fence_terminate program is not this task. */
+      {
+         struct powervr_pds_upload fence;
+         pdsc_program *p = pdsc_precomp_fence_variant(NULL, 0);
+         if (!p)
+            goto err_cs_pds;
+
+         if (!powervr_batch_pds_upload(&batch, p, 0, pdsc_program_data(p),
+                                       pdsc_program_data_size(p), &fence)) {
+            ralloc_free(p);
+            goto err_cs_pds;
+         }
+         pdsc_patch_fence(p, fence.map);
+         ralloc_free(p);
+         powervr_cdm_emit_end(&dw, &fence);
+      }
 
       cdm_bytes = (uint8_t *)dw - (uint8_t *)cdm_map;
       /* Keep the terminate block out of the guard tail of the reserved

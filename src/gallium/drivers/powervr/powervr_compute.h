@@ -78,6 +78,9 @@ struct powervr_compute_ctx {
  */
 uint32_t powervr_cdm_pds_data_units(uint32_t data_dw);
 
+/* Emit the ordinary PDS fence kernel followed by STREAM_TERMINATE. */
+void powervr_cdm_emit_end(uint32_t **dw, const struct powervr_pds_upload *fence);
+
 /* Byte lengths of the CDM firmware stream: main (before the extended header)
  * and total submitted size.
  */
