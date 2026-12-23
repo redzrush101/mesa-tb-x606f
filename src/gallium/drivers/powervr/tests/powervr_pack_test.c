@@ -245,6 +245,11 @@ test_clear_color(void)
    CHECK_EQ(((uint8_t *)packed)[1], 0);
    CHECK_EQ(((uint8_t *)packed)[2], 128);
    CHECK_EQ(((uint8_t *)packed)[3], 255);
+
+   /* The A1R5G5B5 PBE pack happens after the RGBA8 tile clear. */
+   powervr_get_hw_clear_color(PIPE_FORMAT_B5G5R5A1_UNORM, &color, packed);
+   CHECK_EQ(packed[0], 0xff8000ff);
+   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_B5G5R5A1_UNORM), 1);
 }
 
 static void
@@ -887,6 +892,7 @@ test_native_rt_formats(void)
       unsigned dwords;
    } cases[] = {
       { PIPE_FORMAT_B5G6R5_UNORM, ROGUE_PBESTATE_PACKMODE_R5G6B5, PVR_PBE_ACCUM_FORMAT_U8, 1 },
+      { PIPE_FORMAT_B5G5R5A1_UNORM, ROGUE_PBESTATE_PACKMODE_A1R5G5B5, PVR_PBE_ACCUM_FORMAT_U8, 1 },
       { PIPE_FORMAT_R8_UINT, ROGUE_PBESTATE_PACKMODE_U8, PVR_PBE_ACCUM_FORMAT_UINT8, 1 },
       { PIPE_FORMAT_R8_SINT, ROGUE_PBESTATE_PACKMODE_S8, PVR_PBE_ACCUM_FORMAT_SINT8, 1 },
       { PIPE_FORMAT_R8G8_UINT, ROGUE_PBESTATE_PACKMODE_U8U8, PVR_PBE_ACCUM_FORMAT_UINT8, 1 },

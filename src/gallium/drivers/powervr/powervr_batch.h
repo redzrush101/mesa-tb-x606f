@@ -92,9 +92,9 @@ struct powervr_batch {
     * draw. Controls the PBE z-only render bit independently of draws.
     */
    bool has_color_writes;
-   /* A recorded draw blends (or applies a logic op): the shaded result
-    * depends on the destination, so pixels from different primitives must
-    * not be merged before the PBE write.
+   /* Blending, logic ops and masked color writes read the destination,
+    * so pixels from different primitives must not be merged before the
+    * PBE write.
     */
    bool has_blend;
    /* Color tile contents that are known to be defined (a full clear or a

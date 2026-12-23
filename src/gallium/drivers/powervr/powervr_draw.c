@@ -1847,9 +1847,12 @@ powervr_emit_draw(struct powervr_batch *batch,
       return true;
    }
 
-   /* One fragment stream carries every draw of the batch, so a single
-    * blended draw disables pixel merging for all of them. */
-   if (ctx->blend) {
+   /* Partial color masks lower to destination reads even with GL blending
+    * off. Like blending, they preclude pixel merging for the entire job.
+    */
+   if (variant->fs_data.fs.uses.fbfetch) {
+      batch->has_blend = true;
+   } else if (ctx->blend) {
       const struct pipe_blend_state *blend = &ctx->blend->base;
 
       if (blend->logicop_enable) {
@@ -2660,7 +2663,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    if (!has_color && !has_depth && !has_stencil)
       return true;
 
-   if (scissor && scissor->maxx > scissor->minx && scissor->maxy > scissor->miny) {
+   if (scissor) {
       x0 = MAX2(x0, scissor->minx);
       y0 = MAX2(y0, scissor->miny);
       x1 = MIN2(x1, scissor->maxx);
@@ -2811,8 +2814,12 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       uint32_t present = 0;
 
       for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
-         if (batch->fb->att[i].present)
-            present |= BITFIELD_BIT(i);
+         if (!batch->fb->att[i].present)
+            continue;
+         present |= BITFIELD_BIT(i);
+         if ((color_rt_mask & BITFIELD_BIT(i)) &&
+             ((color_mask >> (4 * i)) & 0xf) != 0xf)
+            batch->has_blend = true;
       }
 
       batch->has_color_writes = true;
@@ -2834,8 +2841,10 @@ powervr_clear(struct pipe_context *pctx,
               unsigned stencil)
 {
    struct powervr_context *ctx = powervr_context(pctx);
-   const bool has_color =
-      (buffers & PIPE_CLEAR_COLOR) && ctx->fb && ctx->fb->nr_atts;
+   /* PIPE_CLEAR_COLOR0 is a bit mask, not a shift count. */
+   const unsigned rt_mask =
+      (buffers & PIPE_CLEAR_COLOR) >> util_logbase2(PIPE_CLEAR_COLOR0);
+   const bool has_color = rt_mask && ctx->fb && ctx->fb->nr_atts;
    const bool has_zs =
       (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) && ctx->fb &&
       ctx->fb->has_zs;
@@ -2845,7 +2854,7 @@ powervr_clear(struct pipe_context *pctx,
    const bool single_rt = ctx->fb && ctx->fb->nr_present == 1 &&
                           ctx->fb->att[0].present;
    const bool color_full =
-      has_color && single_rt && (color_clear_mask & 0xf) == 0xf;
+      (rt_mask & 1) && single_rt && (color_clear_mask & 0xf) == 0xf;
    bool has_scissor = false;
    bool color_draw, ds_draw;
 
@@ -2893,9 +2902,10 @@ powervr_clear(struct pipe_context *pctx,
 
       if (color_draw &&
           !powervr_emit_clear_draw(ctx, color, true, color_clear_mask,
-                                   (buffers >> PIPE_CLEAR_COLOR0) & 0xff,
-                                   false, 0.0, false, 0, 0, scissor))
+                                   rt_mask, false, 0.0, false, 0, 0, scissor)) {
          powervr_context_flush(ctx, NULL, 0);
+         return;
+      }
 
       if (ds_draw &&
           !powervr_emit_clear_draw(ctx, NULL, false, 0, 0, clear_depth, depth,
