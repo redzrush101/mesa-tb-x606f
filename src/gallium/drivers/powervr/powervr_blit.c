@@ -15,6 +15,7 @@
 #include "nir/nir_builder.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -627,9 +628,11 @@ powervr_blit_render(struct pipe_context *pctx,
    if (src->target != PIPE_TEXTURE_2D &&
        src->target != PIPE_TEXTURE_2D_ARRAY)
       return false;
-   if (dst->target != PIPE_TEXTURE_2D)
-      return false;
-   if (src_box->depth > 1 || dst_box->depth > 1)
+   if (dst->target == PIPE_BUFFER || src_level > src->last_level ||
+       dst_level > dst->last_level || dst_box->z < 0 ||
+       (unsigned)dst_box->z >= (dst->target == PIPE_TEXTURE_3D
+          ? u_minify(dst->depth0, dst_level) : dst->array_size) ||
+       src_box->depth != 1 || dst_box->depth != 1)
       return false;
    /* The state tracker flips the source box for Y-inverted readbacks by
     * negating its height: keep it, the texture coordinates below then run
@@ -654,7 +657,6 @@ powervr_blit_render(struct pipe_context *pctx,
           dst_level > dst->last_level || filter != PIPE_TEX_FILTER_NEAREST ||
           alpha_blend || swizzle_enable || ctx->query.active || powervr_xfb_active(ctx) ||
           powervr_resource(src)->bo == powervr_resource(dst)->bo ||
-          src_box->depth != 1 || dst_box->depth != 1 || dst_box->z ||
           src_box->z < 0 || (unsigned)src_box->z >= src->array_size ||
           src_box->width != dst_box->width ||
           (src_box->height != dst_box->height && src_box->height != -dst_box->height) ||
@@ -737,11 +739,8 @@ powervr_blit_render(struct pipe_context *pctx,
    };
 
    pctx->set_framebuffer_state(pctx, &fb);
-   if (resolve_fs && (ctx->sync_failed || !ctx->fb ||
-                      ctx->fb->base.nr_cbufs != 1 ||
-                      ctx->fb->base.cbufs[0].texture != dst ||
-                      ctx->fb->base.cbufs[0].format != dst_format ||
-                      ctx->fb->base.cbufs[0].level != dst_level))
+   if (ctx->sync_failed || !ctx->fb ||
+       !util_framebuffer_state_equal(&ctx->fb->base, &fb))
       goto done;
 
    /* Source view restricted to the source level. */

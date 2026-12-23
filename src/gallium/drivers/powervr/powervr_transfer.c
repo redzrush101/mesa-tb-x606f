@@ -1548,21 +1548,30 @@ powervr_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (powervr_blit_integer_convert(pctx, info))
       return;
 
+   struct pipe_box dst_box;
    if (info->src.format != info->dst.format ||
-       info->src.box.width != info->dst.box.width ||
-       info->src.box.height != info->dst.box.height ||
-       info->mask != PIPE_MASK_RGBA)
+       src_box.width != info->dst.box.width || src_box.width <= 0 ||
+       src_box.height != info->dst.box.height || src_box.height <= 0 ||
+       info->mask != PIPE_MASK_RGBA || info->num_window_rectangles ||
+       info->alpha_blend || info->swizzle_enable ||
+       info->dst.level > info->dst.resource->last_level ||
+       !powervr_blit_clip(info, &dst_box))
       return;
 
-   powervr_resource_copy_region(pctx,
-                                 info->dst.resource,
-                                 info->dst.level,
-                                 info->dst.box.x,
-                                 info->dst.box.y,
-                                 info->dst.box.z,
-                                 info->src.resource,
-                                 info->src.level,
-                                 &src_box);
+   /* A raw copy ignores scissor; clip the boxes together without changing
+    * the source/destination slice selection or their relative origin.
+    */
+   const int64_t sx = (int64_t)src_box.x + dst_box.x - info->dst.box.x;
+   const int64_t sy = (int64_t)src_box.y + dst_box.y - info->dst.box.y;
+   if (sx < 0 || sx > INT_MAX || sy < 0 || sy > INT_MAX)
+      return;
+   src_box.x = sx;
+   src_box.y = sy;
+   src_box.width = dst_box.width;
+   src_box.height = dst_box.height;
+   powervr_resource_copy_region(pctx, info->dst.resource, info->dst.level,
+                                 dst_box.x, dst_box.y, dst_box.z,
+                                 info->src.resource, info->src.level, &src_box);
 }
 
 static void
