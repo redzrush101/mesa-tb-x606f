@@ -1553,52 +1553,6 @@ powervr_batch_setup_eot(struct powervr_batch *batch,
    return true;
 }
 
-static bool
-powervr_zls_eligible(const struct powervr_batch *batch)
-{
-   const struct powervr_framebuffer_state *fb = batch->fb;
-   const struct powervr_attachment *zs = &fb->zs;
-   const struct powervr_resource *res = powervr_resource(fb->base.zsbuf.texture);
-
-   /* Only independent native single-sample, single-slice attachments.
-    * Keep packed siblings, reinterpretation and external storage unchanged.
-    */
-   if (zs->format != PIPE_FORMAT_Z16_UNORM &&
-       zs->format != PIPE_FORMAT_Z32_FLOAT && zs->format != PIPE_FORMAT_S8_UINT)
-      return false;
-
-   if (fb->base.samples > 1 || fb->base.layers > 1 ||
-       fb->base.width != zs->width || fb->base.height != zs->height ||
-       zs->level || zs->first_layer || zs->last_layer || zs->twiddled ||
-       res->base.format != zs->format || res->base.target != PIPE_TEXTURE_2D ||
-       res->base.last_level || res->base.depth0 != 1 || res->base.array_size != 1 ||
-       res->layout.samples != 1 || res->scanout || res->cpu_offset ||
-       (res->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
-                         PIPE_BIND_DISPLAY_TARGET)) || pvr_drm_bo_is_shared(res->bo))
-      return false;
-
-   const uint64_t row = (uint64_t)align(zs->width, 32) *
-                        util_format_get_blocksize(zs->format);
-   if (zs->pitch != row || row * align(zs->height, 32) > zs->layer_size ||
-       zs->layer_size > res->size || zs->addr.addr != res->dev_addr.addr)
-      return false;
-
-   /* Attachment references live in fb, not resources. Check other color
-    * attachments and the BOs pinned through descriptors or other inputs,
-    * including feedback through a sampler view of this storage.
-    */
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      struct pipe_resource *color = fb->base.cbufs[i].texture;
-      if (color && powervr_resource(color)->bo == res->bo)
-         return false;
-   }
-   util_dynarray_foreach (&batch->resources, struct pipe_resource *, pin) {
-      if (powervr_resource(*pin)->bo == res->bo)
-         return false;
-   }
-   return true;
-}
-
 /* Temporary A/B switch for the tablet: restore full-target processing. */
 bool
 powervr_full_target(void)
@@ -1793,9 +1747,7 @@ powervr_batch_submit(struct powervr_batch *batch)
          .zls_stride = has_depth ? (uint32_t)zs->layer_size : 0,
          .sls_stride = has_stencil ? (uint32_t)zs->layer_size : 0,
       };
-      powervr_zls_plan(&frag.zls, batch->zs_usage, batch->has_draws,
-                       screen->attachment_zls && batch->has_draws &&
-                       powervr_zls_eligible(batch));
+      powervr_zls_plan(&frag.zls, batch->has_draws);
    }
 
    {

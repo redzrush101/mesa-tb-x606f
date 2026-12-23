@@ -2048,12 +2048,6 @@ powervr_record_draw(struct powervr_batch *batch,
    batch->has_draws = true;
    if (!empty) {
       powervr_batch_note_raster(batch, &rect);
-      if (batch->fb->has_zs && ctx->screen->attachment_zls) {
-         const struct powervr_zs_usage usage =
-            powervr_zs_draw_usage(ctx->dsa ? &ctx->dsa->base : NULL);
-         batch->zs_usage.read |= usage.read;
-         batch->zs_usage.write |= usage.write;
-      }
       unsigned present = 0;
       for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
          if (batch->fb->att[i].present)
@@ -2859,13 +2853,6 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    batch->has_draws = true;
    const struct pipe_scissor_state rect = { x0, y0, x1, y1 };
    powervr_batch_note_raster(batch, &rect);
-   /* This ISP state comes from the clear mask, not the bound DSA. Even a
-    * masked/scissored write retains both directions in the ZLS plan.
-    */
-   if (has_depth)
-      batch->zs_usage.write |= PIPE_CLEAR_DEPTH;
-   if (has_stencil && stencil_mask)
-      batch->zs_usage.write |= PIPE_CLEAR_STENCIL;
    if (has_color && color_mask) {
       uint32_t present = 0, overwrite = 0;
 

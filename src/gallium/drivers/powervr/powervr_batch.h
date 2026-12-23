@@ -143,7 +143,6 @@ struct powervr_batch {
    bool non_pbe_write;
    bool geom_overlap_safe;
    struct pipe_scissor_state raster_bounds; /* Half-open; initially empty. */
-   struct powervr_zs_usage zs_usage;
    /* Geometry that writes color, as opposed to a depth/stencil-only clear
     * draw. Controls the PBE z-only render bit independently of draws.
     */

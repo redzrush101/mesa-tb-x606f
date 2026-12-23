@@ -1056,18 +1056,14 @@ test_zls_plan(const struct pvr_device_info *info)
    CHECK_EQ(usage.write, z | s);
 
    const struct {
-      unsigned present, read, write, load, store;
-      bool drawn, eligible;
+      unsigned present, load, store;
+      bool drawn;
    } cases[] = {
-      { 0,     z | s, z | s, 0,     0,     true,  true },
-      { z,     0,     0,     0,     0,     true,  true },
-      { z,     z,     0,     z,     0,     true,  true },
-      { z,     0,     z,     z,     z,     true,  true },
-      { s,     s,     0,     s,     0,     true,  true },
-      { s,     0,     s,     s,     s,     true,  true },
-      { z,     0,     0,     z,     z,     true,  false },
-      { z | s, z,     s,     z | s, z | s, true,  false },
-      { z | s, 0,     0,     0,     0,     false, false },
+      { 0,     0,     0,     true },
+      { z,     z,     z,     true },
+      { s,     s,     s,     true },
+      { z | s, z | s, z | s, true },
+      { z | s, 0,     0,     false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -1082,8 +1078,7 @@ test_zls_plan(const struct pvr_device_info *info)
             .sload_addr = PVR_DEV_ADDR(0x8000),
          },
       };
-      usage = (struct powervr_zs_usage){ cases[i].read, cases[i].write };
-      powervr_zls_plan(&params.zls, usage, cases[i].drawn, cases[i].eligible);
+      powervr_zls_plan(&params.zls, cases[i].drawn);
       alignas(8) uint8_t stream[POWERVR_FRAG_STREAM_SIZE];
       CHECK_EQ(powervr_vdm_pack_frag_stream(stream, &params, info), sizeof(stream));
       struct ROGUE_CR_ISP_ZLSCTL ctl;

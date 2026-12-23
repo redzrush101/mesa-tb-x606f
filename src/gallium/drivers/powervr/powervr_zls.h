@@ -43,23 +43,15 @@ powervr_zs_draw_usage(const struct pipe_depth_stencil_alpha_state *dsa)
    return usage;
 }
 
-/* The PR and final streams share these bits. If an aspect may be written,
- * keep both directions: PR persists it, and the next kick must reload it.
- * If it is only read, the original backing remains valid across each PR.
+/* The PR and final streams share these bits. A drawn target keeps the full
+ * present aspect in both directions: PR persists it, and the next kick must
+ * reload it. An undrawn one neither loads nor stores.
  */
 static inline void
-powervr_zls_plan(struct powervr_zls *zls, struct powervr_zs_usage usage,
-                 bool drawn, bool eligible)
+powervr_zls_plan(struct powervr_zls *zls, bool drawn)
 {
-   const unsigned present = (zls->has_depth ? PIPE_CLEAR_DEPTH : 0) |
-                            (zls->has_stencil ? PIPE_CLEAR_STENCIL : 0);
-   const unsigned load = !drawn ? 0 : eligible ? usage.read | usage.write : present;
-   const unsigned store = !drawn ? 0 : eligible ? usage.write : present;
-
-   zls->zload = present & load & PIPE_CLEAR_DEPTH;
-   zls->zstore = present & store & PIPE_CLEAR_DEPTH;
-   zls->sload = present & load & PIPE_CLEAR_STENCIL;
-   zls->sstore = present & store & PIPE_CLEAR_STENCIL;
+   zls->zload = zls->zstore = drawn && zls->has_depth;
+   zls->sload = zls->sstore = drawn && zls->has_stencil;
 }
 
 #endif /* POWERVR_ZLS_H */

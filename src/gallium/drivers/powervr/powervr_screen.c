@@ -982,8 +982,6 @@ powervr_screen_create(int fd, UNUSED const struct pipe_screen_config *config,
 
    powervr_usc_cache_init(screen);
 
-   screen->attachment_zls =
-      debug_get_bool_option("POWERVR_ATTACHMENT_ZLS", false);
    simple_mtx_init(&screen->writer_lock, mtx_plain);
    list_inithead(&screen->writers);
 
