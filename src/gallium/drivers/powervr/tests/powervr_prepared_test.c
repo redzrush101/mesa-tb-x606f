@@ -320,6 +320,50 @@ test_stencil_facing(struct powervr_context *ctx, struct powervr_batch *batch)
    ctx->base.bind_rasterizer_state(&ctx->base, NULL);
 }
 
+static void
+test_late_clear(struct powervr_context *ctx, struct powervr_batch *batch)
+{
+   struct powervr_rasterizer_state rast = { .base.scissor = true };
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draw = { .count = 3 };
+   const struct pipe_scissor_state a = { .minx = 0, .miny = 0, .maxx = 12, .maxy = 12 };
+   const struct pipe_scissor_state b = { .minx = 16, .miny = 32, .maxx = 24, .maxy = 48 };
+   const struct pipe_scissor_state c = { .minx = 36, .miny = 12, .maxx = 60, .maxy = 32 };
+   struct ROGUE_TA_STATE_ISPCTL ispctl;
+
+   ctx->fb->has_zs = true;
+   ctx->base.bind_rasterizer_state(&ctx->base, &rast);
+   ctx->base.set_scissor_states(&ctx->base, 0, 1, &a);
+   ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+   const unsigned start = batch->vdm.size;
+   const unsigned rows = batch->scissor_rows.size;
+   const unsigned vertex_offset = align(cursor, 4);
+
+   ctx->base.clear(&ctx->base, PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL,
+                   0, 0x7f, &b, NULL, 0.5, 0x3c);
+   CHECK(ctx->recording == batch && batch->vdm.size > start);
+   CHECK(batch->scissor_rows.size == rows && ctx->draw_dirty == POWERVR_DIRTY_ALL);
+   const float vertices[4][3] = {
+      {16, 32, 0.5}, {16, 48, 0.5}, {24, 32, 0.5}, {24, 48, 0.5},
+   };
+   CHECK(!memcmp(arena + vertex_offset, vertices, sizeof(vertices)));
+   const uint32_t *vdm = (const uint32_t *)((uint8_t *)batch->vdm.data + start);
+   unsigned count;
+   const uint32_t *clear = ppp_record(vdm, &count);
+   CHECK(count > 2);
+   ROGUE_TA_STATE_ISPCTL_unpack(clear + 1, &ispctl);
+   CHECK(!ispctl.scenable && !ispctl.vistest && ispctl.tagwritedisable);
+
+   ctx->base.set_scissor_states(&ctx->base, 0, 1, &c);
+   ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+   CHECK(ctx->recording == batch && batch->scissor_rows.size == rows + 8);
+   const uint32_t *ppp = (const uint32_t *)(arena + batch->prepared.ppp.addr);
+   ROGUE_TA_STATE_ISPCTL_unpack(ppp + 1, &ispctl);
+   CHECK(ispctl.scenable);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+   ctx->fb->has_zs = false;
+}
+
 static struct powervr_batch *
 accept_mock_batch(struct powervr_context *ctx)
 {
@@ -491,6 +535,7 @@ int main(void)
    ctx.base.bind_rasterizer_state(&ctx.base, NULL);
 
    test_stencil_facing(&ctx, &batch);
+   test_late_clear(&ctx, &batch);
    test_xfb_packets(&ctx, &batch, &res);
    powervr_batch_refs_fini(&batch);
    CHECK(!bo_refs && res.base.reference.count == 1 && shader.refcount == 2);

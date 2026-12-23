@@ -2944,7 +2944,7 @@ powervr_clear(struct pipe_context *pctx,
    /* Internal clears write PPP/FS state outside the cached draw path. */
    powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 
-   /* A scissored clear is clipped by the ISP scissor of its own batch. */
+   /* Only a clear covering the framebuffer can use the background object. */
    if (scissor && ctx->fb &&
        (scissor->minx != 0 || scissor->miny != 0 ||
         scissor->maxx < ctx->fb->base.width ||
@@ -2971,12 +2971,9 @@ powervr_clear(struct pipe_context *pctx,
    }
 
    if (color_draw || ds_draw) {
-      /* Clear records carry no scissor index: a preceding draw would leave
-       * its per-draw scissor selected for the clear.
+      /* The clear quad encodes the clipped rectangle, and its own PPP
+       * disables indexed scissoring. Record it in command order.
        */
-      if (ctx->recording && ctx->recording->has_draws)
-         powervr_context_flush(ctx, NULL, 0);
-
       if (!powervr_batch_ensure(ctx))
          return;
 
