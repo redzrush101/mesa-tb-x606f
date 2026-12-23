@@ -166,6 +166,19 @@ static const struct pvr_format powervr_a8r8g8b8_unorm_format = {
    .bind = PVR_BIND_SAMPLER_VIEW | PVR_BIND_RENDER_TARGET,
 };
 
+/* Sampling-only A8_UNORM for util_pstipple_create_stipple_texture(): the
+ * desktop GL state tracker always creates a 32x32 A8 stipple texture when
+ * polygon stipple is emulated, and st_update_polygon_stipple() passes a NULL
+ * texture into create_sampler_view() when allocation fails (causing SIGSEGV
+ * at NULL+0x4e in glxgears, glxheads, eglgears_x11, supertux2 and Xwayland).
+ */
+static const struct pvr_format powervr_a8_unorm_format = {
+   .tex_format = ROGUE_TEXSTATE_FORMAT_U8,
+   .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+   .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
+   .bind = PVR_BIND_SAMPLER_VIEW,
+};
+
 /* Stencil-aspect sampler views of a packed depth/stencil resource. These are
  * sampling-only aliases: ST asks for them when GL_DEPTH_STENCIL_TEXTURE_MODE
  * selects the stencil aspect, and the TPU needs the stencil-only format
@@ -201,6 +214,9 @@ powervr_rogue_format(enum pipe_format format)
 
    if (format == PIPE_FORMAT_A8R8G8B8_UNORM)
       return &powervr_a8r8g8b8_unorm_format;
+
+   if (format == PIPE_FORMAT_A8_UNORM)
+      return &powervr_a8_unorm_format;
 
    if (format < ARRAY_SIZE(powervr_stencil_formats) &&
        powervr_stencil_formats[format].bind)
