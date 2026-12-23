@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 
 #include "common/pvr_device_info.h"
@@ -32,6 +33,8 @@
 #include "util/format/u_format.h"
 
 #include "powervr_batch.h"
+#include "powervr_compute.h"
+#include "powervr_fence.h"
 #include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
@@ -757,6 +760,92 @@ test_a8r8g8b8_format(void)
    CHECK_EQ(powervr_pbe_accum_dwords(format), 1);
 }
 
+/* The CDM context store/terminate/resume fields take 16-byte units, while
+ * the PDS data size is tracked in dwords. Dividing dwords by the byte unit
+ * truncates 4 DW to zero; the conversion must go through bytes.
+ */
+static void
+test_cdm_pds_data_units(void)
+{
+   CHECK_EQ(powervr_cdm_pds_data_units(0), 0);
+   CHECK_EQ(powervr_cdm_pds_data_units(1), 1);
+   CHECK_EQ(powervr_cdm_pds_data_units(4), 1);
+   CHECK_EQ(powervr_cdm_pds_data_units(5), 2);
+   CHECK_EQ(powervr_cdm_pds_data_units(8), 2);
+   CHECK_EQ(powervr_cdm_pds_data_units(16), 4);
+}
+
+/* The KMD stream header carries the main stream length (where the extended
+ * header starts), not the total submit size. On GE8320 with BRN49927 that is
+ * 36 main / 44 total bytes.
+ */
+static void
+test_cdm_fw_stream_lengths(const struct pvr_device_info *info)
+{
+   uint32_t main_len = 0, total_len = 0;
+
+   powervr_compute_fw_stream_lengths(info, &main_len, &total_len);
+   CHECK_EQ(main_len, 36);
+   CHECK_EQ(total_len, 44);
+
+   /* Without the extended header both lengths are the main stream. */
+   powervr_compute_fw_stream_lengths(&(struct pvr_device_info){ 0 },
+                                     &main_len, &total_len);
+   CHECK_EQ(main_len, 36);
+   CHECK_EQ(total_len, 36);
+}
+
+/* Finite Gallium timeouts are durations; the syncobj wait takes an absolute
+ * CLOCK_MONOTONIC deadline. Zero is a poll and infinite is the far future.
+ */
+static void
+test_fence_deadline(void)
+{
+   CHECK_EQ(powervr_fence_deadline(1234, 0), 0);
+   CHECK_EQ(powervr_fence_deadline(-5, 0), 0);
+
+   CHECK_EQ(powervr_fence_deadline(1000, 500), 1500);
+   CHECK_EQ(powervr_fence_deadline(0, 1), 1);
+
+   /* Saturation, never a wrap into the past. */
+   CHECK_EQ(powervr_fence_deadline(INT64_MAX - 10, 100), INT64_MAX);
+   CHECK_EQ(powervr_fence_deadline(INT64_MAX, 1), INT64_MAX);
+
+   CHECK_EQ(powervr_fence_deadline(42, OS_TIMEOUT_INFINITE), INT64_MAX);
+
+   /* A negative "now" is not a monotonic timestamp; clamp before adding. */
+   CHECK_EQ(powervr_fence_deadline(-100, 50), 50);
+}
+
+/* glDispatchComputeIndirect hands the CDM a device address of three dwords.
+ * The record must be aligned and fully inside the buffer before its VA is
+ * derived.
+ */
+static void
+test_indirect_args(void)
+{
+   struct pipe_resource buf = {
+      .target = PIPE_BUFFER,
+      .width0 = 32,
+   };
+   struct pipe_resource tex = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 32,
+   };
+
+   CHECK(!powervr_indirect_args_valid(NULL, 0));
+   CHECK(!powervr_indirect_args_valid(&tex, 0));
+
+   CHECK(powervr_indirect_args_valid(&buf, 0));
+   CHECK(powervr_indirect_args_valid(&buf, 20));  /* 20 + 12 == 32 */
+   CHECK(!powervr_indirect_args_valid(&buf, 24)); /* 24 + 12 > 32 */
+   CHECK(!powervr_indirect_args_valid(&buf, 2));  /* unaligned */
+   CHECK(!powervr_indirect_args_valid(&buf, UINT64_MAX));
+
+   buf.width0 = 11;
+   CHECK(!powervr_indirect_args_valid(&buf, 0));
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -779,6 +868,10 @@ int main(void)
    test_pds_size_units();
    test_clear_upload_size();
    test_a8r8g8b8_format();
+   test_cdm_pds_data_units();
+   test_cdm_fw_stream_lengths(&info);
+   test_fence_deadline();
+   test_indirect_args();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

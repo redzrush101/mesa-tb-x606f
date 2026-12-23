@@ -192,6 +192,33 @@ bool powervr_batch_add_upload(struct powervr_batch *batch,
    return true;
 }
 
+/* The reference lists are shared with the transient CDM batch, which is not a
+ * full render batch but still runs the common descriptor emitters.
+ */
+void
+powervr_batch_refs_init(struct powervr_batch *batch)
+{
+   util_dynarray_init(&batch->uploads, NULL);
+   util_dynarray_init(&batch->resources, NULL);
+   util_dynarray_init(&batch->bos, NULL);
+}
+
+void
+powervr_batch_refs_fini(struct powervr_batch *batch)
+{
+   util_dynarray_foreach (&batch->uploads, struct powervr_pool_alloc, alloc)
+      powervr_pool_alloc_unref(alloc);
+   util_dynarray_fini(&batch->uploads);
+
+   util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
+      pipe_resource_reference(res, NULL);
+   util_dynarray_fini(&batch->resources);
+
+   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref)
+      pvr_drm_bo_unref(ref->bo);
+   util_dynarray_fini(&batch->bos);
+}
+
 /* Deduplication stays a small linear scan: past the cap a repeated entry is
  * merely an extra reference, never a correctness problem.
  */
@@ -381,10 +408,8 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
    batch->rt_data_index = batch->rt->rt_data_index;
 
    util_dynarray_init(&batch->vdm, NULL);
-   util_dynarray_init(&batch->uploads, NULL);
-   util_dynarray_init(&batch->resources, NULL);
+   powervr_batch_refs_init(batch);
    util_dynarray_init(&batch->variants, NULL);
-   util_dynarray_init(&batch->bos, NULL);
    util_dynarray_init(&batch->scissor_rows, NULL);
 
    return batch;
@@ -398,9 +423,7 @@ void powervr_batch_destroy(struct powervr_batch *batch)
    if (batch->vis_slot != UINT32_MAX)
       powervr_query_batch_aborted(batch->ctx, batch);
 
-   util_dynarray_foreach (&batch->uploads, struct powervr_pool_alloc, alloc)
-      powervr_pool_alloc_unref(alloc);
-   util_dynarray_fini(&batch->uploads);
+   powervr_batch_refs_fini(batch);
 
    /* The upload references are gone, so the EOT programs may be evicted. */
    if (batch->eot_cache_slots) {
@@ -427,17 +450,9 @@ void powervr_batch_destroy(struct powervr_batch *batch)
       simple_mtx_unlock(&cache->lock);
    }
 
-   util_dynarray_foreach (&batch->resources, struct pipe_resource *, res)
-      pipe_resource_reference(res, NULL);
-   util_dynarray_fini(&batch->resources);
-
    util_dynarray_foreach (&batch->variants, struct powervr_variant *, variant)
       powervr_variant_unref(batch->ctx, *variant);
    util_dynarray_fini(&batch->variants);
-
-   util_dynarray_foreach (&batch->bos, struct powervr_batch_bo_ref, ref)
-      pvr_drm_bo_unref(ref->bo);
-   util_dynarray_fini(&batch->bos);
 
    util_dynarray_fini(&batch->vdm);
    util_dynarray_fini(&batch->scissor_rows);
@@ -482,7 +497,10 @@ uint32_t powervr_batch_add_scissor(struct powervr_batch *batch,
 
    /* util_dynarray sizes are bytes; a scissor row is two dwords. */
    index = batch->scissor_rows.size / (2 * sizeof(uint32_t));
-   assert(index <= UINT16_MAX);
+   /* The PPP record references the row with a 16-bit index. */
+   if (index > UINT16_MAX)
+      return UINT32_MAX;
+
    powervr_vdm_pack_scissor_box(words, box);
    util_dynarray_append(&batch->scissor_rows, words[0]);
    util_dynarray_append(&batch->scissor_rows, words[1]);

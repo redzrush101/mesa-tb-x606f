@@ -1465,6 +1465,10 @@ powervr_emit_ppp(struct powervr_batch *batch,
    uint32_t a2 = fui(ctx->viewport.translate[2]);
    const unsigned scindex = powervr_batch_add_scissor(batch, rect);
 
+   /* The PPP record's scissor index is 16 bits wide. */
+   if (scindex == UINT32_MAX)
+      return false;
+
    ppp = powervr_batch_upload(batch,
                               &ctx->screen->general_pool,
                               40 * sizeof(uint32_t),

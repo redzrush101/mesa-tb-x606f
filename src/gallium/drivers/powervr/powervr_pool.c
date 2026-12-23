@@ -20,7 +20,8 @@
 
 static bool
 powervr_pool_block_create(struct powervr_pool *pool,
-                          struct powervr_pool_block *block)
+                          struct powervr_pool_block *block,
+                          uint64_t size)
 {
    struct pvr_drm *drm = pool->screen->drm;
    uint64_t alignment = MAX2(pool->alignment,
@@ -30,7 +31,7 @@ powervr_pool_block_create(struct powervr_pool *pool,
 
    memset(block, 0, sizeof(*block));
    block->pool = pool;
-   block->size = pool->block_size;
+   block->size = size;
 
    ret = pvr_drm_bo_create(drm, block->size, alignment,
                            DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &block->bo);
@@ -128,11 +129,24 @@ bool powervr_pool_alloc(struct powervr_pool *pool,
    }
 
    if (!block) {
+      uint64_t block_size = pool->block_size;
+
       block = calloc(1, sizeof(*block));
       if (!block)
          goto out;
 
-      if (!powervr_pool_block_create(pool, block)) {
+      /* A request larger than the fixed block size gets its own page-rounded
+       * block instead of an allocation that cannot fit in it.
+       */
+      if (size > block_size) {
+         const uint64_t page_size =
+            pvr_drm_heap_page_size(pvr_drm_heap(pool->screen->drm,
+                                               pool->heap_id));
+
+         block_size = ALIGN_POT(size, page_size);
+      }
+
+      if (!powervr_pool_block_create(pool, block, block_size)) {
          free(block);
          goto out;
       }

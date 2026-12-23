@@ -103,6 +103,11 @@ void powervr_batch_destroy(struct powervr_batch *batch);
 
 bool powervr_batch_add_upload(struct powervr_batch *batch,
                               const struct powervr_pool_alloc *alloc);
+/* Init/release the upload, resource and BO reference lists. Shared with the
+ * transient CDM batch so descriptor emitters use the same ownership rules.
+ */
+void powervr_batch_refs_init(struct powervr_batch *batch);
+void powervr_batch_refs_fini(struct powervr_batch *batch);
 bool powervr_batch_add_resource(struct powervr_batch *batch,
                                 struct pipe_resource *res);
 bool powervr_batch_add_variant(struct powervr_batch *batch,

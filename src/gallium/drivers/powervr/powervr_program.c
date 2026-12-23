@@ -641,8 +641,8 @@ powervr_setup_cs_shmem(pco_data *data, nir_shader *nir)
       data->common.shareds += 2;
    } else {
       data->cs.shmem.start = data->common.coeffs;
-      /* Dword granularity. */
-      data->cs.shmem.count >>= 2;
+      /* Dword granularity: a non-word byte size still occupies a dword. */
+      data->cs.shmem.count = DIV_ROUND_UP(data->cs.shmem.count, 4);
       data->common.coeffs += data->cs.shmem.count;
    }
 }
