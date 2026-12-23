@@ -97,8 +97,12 @@ powervr_transfer_create(struct pipe_context *pctx,
     * that the caller handles ordering, so it must not force a flush and wait.
     */
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
-      powervr_context_flush(ctx, NULL, 0);
-      powervr_context_wait_on_bo(ctx, res->bo);
+      if (!powervr_context_flush(ctx, NULL, 0) ||
+          !powervr_context_wait_on_bo(ctx, res->bo)) {
+         pipe_resource_reference(&trans->base.resource, NULL);
+         FREE(trans);
+         return NULL;
+      }
    }
 
    ret = pvr_drm_bo_map(res->bo, NULL, &trans->map);
@@ -606,9 +610,10 @@ powervr_resolve_ms(struct pipe_context *pctx, const struct pipe_blit_info *info)
       return false;
 
    /* Any pending GPU writes must be visible before the CPU reads them. */
-   powervr_context_flush(ctx, NULL, 0);
-   powervr_context_wait_on_bo(ctx, src_res->bo);
-   powervr_context_wait_on_bo(ctx, dst_res->bo);
+   if (!powervr_context_flush(ctx, NULL, 0) ||
+       !powervr_context_wait_on_bo(ctx, src_res->bo) ||
+       !powervr_context_wait_on_bo(ctx, dst_res->bo))
+      return false;
 
    if (pvr_drm_bo_map(src_res->bo, NULL, &src_map) ||
        pvr_drm_bo_map(dst_res->bo, NULL, &dst_map))

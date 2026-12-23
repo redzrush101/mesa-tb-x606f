@@ -1801,6 +1801,19 @@ powervr_batch_submit(struct powervr_batch *batch,
       };
    }
 
+   /* Own the completion record before the job can be accepted. Allocating it
+    * afterwards would leave accepted work whose only completion record is a
+    * raw sync object, with no safe way to publish it.
+    */
+   struct pipe_fence_handle *completion =
+      powervr_fence_create(screen, signal);
+
+   if (!completion) {
+      if (!chained)
+         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
+      return false;
+   }
+
    submit.hwrt = batch->rt->hwrt;
    submit.data_index = batch->rt_data_index;
    submit.geom = (struct pvr_drm_stream){
@@ -1865,21 +1878,22 @@ powervr_batch_submit(struct powervr_batch *batch,
       ret = pvr_drm_render_submit(ctx->job.ctx, &submit);
    }
 
-   /* The submission carries the queued waits now, whether it was accepted or
-    * not: a rejected batch is dropped, so its waits must not linger.
-    */
+   if (ret) {
+      mesa_loge("powervr: render submit failed (%d)", ret);
+      /* The fence owns the binary signal object: dropping it destroys it.
+       * A queued cross-context wait was not consumed by a rejected job, so
+       * keep its references for the next submission (or a checked drain).
+       */
+      screen->base.fence_reference(&screen->base, &completion, NULL);
+      return false;
+   }
+
+   /* Accepted: the kernel holds the queued waits now. */
    for (unsigned i = 0; i < ctx->num_pending_waits; i++) {
       screen->base.fence_reference(&screen->base,
                                    &ctx->pending_waits[i], NULL);
    }
    ctx->num_pending_waits = 0;
-
-   if (ret) {
-      mesa_loge("powervr: render submit failed (%d)", ret);
-      if (!chained)
-         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
-      return false;
-   }
 
    /* The submit was accepted with a final fragment job: rotate the dataset
     * slot now, not at completion.
@@ -1889,24 +1903,8 @@ powervr_batch_submit(struct powervr_batch *batch,
    if (chained)
       ctx->timeline_tail = signal.value;
 
-   batch->fence = powervr_fence_create(screen, signal);
-   if (!batch->fence) {
-      /* The sync object is the only completion record; without a fence we
-       * must not continue. Wait for it before dropping it.
-       */
-      uint32_t handle = signal.handle;
-
-      if (signal.timeline) {
-         uint64_t value = signal.value;
-
-         drmSyncobjTimelineWait(pvr_drm_fd(screen->drm), &handle, &value, 1,
-                                INT64_MAX, 0, NULL);
-      } else {
-         drmSyncobjWait(pvr_drm_fd(screen->drm), &handle, 1, -1, 0, NULL);
-         drmSyncobjDestroy(pvr_drm_fd(screen->drm), syncobj);
-      }
-      return false;
-   }
+   batch->fence = completion;
+   completion = NULL;
 
    powervr_query_batch_submitted(ctx, batch);
    batch->vis_slot = UINT32_MAX;

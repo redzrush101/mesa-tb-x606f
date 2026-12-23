@@ -32,6 +32,12 @@ void powervr_fence_screen_init(struct pipe_screen *pscreen);
 struct pipe_fence_handle *
 powervr_fence_create(struct powervr_screen *screen, struct pvr_drm_point point);
 
+/* Absolute CLOCK_MONOTONIC deadline for a Gallium timeout. A zero timeout
+ * stays a poll, OS_TIMEOUT_INFINITE becomes INT64_MAX and a finite duration
+ * saturates instead of wrapping into the past.
+ */
+int64_t powervr_fence_deadline(int64_t now_ns, uint64_t timeout_ns);
+
 bool powervr_fence_wait(struct powervr_screen *screen,
                         struct pipe_fence_handle *fence,
                         uint64_t timeout_ns);

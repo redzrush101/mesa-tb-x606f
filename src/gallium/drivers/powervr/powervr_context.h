@@ -139,11 +139,15 @@ bool powervr_context_flush(struct powervr_context *ctx,
                            struct pipe_fence_handle **fence,
                            unsigned flags);
 
-/* Wait for every submitted batch touching the given BO. */
-void powervr_context_wait_on_bo(struct powervr_context *ctx,
+/* Wait for every submitted batch touching the given BO. Returns false if the
+ * completion wait failed; in that case the batches stay pinned.
+ */
+bool powervr_context_wait_on_bo(struct powervr_context *ctx,
                                 struct pvr_drm_bo *bo);
 
-/* Wait for all submitted work. */
-void powervr_context_wait_idle(struct powervr_context *ctx);
+/* Wait for all submitted work. Returns false if the completion wait failed;
+ * in that case the batches stay pinned.
+ */
+bool powervr_context_wait_idle(struct powervr_context *ctx);
 
 #endif /* POWERVR_CONTEXT_H */

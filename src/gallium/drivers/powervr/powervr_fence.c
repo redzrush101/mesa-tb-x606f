@@ -5,6 +5,7 @@
 
 #include "powervr_fence.h"
 
+#include <errno.h>
 #include <stdint.h>
 
 #include <xf86drm.h>
@@ -68,29 +69,56 @@ bool powervr_fence_wait(struct powervr_screen *screen,
                         uint64_t timeout_ns)
 {
    struct powervr_fence *f = (struct powervr_fence *)fence;
-   int64_t timeout;
-   int fd;
+   int64_t deadline;
+   int fd, ret;
 
    if (!f || !f->point.handle)
       return true;
 
    /* The syncobj wait UAPI takes an absolute CLOCK_MONOTONIC deadline
-    * (drm_timeout_abs_to_jiffies), so -1 is already in the past and returns
-    * ETIME immediately. The far future is an infinite wait under both the
-    * absolute and the older relative interpretation.
+    * (drm_timeout_abs_to_jiffies): a finite Gallium duration has to be
+    * converted, not passed through. Zero stays a poll.
     */
-   timeout = timeout_ns == OS_TIMEOUT_INFINITE ? INT64_MAX
-                                               : (int64_t)timeout_ns;
+   deadline = powervr_fence_deadline(os_time_get_nano(), timeout_ns);
    fd = pvr_drm_fd(screen->drm);
 
    if (f->point.timeline) {
       uint32_t handle = f->point.handle;
       uint64_t value = f->point.value;
 
-      return !drmSyncobjTimelineWait(fd, &handle, &value, 1, timeout, 0, NULL);
+      do {
+         ret = drmSyncobjTimelineWait(fd, &handle, &value, 1, deadline, 0,
+                                     NULL);
+      } while (ret == -EINTR);
+   } else {
+      uint32_t handle = f->point.handle;
+
+      do {
+         ret = drmSyncobjWait(fd, &handle, 1, deadline, 0, NULL);
+      } while (ret == -EINTR);
    }
 
-   return !drmSyncobjWait(fd, &f->point.handle, 1, timeout, 0, NULL);
+   return ret == 0;
+}
+
+int64_t
+powervr_fence_deadline(int64_t now_ns, uint64_t timeout_ns)
+{
+   if (timeout_ns == OS_TIMEOUT_INFINITE)
+      return INT64_MAX;
+
+   /* A zero timeout is a nonblocking poll, not "now plus zero" ambiguity:
+    * both encode the same value, but keep it exact. */
+   if (timeout_ns == 0)
+      return 0;
+
+   if (now_ns < 0)
+      now_ns = 0;
+
+   if (timeout_ns > (uint64_t)(INT64_MAX - now_ns))
+      return INT64_MAX;
+
+   return now_ns + (int64_t)timeout_ns;
 }
 
 static bool

@@ -289,7 +289,8 @@ powervr_constant_buffer_copy(struct powervr_context *ctx,
    void *map;
    int ret;
 
-   powervr_context_wait_on_bo(ctx, res->bo);
+   if (!powervr_context_wait_on_bo(ctx, res->bo))
+      return false;
 
    ret = pvr_drm_bo_map(res->bo, NULL, &map);
    if (ret)

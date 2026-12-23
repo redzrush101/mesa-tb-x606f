@@ -18,6 +18,7 @@
 
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 
@@ -1360,17 +1361,16 @@ powervr_compute_ctx_drain(struct powervr_context *ctx)
          ret = drmSyncobjWait(fd, &pending->syncobj, 1, INT64_MAX, 0, NULL);
       } while (ret == -EINTR);
 
-      compute->pending = pending->next;
-
       if (ret) {
-         /* Still cannot prove completion: leak rather than free storage the
-          * GPU may still access.
+         /* Still cannot prove completion: keep the entry so a later drain can
+          * retry, and never free storage the GPU may still access.
           */
          mesa_loge("powervr: retained compute sync object %u unready (%d)",
                    pending->syncobj, ret);
-         continue;
+         return;
       }
 
+      compute->pending = pending->next;
       drmSyncobjDestroy(fd, pending->syncobj);
       powervr_compute_batch_fini(&pending->batch);
       powervr_variant_unref(ctx, pending->variant);
@@ -1405,6 +1405,11 @@ powervr_launch_grid(struct pipe_context *pctx,
    if (!ctx->cs || !compute->ctx)
       return;
 
+   if (compute->failed) {
+      mesa_loge("powervr: compute context lost; refusing new dispatch");
+      return;
+   }
+
    variant = powervr_compute_variant_get(ctx, ctx->cs);
    if (!variant)
       return;
@@ -1421,13 +1426,27 @@ powervr_launch_grid(struct pipe_context *pctx,
       }
    }
 
-   /* Order the dispatch after every render job already in flight. */
-   if (ctx->recording)
-      powervr_context_flush(ctx, NULL, 0);
+   /* Order the dispatch after every render job already in flight. A queued
+    * cross-context wait must also be consumed when no render batch is
+    * recording: an empty flush performs the checked drain.
+    */
+   if (ctx->recording || ctx->num_pending_waits) {
+      if (!powervr_context_flush(ctx, NULL, 0)) {
+         powervr_variant_unref(ctx, variant);
+         return;
+      }
+   }
 
+   /* The binary predecessor has no GPU-side wait in this path; stop on a
+    * failed completion instead of launching work over live memory.
+    */
    if (!screen->async_chain_enabled && ctx->last_submit) {
-      pctx->screen->fence_finish(pctx->screen, NULL, ctx->last_submit,
-                                OS_TIMEOUT_INFINITE);
+      if (!pctx->screen->fence_finish(pctx->screen, NULL, ctx->last_submit,
+                                     OS_TIMEOUT_INFINITE)) {
+         mesa_loge("powervr: predecessor wait failed; not dispatching");
+         powervr_variant_unref(ctx, variant);
+         return;
+      }
    }
 
    powervr_compute_batch_init(&batch, ctx);
@@ -1695,6 +1714,11 @@ powervr_launch_grid(struct pipe_context *pctx,
 
       if (wait_ret) {
          mesa_loge("powervr: compute completion wait failed (%d)", wait_ret);
+
+         /* The GPU may still run this dispatch: stop launching new work and
+          * retain every owner until a later wait proves completion.
+          */
+         compute->failed = true;
 
          if (!powervr_compute_retain(compute, &batch, variant, syncobj)) {
             /* Cannot track it: leak rather than free storage the GPU may

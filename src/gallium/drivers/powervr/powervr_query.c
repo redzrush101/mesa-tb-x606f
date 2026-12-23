@@ -428,7 +428,9 @@ powervr_query_prepare_batch(struct powervr_context *ctx,
 
    uint32_t slot = powervr_vis_slot_alloc(ctx);
    if (slot == UINT32_MAX) {
-      powervr_context_wait_idle(ctx);
+      if (!powervr_context_wait_idle(ctx))
+         return UINT32_MAX;
+
       powervr_query_sweep(ctx);
       slot = powervr_vis_slot_alloc(ctx);
       if (slot == UINT32_MAX)

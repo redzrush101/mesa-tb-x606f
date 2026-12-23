@@ -63,6 +63,11 @@ struct powervr_compute_ctx {
     * use by the GPU, so it is retained until teardown proves completion.
     */
    struct powervr_compute_pending *pending;
+
+   /* A completion wait failed permanently: the GPU state is unknown, so no
+    * further dispatch may be launched until teardown.
+    */
+   bool failed;
 };
 
 bool powervr_compute_ctx_init(struct powervr_screen *screen,
