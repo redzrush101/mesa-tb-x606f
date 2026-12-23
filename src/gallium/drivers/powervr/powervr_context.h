@@ -150,4 +150,10 @@ bool powervr_context_wait_on_bo(struct powervr_context *ctx,
  */
 bool powervr_context_wait_idle(struct powervr_context *ctx);
 
+/* Destroy submitted batches whose completion fence is already signalled.
+ * Called before a render target reuse lookup so a completed batch stops
+ * pinning its framebuffer state and dataset.
+ */
+void powervr_context_reap_completed(struct powervr_context *ctx);
+
 #endif /* POWERVR_CONTEXT_H */

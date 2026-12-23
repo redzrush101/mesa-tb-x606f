@@ -158,19 +158,6 @@ powervr_upload_user_data(struct powervr_context *ctx,
    return true;
 }
 
-static void
-powervr_fill_sampler_record(uint32_t *dst,
-                           const struct powervr_sampler_state *sampler)
-{
-   memcpy(&dst[0], &sampler->words[0], sizeof(uint64_t));
-   memcpy(&dst[2], &sampler->words[1], sizeof(uint64_t));
-   memcpy(&dst[4], sampler->meta, sizeof(sampler->meta));
-   memcpy(&dst[8], &sampler->gather_words[0], sizeof(uint64_t));
-   memcpy(&dst[10], &sampler->gather_words[1], sizeof(uint64_t));
-   memcpy(&dst[12], &sampler->min_words[0], sizeof(uint64_t));
-   memcpy(&dst[14], &sampler->min_words[1], sizeof(uint64_t));
-}
-
 /* Upload the image/sampler records of descriptor set 2 and the internal point
  * sampler, appending their DMA entries to the descriptor program arguments.
  */

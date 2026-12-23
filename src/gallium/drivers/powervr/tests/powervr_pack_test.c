@@ -13,6 +13,7 @@
 
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/ralloc.h"
 #include "util/u_math.h"
 
 #include "common/pvr_device_info.h"
@@ -34,12 +35,19 @@
 
 #include "powervr_batch.h"
 #include "powervr_compute.h"
+#include "powervr_fb.h"
 #include "powervr_fence.h"
 #include "powervr_format.h"
 #include "powervr_layout.h"
 #include "powervr_ppp.h"
 #include "powervr_sampler.h"
 #include "powervr_vdm.h"
+
+#include "pdsc/pdsc.h"
+#include "pdsc/pdsc_internal.h"
+#include "pdsc/pdsc_isa.h"
+#include "pdsc/pdsc_precomp_programs.h"
+#include "pdsc/programs/pdsc_kick_usc.h"
 
 static unsigned failures;
 
@@ -846,6 +854,96 @@ test_indirect_args(void)
    CHECK(!powervr_indirect_args_valid(&buf, 0));
 }
 
+/* Unified USC cache: two key spaces, one LRU, pins are never evicted. */
+static void
+test_usc_cache_policy(void)
+{
+   struct powervr_usc_cache c = { 0 };
+   const enum powervr_usc_cache_space bg = POWERVR_USC_CACHE_BG;
+   const enum powervr_usc_cache_space eot = POWERVR_USC_CACHE_EOT;
+   const uint64_t clear = BITFIELD64_BIT(63) | 2;
+   const uint64_t load = ((uint64_t)PIPE_FORMAT_R8G8B8A8_UNORM << 32) | 2;
+
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, clear), POWERVR_USC_CACHE_SLOTS);
+   c.entries[0] = (struct powervr_usc_cache_entry){
+      .valid = true, .space = bg, .key = clear,
+   };
+   c.entries[1] = (struct powervr_usc_cache_entry){
+      .valid = true, .space = eot, .key = clear,
+   };
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, clear), 0);
+   /* The same numeric key in the other space is a miss. */
+   CHECK_EQ(powervr_usc_cache_find(&c, eot, clear), 1);
+   /* Bit 63 separates clear from load. */
+   CHECK(clear != load);
+   CHECK_EQ(powervr_usc_cache_find(&c, bg, load), POWERVR_USC_CACHE_SLOTS);
+
+   for (unsigned i = 0; i < POWERVR_USC_CACHE_SLOTS; i++) {
+      c.entries[i] = (struct powervr_usc_cache_entry){
+         .valid = true, .key = i, .pins = 1, .last_used = i + 1,
+      };
+   }
+   /* Every slot is pinned: no victim, so the caller uses a private upload. */
+   CHECK_EQ(powervr_usc_cache_victim(&c), POWERVR_USC_CACHE_SLOTS);
+   /* A pinned oldest entry is skipped, not evicted. */
+   c.entries[0].pins = 0;
+   CHECK_EQ(powervr_usc_cache_victim(&c), 0);
+}
+
+/* Patching a copy never mutates the shared template. */
+static void
+test_pds_template_patch_isolation(void)
+{
+   pdsc_program *t = pdsc_precomp_kick_usc_variant(NULL, 0);
+   uint32_t a_map[16] = { 0 }, b_map[16] = { 0 }, again[16] = { 0 };
+   struct pdsc_doutu_src0 a = { .exe_off = 0x1000, .temps = 3 };
+   struct pdsc_doutu_src0 b = {
+      .exe_off = 0x2000, .temps = 5,
+      .sample_rate = PDSC_DOUTU_SAMPLE_RATE_FULL,
+   };
+
+   CHECK(t != NULL);
+   pdsc_patch_kick_usc(t, &a, a_map);
+   pdsc_patch_kick_usc(t, &b, b_map);
+   CHECK(memcmp(a_map, b_map, sizeof(a_map)) != 0);
+   pdsc_patch_kick_usc(t, &a, again);
+   CHECK(memcmp(a_map, again, sizeof(a_map)) == 0);
+   ralloc_free(t);
+}
+
+/* Consecutive identical scissor rows are reused; row 0 stays the default. */
+static void
+test_scissor_row_dedup(void)
+{
+   struct powervr_framebuffer_state fb = {
+      .base = { .width = 800, .height = 600 },
+   };
+   struct powervr_batch batch = { .fb = &fb };
+   const struct pipe_scissor_state full = { .maxx = 800, .maxy = 600 };
+   const struct pipe_scissor_state a = {
+      .minx = 10, .miny = 20, .maxx = 110, .maxy = 120,
+   };
+   const struct pipe_scissor_state b = { .maxx = 50, .maxy = 50 };
+   const size_t row = 2 * sizeof(uint32_t);
+
+   util_dynarray_init(&batch.scissor_rows, NULL);
+
+   /* Row 0 is preserved even when the first box already equals it. */
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &full), 0);
+   CHECK_EQ(batch.scissor_rows.size, row);
+
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &a), 1);
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &a), 1);
+   CHECK_EQ(batch.scissor_rows.size, 2 * row);
+
+   /* A changed row is emitted; going back is a new row. */
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &b), 2);
+   CHECK_EQ(powervr_batch_add_scissor(&batch, &a), 3);
+   CHECK_EQ(batch.scissor_rows.size, 4 * row);
+
+   util_dynarray_fini(&batch.scissor_rows);
+}
+
 int main(void)
 {
    struct pvr_device_info info;
@@ -872,6 +970,9 @@ int main(void)
    test_cdm_fw_stream_lengths(&info);
    test_fence_deadline();
    test_indirect_args();
+   test_usc_cache_policy();
+   test_pds_template_patch_isolation();
+   test_scissor_row_dedup();
 
    if (failures) {
       fprintf(stderr, "%u checks failed\n", failures);

@@ -220,18 +220,11 @@ void powervr_usc_cache_init(struct powervr_screen *screen);
 void powervr_usc_cache_fini(struct powervr_screen *screen);
 
 /* Immutable PDS templates shared by the whole screen; see powervr_screen.h
- * for the cache shape.
- */
-void
-powervr_pds_template_cache_init(struct powervr_pds_template_cache *cache);
-void
-powervr_pds_template_cache_fini(struct powervr_pds_template_cache *cache);
-
-/* Return the shared template for a shape, building it outside the lock and
- * rechecking before publishing on a miss.
+ * for the cache shape. A shape is built outside the lock and rechecked
+ * before publishing.
  */
 pdsc_program *
-powervr_pds_template_get(struct powervr_pds_template_cache *cache,
+powervr_pds_template_get(struct powervr_screen *screen,
                          enum powervr_pds_template_kind kind,
                          unsigned shape);
 

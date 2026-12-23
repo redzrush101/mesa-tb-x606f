@@ -252,6 +252,36 @@ powervr_fence_server_sync(struct pipe_context *pctx,
    ctx->num_pending_waits++;
 }
 
+/* Wait for and destroy submitted batches up to and including last (NULL
+ * means every batch). A failed wait keeps the remaining batches pinned.
+ */
+static bool
+powervr_context_retire(struct powervr_context *ctx,
+                       struct powervr_batch *last)
+{
+   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted,
+                             link) {
+      const bool reached_last = batch == last;
+
+      /* A timeout does not make the hardware idle: keep this batch and every
+       * later pin until completion is proven or the context is torn down.
+       */
+      if (!powervr_fence_wait(ctx->screen, batch->fence,
+                             OS_TIMEOUT_INFINITE)) {
+         mesa_loge("powervr: completion wait failed; keeping batches");
+         return false;
+      }
+
+      list_del(&batch->link);
+      powervr_batch_destroy(batch);
+
+      if (reached_last)
+         break;
+   }
+
+   return true;
+}
+
 bool powervr_context_wait_on_bo(struct powervr_context *ctx,
                                 struct pvr_drm_bo *bo)
 {
@@ -273,45 +303,28 @@ bool powervr_context_wait_on_bo(struct powervr_context *ctx,
    if (!last)
       return true;
 
+   return powervr_context_retire(ctx, last);
+}
+
+/* Destroy submitted batches whose completion fence is already signalled. A
+ * completed batch still pins its framebuffer state and HWRT dataset, so an
+ * exact rebind would miss the idle list until it is reaped.
+ */
+void powervr_context_reap_completed(struct powervr_context *ctx)
+{
    list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted,
                              link) {
-      bool reached_last = batch == last;
-
-      /* A timeout does not make the hardware idle: keep this batch and every
-       * later pin until completion is proven or the context is torn down.
-       */
-      if (!powervr_fence_wait(ctx->screen,
-                             batch->fence,
-                             OS_TIMEOUT_INFINITE)) {
-         mesa_loge("powervr: BO wait failed; keeping in-flight batches");
-         return false;
-      }
+      if (!powervr_fence_wait(ctx->screen, batch->fence, 0))
+         continue;
 
       list_del(&batch->link);
       powervr_batch_destroy(batch);
-
-      if (reached_last)
-         break;
    }
-
-   return true;
 }
 
 bool powervr_context_wait_idle(struct powervr_context *ctx)
 {
-   list_for_each_entry_safe (struct powervr_batch, batch, &ctx->submitted, link) {
-      if (!powervr_fence_wait(ctx->screen,
-                             batch->fence,
-                             OS_TIMEOUT_INFINITE)) {
-         mesa_loge("powervr: idle wait failed; keeping in-flight batches");
-         return false;
-      }
-
-      list_del(&batch->link);
-      powervr_batch_destroy(batch);
-   }
-
-   return true;
+   return powervr_context_retire(ctx, NULL);
 }
 
 static void

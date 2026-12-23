@@ -682,6 +682,19 @@ powervr_fill_image_record(uint32_t *dst, const struct powervr_sampler_view *view
    memcpy(&dst[10], &view->face_words[1], sizeof(uint64_t));
 }
 
+void
+powervr_fill_sampler_record(uint32_t *dst,
+                           const struct powervr_sampler_state *sampler)
+{
+   memcpy(&dst[0], &sampler->words[0], sizeof(uint64_t));
+   memcpy(&dst[2], &sampler->words[1], sizeof(uint64_t));
+   memcpy(&dst[4], sampler->meta, sizeof(sampler->meta));
+   memcpy(&dst[8], &sampler->gather_words[0], sizeof(uint64_t));
+   memcpy(&dst[10], &sampler->gather_words[1], sizeof(uint64_t));
+   memcpy(&dst[12], &sampler->min_words[0], sizeof(uint64_t));
+   memcpy(&dst[14], &sampler->min_words[1], sizeof(uint64_t));
+}
+
 /* Rebase a packed view on the first layer of a layered image binding. The
  * TPU addresses layers from the descriptor base, so a non-zero base layer is
  * folded into the texel address and the layer count into the depth field.
