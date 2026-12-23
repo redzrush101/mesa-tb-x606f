@@ -1564,7 +1564,9 @@ static bool
 powervr_batch_can_clip(const struct powervr_batch *batch)
 {
    const struct powervr_framebuffer_state *fb = batch->fb;
+   /* Pre-TERMINATE partial renders need a hardware preservation test. */
    if (powervr_full_target() ||
+       !debug_get_bool_option("POWERVR_REPAINT_CLIP", false) ||
        batch->has_clear || batch->non_pbe_write || fb->has_zs ||
        fb->base.samples > 1 || fb->nr_present != 1 ||
        !batch->rt_load_mask || !batch->raster_bounds.maxx)

@@ -14,6 +14,7 @@
 #include "indices/u_primconvert.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
 #include "util/u_sample_positions.h"
@@ -2846,7 +2847,9 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    };
    powervr_vdm_emit_index(&batch->vdm, &index);
 
+   /* Do not elide the initial load by default until PR resume is proven. */
    const bool first_full_mrt_clear = !powervr_full_target() &&
+      debug_get_bool_option("POWERVR_MRT_NO_LOAD", false) &&
       !batch->has_draws && !batch->has_clear &&
       fb->nr_present > 1 && !fb->has_zs && fb->base.samples <= 1 &&
       x0 == 0 && y0 == 0 && x1 == fb->base.width && y1 == fb->base.height;
