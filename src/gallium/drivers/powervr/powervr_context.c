@@ -478,10 +478,12 @@ void powervr_context_reap_completed(struct powervr_context *ctx)
          break;
       enum powervr_wait_result result =
          powervr_fence_wait_status(batch->fence, 0, POWERVR_WAIT_REAP);
-      if (result == POWERVR_WAIT_ERROR) {
-         powervr_context_mark_sync_failed(ctx);
+      /* This is an opportunistic reap. An observation error is not
+       * evidence of a reset and does not permit releasing any owners.
+       * A future reap or checked wait can still establish completion.
+       */
+      if (result == POWERVR_WAIT_ERROR)
          break;
-      }
       if (result == POWERVR_WAIT_PENDING) {
          if (ctx->timeline)
             break;

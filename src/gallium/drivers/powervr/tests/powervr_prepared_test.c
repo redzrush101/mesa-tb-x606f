@@ -42,7 +42,7 @@ static struct pvr_device_info dev;
 static struct powervr_variant shader;
 static unsigned probes, uploads, cursor, fail_at, bo_refs;
 static alignas(64) uint8_t arena[65536];
-static int mock_fd, wait_ret;
+static int mock_fd, wait_ret, wait_once_ret;
 static unsigned handles, live_handles, waits;
 static uint64_t waited_point, waited_deadline;
 
@@ -79,6 +79,11 @@ int __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
    ++waits;
    waited_deadline = deadline;
    waited_point = points[0];
+   if (wait_once_ret) {
+      int ret = wait_once_ret;
+      wait_once_ret = 0;
+      return ret;
+   }
    return wait_ret;
 }
 WRAP(drmSyncobjWait);
@@ -646,7 +651,8 @@ test_geom_overlap_waits(struct powervr_screen *screen)
     * real teardown would unref them.
     */
    first->rt = second->rt = NULL;
-   powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE);
+   CHECK(powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE));
+   screen->base.fence_reference(&screen->base, &ctx.last_submit, NULL);
    powervr_timeline_unref(ctx.timeline);
    ctx.timeline = NULL;
 
@@ -768,6 +774,30 @@ int main(void)
    CHECK(batch.vdm.size > packet * 103);
    nir.info.writes_memory = false;
    ctx.base.bind_rasterizer_state(&ctx.base, NULL);
+
+   /* A temporary wait error can be retried without losing a GL context.
+    * An opportunistic poll error must not release the older frame's pins;
+    * the next draw can still record and a good wait can later retire it.
+    */
+   ctx.base.screen = &screen.base;
+   struct powervr_batch *prior = accept_mock_batch(&ctx);
+   CHECK(powervr_batch_add_bo(prior, res.bo, false));
+   const unsigned pinned = bo_refs;
+   const unsigned before_waits = waits;
+   wait_once_ret = -ENOMEM;
+   CHECK(powervr_fence_wait(prior->fence, 0, POWERVR_WAIT_CLIENT));
+   CHECK(waits == before_waits + 2 && waited_deadline == 0);
+   wait_once_ret = -EINVAL;
+   powervr_context_reap_completed(&ctx);
+   CHECK(powervr_context_submitted_count(&ctx) == 1 && live_handles == 1);
+   CHECK(bo_refs == pinned);
+   CHECK(powervr_context_reset_status(&ctx) == PIPE_NO_RESET);
+   const unsigned before_draw = batch.vdm.size;
+   ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 1);
+   CHECK(batch.vdm.size > before_draw);
+   CHECK(powervr_context_wait_idle(&ctx, POWERVR_WAIT_IDLE));
+   screen.base.fence_reference(&screen.base, &ctx.last_submit, NULL);
+   CHECK(!live_handles);
 
    test_stencil_facing(&ctx, &batch);
    test_late_clear(&ctx, &batch);

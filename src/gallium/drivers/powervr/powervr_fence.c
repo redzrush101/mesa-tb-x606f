@@ -257,12 +257,23 @@ powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
    uint32_t handle = f->point.handle;
    uint64_t value = f->point.value;
    int ret;
+   bool retried = false;
 
-   do {
+   for (;;) {
       ret = f->point.timeline
          ? drmSyncobjTimelineWait(f->file->fd, &handle, &value, 1, deadline, 0, NULL)
          : drmSyncobjWait(f->file->fd, &handle, 1, deadline, 0, NULL);
-   } while (ret == -EINTR);
+      if (ret == -EINTR)
+         continue;
+      if (retried || (ret != -ENOMEM && ret != -EAGAIN))
+         break;
+
+      /* Retrying a query cannot change which work owns the point. Keep
+       * the original absolute deadline, including the zero-time poll.
+       */
+      mesa_logw("powervr: syncobj wait reason %u retry (%d)", reason, ret);
+      retried = true;
+   }
 
    /* The syncobj wait UAPI does not report dma_fence error status. A
     * successful wait proves completion for lifetime, not reset-free data.
@@ -270,12 +281,12 @@ powervr_fence_wait_status(struct pipe_fence_handle *fence, uint64_t timeout_ns,
    const enum powervr_wait_result result = !ret ? POWERVR_WAIT_COMPLETE :
       (ret == -ETIME || ret == -ETIMEDOUT) ? POWERVR_WAIT_PENDING :
                                             POWERVR_WAIT_ERROR;
-   if (profile) {
+   if (profile)
       powervr_wait_record(f->file, reason, f->point.timeline, !timeout_ns,
                            os_time_get_nano() - now, ret);
-      if (result == POWERVR_WAIT_ERROR)
-         mesa_logw("powervr: syncobj wait reason %u failed (%d)", reason, ret);
-   }
+   if (result == POWERVR_WAIT_ERROR ||
+       (result == POWERVR_WAIT_PENDING && timeout_ns == OS_TIMEOUT_INFINITE))
+      mesa_logw("powervr: syncobj wait reason %u failed (%d)", reason, ret);
 
    return result;
 }
