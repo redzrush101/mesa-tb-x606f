@@ -481,11 +481,12 @@ powervr_emit_shader_private(struct powervr_batch *batch, const pco_common_data *
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(ranges); i++) {
-      if (!ranges[i].count)
+      /* A forced spill may reserve the registers and find nothing to spill. */
+      if (!ranges[i].count || !stride[i])
          continue;
 
       struct powervr_pool_alloc backing, descriptor;
-      if (ranges[i].count != 3 || !instances || !stride[i] ||
+      if (ranges[i].count != 3 || !instances ||
           stride[i] > UINT32_MAX || stride[i] > SIZE_MAX / instances ||
           *buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
          return false;
