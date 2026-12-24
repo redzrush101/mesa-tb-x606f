@@ -121,6 +121,47 @@ test_spill_info(pco_ctx *ctx, unsigned free_shared)
    ralloc_free(shader);
 }
 
+/* Several spilled operands of one instruction must not share a register, and
+ * operand modifiers must survive the replacement.
+ */
+static void
+test_spill_operands(pco_ctx *ctx)
+{
+   pco_builder b = test_builder(ctx, &nir);
+   pco_func *func = b.func;
+   pco_shader *shader = func->parent_shader;
+   shader->is_internal = false;
+   shader->data.common.shareds = 8;
+   shader->spill_shared_limit = 11;
+
+   pco_ref x = pco_ref_new_ssa32(func);
+   pco_ref y = pco_ref_new_ssa32(func);
+   pco_ref v = pco_ref_new_vreg(func);
+   pco_mbyp(&b, x, pco_one);
+   pco_mbyp(&b, y, pco_zero);
+   pco_mbyp(&b, v, pco_one);
+   pco_ref sum = pco_ref_new_ssa32(func);
+   pco_instr *add = pco_fadd(&b, sum, pco_ref_neg(x), y);
+   pco_instr *mul =
+      pco_fmul(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), sum, v);
+   pco_index(shader, false);
+
+   const uint64_t debug = pco_debug;
+   pco_debug |= PCO_DEBUG_RA_FORCE_SPILL;
+   CHECK(pco_ra(shader) && !shader->ra_failed);
+   pco_debug = debug;
+
+   CHECK(shader->data.common.spilled_temps == 4);
+   CHECK(add->src[0].val != add->src[1].val);
+   CHECK(add->src[0].neg && !add->src[1].neg);
+   CHECK(mul->src[0].val != mul->src[1].val);
+   /* The base, address and data registers stay reserved. */
+   for (unsigned i = 0; i < 2; ++i)
+      CHECK(add->src[i].val >= 5 && mul->src[i].val >= 5);
+
+   ralloc_free(shader);
+}
+
 int
 main(void)
 {
@@ -142,6 +183,8 @@ main(void)
    test_case = "spill shared-register capacity";
    test_spill_info(ctx, 2);
    test_spill_info(ctx, 3);
+   test_case = "spilled operands";
+   test_spill_operands(ctx);
 
    ralloc_free(ctx);
    return EXIT_SUCCESS;

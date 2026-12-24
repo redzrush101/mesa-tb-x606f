@@ -66,6 +66,7 @@ typedef struct _pco_ra_ctx {
 
    unsigned temp_alloc_offset;
    unsigned spilled_temps;
+   unsigned num_spillable_ssas;
 
    pco_ref spill_inst_addr_comps[2];
    pco_ref spill_addr_comps[2];
@@ -449,85 +450,100 @@ static void setup_spill_base(pco_shader *shader,
                pco_ref_null());
 }
 
-static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
+static void emit_spill_addr(pco_builder *b,
+                            const pco_ra_ctx *ctx,
+                            unsigned offset,
+                            enum pco_exec_cnd exec_cnd)
 {
-   unsigned spill_offset = ctx->spilled_temps++;
+   pco_movi32(b, ctx->spill_data, pco_ref_imm32(offset), .exec_cnd = exec_cnd);
+   pco_imadd64(b,
+               ctx->spill_addr_comps[0],
+               ctx->spill_addr_comps[1],
+               ctx->spill_data,
+               pco_4,
+               ctx->spill_inst_addr_comps[0],
+               ctx->spill_inst_addr_comps[1],
+               pco_ref_null(),
+               .exec_cnd = exec_cnd);
+}
+
+static bool is_same_var(pco_ref a, pco_ref b)
+{
+   return pco_ref_is_ssa(a) == pco_ref_is_ssa(b) && a.val == b.val;
+}
+
+static void replace_var(pco_ref *ref, pco_ref var)
+{
+   var.dtype = ref->dtype;
+   pco_ref_xfer_mods(&var, ref, false);
+   *ref = var;
+}
+
+/* Replace every access to a scalar with a short-lived SSA value. The fixed
+ * address and data registers are only live inside one uninterrupted load or
+ * store sequence, so an instruction may use any number of spilled values.
+ */
+static void spill(pco_ref spilled, pco_func *func, pco_ra_ctx *ctx)
+{
+   const unsigned offset = ctx->spilled_temps++;
 
    pco_foreach_instr_in_func (instr, func) {
-      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
-      pco_foreach_instr_dest_ssa (pdest, instr) {
-         if (pdest->val != spill_index)
+      const enum pco_exec_cnd exec_cnd = pco_instr_has_exec_cnd(instr)
+                                            ? pco_instr_get_exec_cnd(instr)
+                                            : PCO_EXEC_CND_E1_ZX;
+      pco_ref reload = pco_ref_null();
+
+      pco_foreach_instr_src_vreg_ssa (psrc, instr) {
+         if (!is_same_var(*psrc, spilled))
             continue;
 
-         pco_ref imm_off = pco_ref_imm32(spill_offset);
-         pco_movi32(&b, ctx->spill_data, imm_off);
-         pco_imadd64(&b,
-                     ctx->spill_addr_comps[0],
-                     ctx->spill_addr_comps[1],
-                     ctx->spill_data,
-                     pco_4,
-                     ctx->spill_inst_addr_comps[0],
-                     ctx->spill_inst_addr_comps[1],
-                     pco_ref_null());
+         if (pco_ref_is_null(reload)) {
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_before_instr(instr));
 
-         /**/
+            reload = pco_ref_new_ssa32(func);
+            emit_spill_addr(&b, ctx, offset, exec_cnd);
+            pco_ld(&b,
+                   reload,
+                   pco_ref_drc(PCO_DRC_0),
+                   pco_ref_imm8(1),
+                   ctx->spill_addr,
+                   .exec_cnd = exec_cnd,
+                   .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
+            pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+         }
 
-         *pdest = ctx->spill_data;
+         replace_var(psrc, reload);
+      }
 
+      pco_foreach_instr_dest_vreg_ssa (pdest, instr) {
+         if (!is_same_var(*pdest, spilled))
+            continue;
+
+         pco_ref value = pco_ref_new_ssa32(func);
+         replace_var(pdest, value);
+
+         /* An asynchronous result is only valid after its wait. */
          pco_instr *next_instr = pco_next_instr(instr);
-         if (next_instr && next_instr->op == PCO_OP_WDF)
-            b.cursor = pco_cursor_after_instr(next_instr);
-         else
-            b.cursor = pco_cursor_after_instr(instr);
+         pco_instr *after =
+            next_instr && next_instr->op == PCO_OP_WDF ? next_instr : instr;
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_after_instr(after));
 
+         emit_spill_addr(&b, ctx, offset, exec_cnd);
+         pco_mbyp(&b, ctx->spill_data, value, .exec_cnd = exec_cnd);
          pco_st32(&b,
                   ctx->spill_data,
                   pco_ref_drc(PCO_DRC_0),
                   pco_ref_imm8(1),
                   ctx->spill_addr_data,
                   pco_ref_null(),
+                  .exec_cnd = exec_cnd,
                   .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH);
-
          pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
-
          break;
       }
-
-      b.cursor = pco_cursor_before_instr(instr);
-      bool load_done = false;
-      pco_foreach_instr_src_ssa (pdest, instr) {
-         if (pdest->val != spill_index)
-            continue;
-
-         if (!load_done) {
-            pco_ref imm_off = pco_ref_imm32(spill_offset);
-            pco_movi32(&b, ctx->spill_data, imm_off);
-            pco_imadd64(&b,
-                        ctx->spill_addr_comps[0],
-                        ctx->spill_addr_comps[1],
-                        ctx->spill_data,
-                        pco_4,
-                        ctx->spill_inst_addr_comps[0],
-                        ctx->spill_inst_addr_comps[1],
-                        pco_ref_null());
-
-            pco_ld(&b,
-                   ctx->spill_data,
-                   pco_ref_drc(PCO_DRC_0),
-                   pco_ref_imm8(1),
-                   ctx->spill_addr,
-                   .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
-
-            pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
-
-            load_done = true;
-         }
-
-         *pdest = ctx->spill_data;
-      }
    }
-
-   pco_index(func->parent_shader, false);
 }
 
 static void
@@ -579,6 +595,53 @@ live_dwords_exceed_budget(pco_func *func,
 
    free(deltas);
    return impossible;
+}
+
+/* Spill the best candidates and return how many there were. Every attempt
+ * rebuilds the interference graph, so spill more values at once the more it
+ * takes. Reloads and stored values cannot get any shorter and are left alone.
+ */
+static unsigned
+spill_batch(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *graph, bool all)
+{
+   const unsigned num_ssas = func->next_ssa;
+   const unsigned num_vars = num_ssas + func->next_vreg;
+   const unsigned batch = all ? num_vars : 1 + ctx->spilled_temps / 4;
+   unsigned count = 0;
+
+   unsigned *uses = rzalloc_array_size(graph, sizeof(*uses), num_vars);
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_vreg_ssa (psrc, instr) {
+         if (pco_ref_get_chans(*psrc) > 1)
+            continue;
+
+         if (pco_ref_is_vreg(*psrc))
+            ++uses[num_ssas + psrc->val];
+         else if (psrc->val < ctx->num_spillable_ssas)
+            ++uses[psrc->val];
+      }
+   }
+
+   for (unsigned var = 0; var < num_vars; ++var)
+      ra_set_node_spill_cost(graph, var, (float)uses[var]);
+
+   while (count < batch) {
+      const unsigned node = ra_get_best_spill_node(graph);
+      if (node == ~0U)
+         break;
+
+      ra_set_node_spill_cost(graph, node, 0.0f);
+      spill(node < num_ssas ? pco_ref_ssa(node, 32, 1)
+                            : pco_ref_vreg(node - num_ssas),
+            func,
+            ctx);
+      ++count;
+   }
+
+   /* Keep the SSA numbering: it tells original values from reloads. */
+   if (count)
+      pco_index(func->parent_shader, true);
+   return count;
 }
 
 /**
@@ -887,9 +950,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
-   bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
+   const bool force_spill = PCO_DEBUG(RA_FORCE_SPILL) &&
+                            func->type == PCO_FUNC_TYPE_ENTRYPOINT &&
+                            !func->parent_shader->is_internal;
    const unsigned budget = ctx->allocable_temps + ctx->allocable_vtxins;
-   if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !force_spill &&
+   if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL &&
        max_class_width >= DIV_ROUND_UP(budget, 2) &&
        live_dwords_exceed_budget(func, live_ranges, overrides,
                                  num_ssas, num_vars, budget)) {
@@ -934,7 +999,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    bool allocated = ra_allocate(ra_graph);
-   if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
+   if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated) {
       ralloc_free(ra_regs);
       return false;
    }
@@ -969,33 +1034,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ctx->temp_alloc_offset = 5;
 
          setup_spill_base(func->parent_shader, ctx->spill_inst_addr_comps);
+         ctx->num_spillable_ssas = num_ssas;
          ctx->state = PCO_RA_CTX_STATE_SPILLING;
       }
 
-      unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
-      pco_foreach_instr_in_func (instr, func) {
-         pco_foreach_instr_src_ssa (psrc, instr) {
-            if (pco_ref_get_chans(*psrc) > 1)
-               continue;
-
-            ++uses[psrc->val];
-         }
+      if (spill_batch(func, ctx, ra_graph, force_spill)) {
+         ralloc_free(ra_regs);
+         return false;
       }
-
-      for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
-
-      unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      if (spill_index == ~0) {
+      if (!allocated) {
          func->parent_shader->ra_failed = true;
          ralloc_free(ra_regs);
          return false;
       }
-
-      spill(spill_index, func, ctx);
-
-      ralloc_free(ra_regs);
-      return false;
    }
 
    if (pco_should_print_shader(func->parent_shader) && PCO_DEBUG_PRINT(RA)) {
@@ -1283,7 +1334,7 @@ bool pco_ra(pco_shader *shader)
 
    unsigned max_temps = rogue_get_temps(shader->ctx->dev_info);
    unsigned opt_temps = rogue_get_optimal_temps(shader->ctx->dev_info);
-   bool alloc_max = PCO_DEBUG(RA_SKIP_OPT);
+   bool alloc_max = PCO_DEBUG(RA_FORCE_SPILL) || PCO_DEBUG(RA_SKIP_OPT);
 
    /* If any vertex input registers are already used, round up to the nearest
     * multiple of 4 as vertex input registers are allocated in blocks of 4.
