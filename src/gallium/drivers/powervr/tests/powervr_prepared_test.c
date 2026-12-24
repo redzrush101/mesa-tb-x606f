@@ -911,8 +911,15 @@ test_late_clear(struct powervr_context *ctx, struct powervr_batch *batch)
    ctx->base.bind_rasterizer_state(&ctx->base, &rast);
    ctx->base.set_scissor_states(&ctx->base, 0, 1, &a);
    ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
-   const unsigned start = batch->vdm.size;
+   const unsigned before_repeat = batch->vdm.size;
+   const unsigned before_uploads = uploads;
+   const uint64_t before_ppp = batch->prepared.ppp.addr;
    const unsigned rows = batch->scissor_rows.size;
+   ctx->base.set_scissor_states(&ctx->base, 0, 1, &a);
+   ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+   const unsigned start = batch->vdm.size;
+   CHECK(start > before_repeat && batch->scissor_rows.size == rows &&
+         uploads == before_uploads && batch->prepared.ppp.addr == before_ppp);
    const unsigned vertex_offset = align(cursor, 4);
 
    ctx->base.clear(&ctx->base, PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL,

@@ -223,7 +223,11 @@ powervr_set_scissor_states(struct pipe_context *pctx,
    /* Keep only the box: enabling is owned by the rasterizer state and the
     * cached box must survive a disable so a re-enable reuses it.
     */
-   if (start_slot == 0 && num_scissors) {
+   if (start_slot == 0 && num_scissors &&
+       (ctx->scissor.minx != scissors[0].minx ||
+        ctx->scissor.miny != scissors[0].miny ||
+        ctx->scissor.maxx != scissors[0].maxx ||
+        ctx->scissor.maxy != scissors[0].maxy)) {
       ctx->scissor = scissors[0];
       powervr_dirty_mark(ctx, POWERVR_DIRTY_PPP_MISC);
    }
