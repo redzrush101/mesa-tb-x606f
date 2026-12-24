@@ -1168,13 +1168,8 @@ powervr_generate_mipmap_cpu(struct pipe_context *pctx,
    return true;
 }
 
-/* Prefer the GPU downsample; the CPU box filter maps every level and stalls
- * on the GPU, which is far too slow for textures regenerated per frame.
- *
- * The GPU path is bounded to destinations that still cover a whole 16x16 tile:
- * the PBE end-of-tile store of a smaller surface can overrun the level
- * allocation, which faults when the level sits at a page boundary. The
- * remaining few levels are tiny and cheap on the CPU.
+/* Keep the whole chain on the GPU. Finishing even the smallest levels on the
+ * CPU would stall for every texture regenerated during a frame.
  */
 static bool
 powervr_generate_mipmap(struct pipe_context *pctx,
@@ -1189,26 +1184,10 @@ powervr_generate_mipmap(struct pipe_context *pctx,
        first_layer > last_layer || last_layer >= pres->array_size)
       return false;
 
-   unsigned gpu_last = base_level;
-
-   for (unsigned level = base_level + 1; level <= last_level; level++) {
-      if (u_minify(pres->width0, level) < 16 ||
-          u_minify(pres->height0, level) < 16)
-         break;
-
-      gpu_last = level;
-   }
-
-   if (gpu_last > base_level &&
-       !powervr_generate_mipmap_gpu(pctx, pres, format, base_level, gpu_last,
-                                   first_layer, last_layer))
-      gpu_last = base_level;
-
-   if (gpu_last >= last_level)
-      return true;
-
-   return powervr_generate_mipmap_cpu(pctx, pres, format, gpu_last, last_level,
-                                     first_layer, last_layer);
+   return powervr_generate_mipmap_gpu(pctx, pres, format, base_level, last_level,
+                                      first_layer, last_layer) ||
+          powervr_generate_mipmap_cpu(pctx, pres, format, base_level, last_level,
+                                      first_layer, last_layer);
 }
 
 /* ---------------------------------------------------------------------- */
