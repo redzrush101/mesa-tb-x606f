@@ -62,9 +62,8 @@ struct powervr_transfer {
 
    /* Linear staging buffer for twiddled layouts. */
    void *staging;
-   uint64_t staging_size;
-   /* Block origin of the mapped box, for staging uploads. */
-   unsigned bx, by, bz;
+   /* Block origin in the first staged slice. */
+   unsigned bx, by;
 };
 
 static inline struct powervr_transfer *
@@ -359,11 +358,8 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->ordered = !(usage & PIPE_MAP_UNSYNCHRONIZED);
 
    if (!is_buffer &&
-       !powervr_block_box_init(&res->layout, pres, level, box, &block)) {
-      pipe_resource_reference(&trans->base.resource, NULL);
-      FREE(trans);
-      return NULL;
-   }
+       !powervr_block_box_init(&res->layout, pres, level, box, &block))
+      goto fail_transfer;
 
    /* A private write-only staging map exposes only the CPU scratch buffer,
     * not the backing BO. Keep the mmap/OOM checks here, but order before the
@@ -387,22 +383,16 @@ powervr_transfer_create(struct pipe_context *pctx,
       const enum powervr_wait_reason reason = ctx->indirect_draw_readback
          ? POWERVR_WAIT_INDIRECT_DRAW
          : cpu_write ? POWERVR_WAIT_MAP_WRITE : POWERVR_WAIT_MAP_READ;
-      if (!powervr_context_sync_bo(ctx, res->bo, cpu_write, dontblock, reason)) {
-         pipe_resource_reference(&trans->base.resource, NULL);
-         FREE(trans);
-         return NULL;
-      }
+      if (!powervr_context_sync_bo(ctx, res->bo, cpu_write, dontblock, reason))
+         goto fail_transfer;
 
       ordered = true;
    }
 
    if (!powervr_cpu_begin(ctx, &trans->cpu, res->bo,
                           is_buffer || !res->layout.twiddled ? usage : 0,
-                          ordered)) {
-      pipe_resource_reference(&trans->base.resource, NULL);
-      FREE(trans);
-      return NULL;
-   }
+                          ordered))
+      goto fail_transfer;
 
    if (is_buffer) {
       trans->base.stride = 0;
@@ -416,31 +406,20 @@ powervr_transfer_create(struct pipe_context *pctx,
    const struct powervr_mip_level *mip = &layout->level[level];
    const uint64_t pitch = powervr_layout_pitch(layout, level);
 
-   trans->bx = block.bx;
-   trans->by = block.by;
-   trans->bz = block.bz;
-
    if (layout->twiddled) {
       const unsigned stride = block.bw * block_bytes;
       const unsigned layer_stride = stride * block.bh;
+      const uint64_t staging_size = (uint64_t)layer_stride * block.bd;
 
-      trans->staging_size = (uint64_t)layer_stride * block.bd;
-      trans->staging = malloc(MAX2(trans->staging_size, 1));
-      if (!trans->staging) {
-         powervr_cpu_fini(&trans->cpu);
-         pipe_resource_reference(&trans->base.resource, NULL);
-         FREE(trans);
-         return NULL;
-      }
+      trans->bx = block.bx;
+      trans->by = block.by;
+      trans->staging = malloc(MAX2(staging_size, 1));
+      if (!trans->staging)
+         goto fail_map;
 
       if (usage & PIPE_MAP_READ) {
-         if (!powervr_cpu_start(&trans->cpu, DMA_BUF_SYNC_READ, ordered)) {
-            free(trans->staging);
-            powervr_cpu_fini(&trans->cpu);
-            pipe_resource_reference(&trans->base.resource, NULL);
-            FREE(trans);
-            return NULL;
-         }
+         if (!powervr_cpu_start(&trans->cpu, DMA_BUF_SYNC_READ, ordered))
+            goto fail_map;
 
          powervr_layout_copy_out(layout,
                                  (uint8_t *)trans->cpu.map + res->cpu_offset,
@@ -456,13 +435,8 @@ powervr_transfer_create(struct pipe_context *pctx,
                                  stride,
                                  layer_stride);
 
-         if (!powervr_cpu_end(&trans->cpu)) {
-            free(trans->staging);
-            powervr_cpu_fini(&trans->cpu);
-            pipe_resource_reference(&trans->base.resource, NULL);
-            FREE(trans);
-            return NULL;
-         }
+         if (!powervr_cpu_end(&trans->cpu))
+            goto fail_map;
       }
 
       trans->base.stride = stride;
@@ -490,18 +464,22 @@ powervr_transfer_create(struct pipe_context *pctx,
           offset + mip->offset > UINT64_MAX - row_offset ||
           offset + mip->offset + row_offset > UINT64_MAX - layer_offset ||
           offset + mip->offset + row_offset + layer_offset >
-             UINT64_MAX - (uint64_t)block.bx * block_bytes) {
-         powervr_cpu_fini(&trans->cpu);
-         pipe_resource_reference(&trans->base.resource, NULL);
-         FREE(trans);
-         return NULL;
-      }
+             UINT64_MAX - (uint64_t)block.bx * block_bytes)
+         goto fail_map;
 
       trans->map_offset = offset + mip->offset + row_offset + layer_offset +
                           (uint64_t)block.bx * block_bytes;
    }
 
    return &trans->base;
+
+fail_map:
+   free(trans->staging);
+   powervr_cpu_fini(&trans->cpu);
+fail_transfer:
+   pipe_resource_reference(&trans->base.resource, NULL);
+   FREE(trans);
+   return NULL;
 }
 
 static void *
