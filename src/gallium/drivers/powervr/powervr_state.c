@@ -175,12 +175,14 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
                              const struct pipe_constant_buffer *buf)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   struct powervr_stage_state *stage = &ctx->stage[shader];
    struct pipe_constant_buffer *dst;
 
+   STATIC_ASSERT(PIPE_MAX_CONSTANT_BUFFERS <= 32);
    if (index >= PIPE_MAX_CONSTANT_BUFFERS)
       return;
 
-   dst = &ctx->stage[shader].const_bufs[index];
+   dst = &stage->const_bufs[index];
    if (!index && (shader == MESA_SHADER_VERTEX || shader == MESA_SHADER_FRAGMENT) &&
        powervr_cb0_key_changed(dst, buf))
       powervr_dirty_mark(ctx, POWERVR_DIRTY_KEY);
@@ -196,6 +198,10 @@ powervr_set_constant_buffer(struct pipe_context *pctx,
       dst->buffer_size = 0;
       dst->user_buffer = NULL;
    }
+
+   stage->user_cb_mask &= ~BITFIELD_BIT(index);
+   if (dst->user_buffer)
+      stage->user_cb_mask |= BITFIELD_BIT(index);
 }
 
 static void

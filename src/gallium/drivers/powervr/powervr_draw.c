@@ -1875,11 +1875,12 @@ powervr_record_draw(struct powervr_batch *batch,
 
    if (!powervr_select_products(batch, &p, cls, params,
                                 dirty | cls->volatile_descriptors) ||
-       !powervr_xfb_plan_draw(ctx, p.variant, params->xfb_generated, &plan))
+       (!cls->reuse &&
+        !powervr_xfb_plan_draw(ctx, p.variant, params->xfb_generated, &plan)))
       goto fail;
 
    struct powervr_variant *variant = p.variant;
-   const bool capture = plan.mask && plan.writable;
+   const bool capture = !cls->reuse && plan.mask && plan.writable;
    powervr_draw_scissor_rect(ctx, p.prim, &rect);
    const bool empty = rect.minx >= rect.maxx || rect.miny >= rect.maxy ||
       (ctx->rasterizer &&
@@ -1889,7 +1890,8 @@ powervr_record_draw(struct powervr_batch *batch,
    if (empty) {
       if (!capture && !ctx->vs->nir->info.writes_memory &&
           !variant->vs_data.common.uses.side_effects) {
-         powervr_xfb_commit_draw(ctx, &plan);
+         if (!cls->reuse)
+            powervr_xfb_commit_draw(ctx, &plan);
          return DRAW_SKIPPED;
       }
       /* Preserve VS execution and stream-out. IPF maxima are exclusive;
@@ -2008,7 +2010,8 @@ powervr_record_draw(struct powervr_batch *batch,
       batch->has_color_writes |= present != 0;
       powervr_batch_note_color(batch, variant->fs_rt_mask & present, 0);
    }
-   powervr_xfb_commit_draw(ctx, &plan);
+   if (!cls->reuse)
+      powervr_xfb_commit_draw(ctx, &plan);
    p.valid = cls->reuse ? PVR_DRAW_ALL : PVR_DRAW_VARIANT;
    batch->prepared = p;
    ctx->draw_dirty &= ~dirty;
@@ -2161,13 +2164,14 @@ powervr_classify(struct powervr_context *ctx, const struct pipe_draw_info *info,
    for (unsigned i = 0; i < ctx->num_vbufs; i++)
       cls.reuse &= !ctx->vbufs[i].is_user_buffer;
 
-   /* Every user CB, including address-mode CB0 and explicit UBOs, is
-    * a new snapshot even when the application made no intervening bind.
+   /* Every user CB is a fresh snapshot, including address-mode CB0 and
+    * explicit UBOs. Only reusable draws need the binding summary; internal
+    * blits temporarily override CB0 without touching that summary.
     */
-   for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++) {
-      if (ctx->stage[MESA_SHADER_VERTEX].const_bufs[i].user_buffer)
+   if (cls.reuse) {
+      if (ctx->stage[MESA_SHADER_VERTEX].user_cb_mask)
          cls.volatile_descriptors |= POWERVR_DIRTY_VS_DESC;
-      if (ctx->stage[MESA_SHADER_FRAGMENT].const_bufs[i].user_buffer)
+      if (ctx->stage[MESA_SHADER_FRAGMENT].user_cb_mask)
          cls.volatile_descriptors |= POWERVR_DIRTY_FS_DESC;
    }
    return cls;
@@ -2327,7 +2331,8 @@ powervr_draw_direct(struct pipe_context *pctx,
       params.prim = info->mode;
       params.base_instance = info->start_instance;
       params.base_vertex = info->index_size ? draw->index_bias : 0;
-      {
+      /* Reusable draws have neither stream-out targets nor XFB queries. */
+      if (!cls.reuse) {
          uint64_t generated = 0;
 
          if (powervr_xfb_primitive_count(info->mode, draw->count,

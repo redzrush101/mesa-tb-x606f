@@ -53,6 +53,7 @@ struct powervr_variant;
 
 struct powervr_stage_state {
    struct pipe_constant_buffer const_bufs[PIPE_MAX_CONSTANT_BUFFERS];
+   uint32_t user_cb_mask;
 
    struct pipe_shader_buffer shader_buffers[PIPE_MAX_SHADER_BUFFERS];
    unsigned shader_buffer_writable_mask;

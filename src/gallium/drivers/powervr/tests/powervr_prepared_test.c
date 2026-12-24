@@ -743,6 +743,13 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
       ctx->base.create_stream_output_target(&ctx->base, &res->base, 256, 64);
    CHECK(target);
    ctx->recording = NULL;
+   CHECK(!powervr_xfb_active(ctx) && powervr_xfb_query_begin(ctx));
+   ctx->recording = batch;
+   ctx->base.draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
+   ctx->recording = NULL;
+   union pipe_query_result generated;
+   CHECK(powervr_xfb_query_end(ctx, PIPE_QUERY_PRIMITIVES_GENERATED, &generated));
+   CHECK(generated.u64 == 2);
    ctx->base.set_stream_output_targets(&ctx->base, 1, &target, &offset, info.mode);
    powervr_query_init(&ctx->base);
    struct pipe_query *a = ctx->base.create_query(&ctx->base, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
@@ -1597,7 +1604,12 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    const struct pipe_constant_buffer cb = {
       .user_buffer = user, .buffer_size = sizeof(user),
    };
+   const unsigned last = PIPE_MAX_CONSTANT_BUFFERS - 1;
+   ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, last, &cb);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].user_cb_mask == BITFIELD_BIT(last));
    ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, 0, &cb);
+   ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, last, NULL);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].user_cb_mask == BITFIELD_BIT(0));
    powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
 
    const unsigned begin = cursor;
@@ -1624,6 +1636,7 @@ check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
    CHECK(now->kick_data != old.kick_data && now->coeff_data != old.coeff_data);
    ctx->base.bind_rasterizer_state(&ctx->base, NULL);
    ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, 0, NULL);
+   CHECK(!ctx->stage[MESA_SHADER_FRAGMENT].user_cb_mask);
    common->desc_sets[0] = old_set;
    common->shareds = old_shareds;
    shader.fs_data.fs.meta = old_meta;
