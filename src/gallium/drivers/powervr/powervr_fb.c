@@ -541,12 +541,12 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
    if (ctx->fb && powervr_framebuffer_matches(&ctx->fb->base, fb))
       return;
 
-   /* A batch is bound to one render target for its whole lifetime. */
+   /* A batch is bound to one render target for its whole lifetime. The flush
+    * also reaps completed batches, which returns their datasets.
+    */
    powervr_context_flush(ctx, NULL, 0);
 
    if (fb->nr_cbufs || fb->zsbuf.texture || fb->width || fb->height) {
-      /* Completed batches return their datasets. */
-      powervr_context_reap_completed(ctx);
       state = powervr_framebuffer_state_create(ctx, fb);
       if (!state)
          return;
