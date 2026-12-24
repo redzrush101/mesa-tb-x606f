@@ -44,7 +44,9 @@ struct vgem_signal { uint32_t fence, flags; };
 } } while (0)
 
 struct buffer {
-   struct drm_mode_create_dumb gem;
+   struct gbm_bo *bo;
+   uint32_t vgem_handle, pitch;
+   size_t size;
    int fd;
    uint8_t *map;
    GLuint tex;
@@ -63,19 +65,25 @@ static void
 fill(const struct buffer *bo, uint8_t r, uint8_t g, uint8_t b)
 {
    for (unsigned y = 0; y < SIDE; y++) {
-      uint8_t *row = bo->map + y * bo->gem.pitch;
+      uint8_t *row = bo->map + y * bo->pitch;
       for (unsigned x = 0; x < SIDE; x++)
          memcpy(row + 4 * x, (uint8_t[]){r, g, b, 255}, 4);
    }
 }
 
 static struct buffer
-make_buffer(int vgem, EGLDisplay dpy, unsigned unit)
+make_buffer(struct gbm_device *alloc, int vgem, EGLDisplay dpy, unsigned unit)
 {
-   struct buffer bo = { .gem = { .width = SIDE, .height = SIDE, .bpp = 32 } };
-   CHECK(drmIoctl(vgem, DRM_IOCTL_MODE_CREATE_DUMB, &bo.gem) == 0);
-   CHECK(drmPrimeHandleToFD(vgem, bo.gem.handle, DRM_CLOEXEC | DRM_RDWR, &bo.fd) == 0);
-   bo.map = mmap(NULL, bo.gem.size, PROT_READ | PROT_WRITE, MAP_SHARED, bo.fd, 0);
+   struct buffer bo = {
+      .bo = gbm_bo_create(alloc, SIDE, SIDE, GBM_FORMAT_ABGR8888,
+                          GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING),
+   };
+   CHECK(bo.bo);
+   bo.pitch = gbm_bo_get_stride(bo.bo);
+   bo.size = bo.pitch * SIDE;
+   bo.fd = gbm_bo_get_fd(bo.bo);
+   CHECK(bo.fd >= 0 && drmPrimeFDToHandle(vgem, bo.fd, &bo.vgem_handle) == 0);
+   bo.map = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, bo.fd, 0);
    CHECK(bo.map != MAP_FAILED);
    cpu_sync(&bo, DMA_BUF_SYNC_START);
    fill(&bo, 255, unit ? 255 : 0, unit ? 255 : 0);
@@ -84,7 +92,7 @@ make_buffer(int vgem, EGLDisplay dpy, unsigned unit)
    const EGLint attr[] = {
       EGL_WIDTH, SIDE, EGL_HEIGHT, SIDE, EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR8888,
       EGL_DMA_BUF_PLANE0_FD_EXT, bo.fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-      EGL_DMA_BUF_PLANE0_PITCH_EXT, bo.gem.pitch, EGL_NONE,
+      EGL_DMA_BUF_PLANE0_PITCH_EXT, bo.pitch, EGL_NONE,
    };
    PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
    PFNEGLDESTROYIMAGEKHRPROC destroy = (void *)eglGetProcAddress("eglDestroyImageKHR");
@@ -179,7 +187,7 @@ int
 main(int argc, char **argv)
 {
    if (argc != 4 || (strcmp(argv[3], "read") && strcmp(argv[3], "write"))) {
-      fprintf(stderr, "usage: %s PVR_RENDER_NODE VGEM_CARD_NODE read|write\n", argv[0]);
+      fprintf(stderr, "usage: %s PVR_RENDER_NODE VGEM_RENDER_NODE read|write\n", argv[0]);
       return 2;
    }
    bool write = !strcmp(argv[3], "write");
@@ -209,8 +217,13 @@ main(int argc, char **argv)
                       strstr(renderer, "GE8320")));
    printf("renderer: %s\n", renderer);
 
-   struct buffer src = make_buffer(vgem, dpy, 0);
-   struct buffer tracked = make_buffer(vgem, dpy, 1);
+   /* A separate open file keeps the driver's import independent of the owner. */
+   int alloc_fd = open(argv[1], O_RDWR | O_CLOEXEC);
+   CHECK(alloc_fd >= 0);
+   struct gbm_device *alloc = gbm_create_device(alloc_fd);
+   CHECK(alloc);
+   struct buffer src = make_buffer(alloc, vgem, dpy, 0);
+   struct buffer tracked = make_buffer(alloc, vgem, dpy, 1);
    GLuint fbo, out;
    glGenTextures(1, &out);
    glActiveTexture(GL_TEXTURE2);
@@ -236,7 +249,7 @@ main(int argc, char **argv)
        */
       cpu_sync(&src, DMA_BUF_SYNC_START);
    }
-   struct vgem_attach attach = { .handle = src.gem.handle, .flags = write ? 0 : VGEM_WRITE };
+   struct vgem_attach attach = { .handle = src.vgem_handle, .flags = write ? 0 : VGEM_WRITE };
    CHECK(drmIoctl(vgem, VGEM_ATTACH, &attach) == 0);
    CHECK(busy(src.fd, POLLOUT) && busy(src.fd, POLLIN) == !write);
    struct gate gate = { .vgem = vgem, .signal.fence = attach.out_fence,
@@ -274,10 +287,14 @@ main(int argc, char **argv)
    eglDestroyContext(dpy, ctx);
    eglTerminate(dpy);
    gbm_device_destroy(gbm);
-   munmap(src.map, src.gem.size);
-   munmap(tracked.map, tracked.gem.size);
+   munmap(src.map, src.size);
+   munmap(tracked.map, tracked.size);
    close(src.fd);
    close(tracked.fd);
+   gbm_bo_destroy(src.bo);
+   gbm_bo_destroy(tracked.bo);
+   gbm_device_destroy(alloc);
+   close(alloc_fd);
    close(vgem);
    close(pvr);
    return !ok;
