@@ -307,7 +307,6 @@ powervr_create_query(struct pipe_context *pctx, unsigned type, unsigned index)
    if (!q)
       return NULL;
 
-   q->ctx = ctx;
    q->type = type;
    util_dynarray_init(&q->generations, NULL);
    list_addtail(&q->link, &ctx->query.queries);

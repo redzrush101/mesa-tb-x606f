@@ -51,7 +51,6 @@ struct powervr_blit {
    /* Exact 2x2 box filter with texel fetch (mipmap generation). */
    void *fs_mipmap[PIPE_MAX_TEXTURE_TYPES];
 
-   void *blend;
    void *dsa;
    void *rasterizer;
    void *velems;
@@ -304,16 +303,6 @@ powervr_blit_state_init(struct powervr_blit *blit)
 {
    struct pipe_context *pctx = blit->pctx;
 
-   const struct pipe_blend_state blend = {
-      .rt = {
-         {
-            .colormask = 0xf,
-         },
-      },
-   };
-
-   blit->blend = pctx->create_blend_state(pctx, &blend);
-
    const struct pipe_depth_stencil_alpha_state dsa = { 0 };
 
    blit->dsa = pctx->create_depth_stencil_alpha_state(pctx, &dsa);
@@ -429,8 +418,6 @@ powervr_blit_destroy(struct pipe_context *pctx)
       }
    }
 
-   if (blit->blend)
-      pctx->delete_blend_state(pctx, blit->blend);
    if (blit->dsa)
       pctx->delete_depth_stencil_alpha_state(pctx, blit->dsa);
    if (blit->rasterizer)

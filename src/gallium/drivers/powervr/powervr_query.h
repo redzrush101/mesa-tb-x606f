@@ -48,7 +48,6 @@ struct powervr_query_generation {
 struct powervr_query {
    struct pipe_query base;
 
-   struct powervr_context *ctx;
    unsigned type;
 
    bool active;

@@ -45,8 +45,6 @@ struct powervr_screen;
 #define POWERVR_MAX_SHADER_IMAGES 8
 
 struct powervr_shader_state {
-   struct pipe_shader_state base;
-
    mesa_shader_stage stage;
    nir_shader *nir;
    uint64_t serial;

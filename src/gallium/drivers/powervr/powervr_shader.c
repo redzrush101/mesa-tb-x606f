@@ -111,7 +111,6 @@ powervr_create_shader_state(struct pipe_context *pctx,
    if (!shader)
       return NULL;
 
-   shader->base = *state;
    shader->stage = stage;
    shader->serial = p_atomic_inc_return(&powervr_shader_serial);
 
