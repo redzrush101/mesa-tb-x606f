@@ -59,8 +59,8 @@ powervr_context_destroy(struct pipe_context *pctx)
    powervr_query_fini(pctx);
    powervr_xfb_fini(pctx);
 
-   powervr_framebuffer_idle_fini(ctx);
    powervr_framebuffer_state_unref(ctx->fb);
+   powervr_dataset_trim_idle(ctx);
 
    powervr_vs_pds_cache_fini(&ctx->vs_pds_cache);
 
@@ -472,8 +472,8 @@ bool powervr_context_sync_bo(struct powervr_context *ctx,
 }
 
 /* Destroy submitted batches whose completion fence is already signalled. A
- * completed batch still pins its framebuffer state and HWRT dataset, so an
- * exact rebind would miss the idle list until it is reaped.
+ * completed batch still pins its framebuffer state and HWRT dataset, which
+ * only become reusable here.
  */
 void powervr_context_reap_completed(struct powervr_context *ctx)
 {
@@ -592,6 +592,7 @@ powervr_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    ctx->base.get_device_reset_status = powervr_context_get_device_reset_status;
 
    ctx->screen = screen;
+   list_inithead(&ctx->idle_datasets);
    list_inithead(&ctx->submitted);
 
    ctx->sample_mask = ~0u;

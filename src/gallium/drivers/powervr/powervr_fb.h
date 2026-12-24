@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "pipe/p_state.h"
+#include "util/list.h"
 
 #include "pvr_types.h"
 
@@ -20,10 +21,16 @@ struct pvr_drm_hwrt;
 struct powervr_context;
 struct powervr_screen;
 
-/* One hardware render target dataset. GE8320 datasets are GPU metadata, not
- * images, so geometry can only be repurposed when no batch is using it.
+/* Creating a dataset costs the CPU milliseconds, so keep idle ones. */
+#define POWERVR_MAX_IDLE_DATASETS 64
+
+/* One hardware render target dataset. It holds GPU metadata, not images, so
+ * any render target of the same size can use it when no batch does.
  */
 struct powervr_dataset {
+   struct list_head link; /* Idle list, most recently used first. */
+   uint32_t width, height, samples, layers;
+
    struct pvr_drm_fl *local_fl;
    struct pvr_drm_vma *local_fl_vma;
    struct pvr_drm_hwrt *hwrt;
@@ -64,17 +71,6 @@ struct powervr_attachment {
    bool twiddled;
 };
 
-/* Retired framebuffer states kept for exact rebinds (A/B/A and multipass
- * rotation). An entry is only reusable once no in-flight batch references it.
- */
-#define POWERVR_FB_IDLE_ENTRIES 4
-
-struct powervr_idle_fb {
-   struct powervr_framebuffer_state *fb;
-   uint64_t bytes;
-   uint64_t last_used;
-};
-
 /* Output register layout is immutable for the lifetime of the framebuffer.
  * Batch load/store masks select slots without changing their prefixes.
  */
@@ -87,6 +83,7 @@ struct powervr_color_slot {
 
 struct powervr_framebuffer_state {
    struct pipe_framebuffer_state base;
+   struct powervr_context *ctx;
    unsigned refcount;
 
    struct powervr_dataset *rt;
@@ -114,17 +111,7 @@ void powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i)
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
 
-/* Release idle framebuffer states that are not referenced elsewhere. */
-void powervr_framebuffer_trim_idle(struct powervr_context *ctx);
-
-/* Context-local idle list of complete framebuffer states, keyed by exact
- * immutable attachment identity. Insert takes over one reference.
- */
-void powervr_framebuffer_idle_insert(struct powervr_context *ctx,
-                                     struct powervr_framebuffer_state *fb);
-struct powervr_framebuffer_state *
-powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
-                                const struct pipe_framebuffer_state *fb);
-void powervr_framebuffer_idle_fini(struct powervr_context *ctx);
+/* Destroy the datasets that no framebuffer uses. */
+void powervr_dataset_trim_idle(struct powervr_context *ctx);
 
 #endif /* POWERVR_FB_H */

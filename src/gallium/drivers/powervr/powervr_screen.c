@@ -638,7 +638,7 @@ powervr_reap_trim_idle(struct powervr_context *ctx)
    powervr_pool_trim(&ctx->screen->general_pool);
    powervr_pool_trim(&ctx->screen->pds_pool);
    powervr_pool_trim(&ctx->screen->usc_pool);
-   powervr_framebuffer_trim_idle(ctx);
+   powervr_dataset_trim_idle(ctx);
 }
 
 bool

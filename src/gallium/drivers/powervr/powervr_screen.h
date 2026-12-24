@@ -28,11 +28,6 @@ struct pvr_drm_fl;
 struct pvr_drm_vma;
 struct renderonly;
 
-/* Retired render target datasets kept for reuse. Datasets are pure GPU
- * metadata (mlist/region headers/vheap), independent of the attachments they
- * will be pointed at, so a dataset of identical dimensions is interchangeable.
- */
-
 /* Canonical USC programs shared by batches: the background clear/load
  * programs and the end-of-tile (EOT) programs. Each family keeps its own key
  * space, but they share one clock, one LRU and one pin accounting, so the

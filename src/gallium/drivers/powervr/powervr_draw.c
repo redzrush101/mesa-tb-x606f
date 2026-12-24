@@ -2186,8 +2186,7 @@ powervr_replay_restore(struct powervr_context *ctx,
       powervr_context_flush(ctx, NULL, 0);
 
    if (ctx->fb != orig) {
-      if (ctx->fb)
-         powervr_framebuffer_idle_insert(ctx, ctx->fb);
+      powervr_framebuffer_state_unref(ctx->fb);
       ctx->fb = orig;
    } else {
       powervr_framebuffer_state_unref(orig);

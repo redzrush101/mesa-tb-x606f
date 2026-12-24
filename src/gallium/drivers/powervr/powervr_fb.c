@@ -254,6 +254,10 @@ powervr_dataset_create(struct powervr_context *ctx,
    if (ret)
       goto err;
 
+   rt->width = width;
+   rt->height = height;
+   rt->samples = samples;
+   rt->layers = layers;
    return rt;
 
 err:
@@ -283,9 +287,59 @@ powervr_dataset_destroy(struct powervr_dataset *rt)
    FREE(rt);
 }
 
-/* True if two framebuffer states describe the same render target binding. The
- * HWRT dataset and the attachment descriptors only depend on these fields, so
- * an equal state can keep its dataset and its recorded batch.
+/* Take an idle dataset or create one. */
+static struct powervr_dataset *
+powervr_dataset_get(struct powervr_context *ctx,
+                    uint32_t width,
+                    uint32_t height,
+                    uint32_t samples,
+                    uint32_t layers)
+{
+   bool recover_budget = false;
+
+   list_for_each_entry (struct powervr_dataset, rt, &ctx->idle_datasets, link) {
+      if (rt->width == width && rt->height == height &&
+          rt->samples == samples && rt->layers == layers) {
+         list_del(&rt->link);
+         ctx->num_idle_datasets--;
+         return rt;
+      }
+   }
+
+   struct powervr_dataset *rt =
+      powervr_dataset_create(ctx, width, height, samples, layers, &recover_budget);
+   if (!rt && !recover_budget) {
+      /* A real allocation failure gets one bounded recovery and one retry. A
+       * proactive recovery already spent this attempt's budget.
+       */
+      powervr_resident_recover(ctx, 0, true);
+      recover_budget = true;
+      rt = powervr_dataset_create(ctx, width, height, samples, layers,
+                                  &recover_budget);
+   }
+   return rt;
+}
+
+static void
+powervr_dataset_trim(struct powervr_context *ctx, unsigned max)
+{
+   while (ctx->num_idle_datasets > max) {
+      struct powervr_dataset *rt =
+         list_last_entry(&ctx->idle_datasets, struct powervr_dataset, link);
+
+      list_del(&rt->link);
+      ctx->num_idle_datasets--;
+      powervr_dataset_destroy(rt);
+   }
+}
+
+void powervr_dataset_trim_idle(struct powervr_context *ctx)
+{
+   powervr_dataset_trim(ctx, 0);
+}
+
+/* True if two framebuffer states describe the same render target binding, so
+ * that drawing can continue in the recorded batch.
  */
 static bool
 powervr_framebuffer_matches(const struct pipe_framebuffer_state *a,
@@ -313,135 +367,6 @@ powervr_framebuffer_matches(const struct pipe_framebuffer_state *a,
    return za->texture == zb->texture && za->format == zb->format &&
           za->level == zb->level && za->first_layer == zb->first_layer &&
           za->last_layer == zb->last_layer;
-}
-
-/* Cap on attachment bytes retained by the idle list. */
-#define POWERVR_FB_IDLE_MAX_BYTES (64ULL * 1024 * 1024)
-
-static uint64_t
-powervr_framebuffer_bytes(const struct powervr_framebuffer_state *state)
-{
-   uint64_t bytes = 0;
-
-   for (unsigned i = 0; i < state->nr_atts; i++) {
-      if (state->base.cbufs[i].texture)
-         bytes += powervr_resource(state->base.cbufs[i].texture)->size;
-   }
-
-   if (state->base.zsbuf.texture)
-      bytes += powervr_resource(state->base.zsbuf.texture)->size;
-
-   return bytes;
-}
-
-/* Least recently used non-empty idle entry, or ARRAY_SIZE when all are
- * empty.
- */
-static unsigned
-powervr_idle_fb_lru(struct powervr_context *ctx)
-{
-   unsigned lru = ARRAY_SIZE(ctx->idle_fb);
-   uint64_t oldest = UINT64_MAX;
-
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
-      if (ctx->idle_fb[i].fb && ctx->idle_fb[i].last_used < oldest) {
-         oldest = ctx->idle_fb[i].last_used;
-         lru = i;
-      }
-   }
-
-   return lru;
-}
-
-void
-powervr_framebuffer_idle_insert(struct powervr_context *ctx,
-                                struct powervr_framebuffer_state *state)
-{
-   const uint64_t bytes = powervr_framebuffer_bytes(state);
-   unsigned slot = ARRAY_SIZE(ctx->idle_fb);
-
-   if (bytes > POWERVR_FB_IDLE_MAX_BYTES) {
-      powervr_framebuffer_state_unref(state);
-      return;
-   }
-
-   /* Trim until the new entry fits both the byte cap and the slot count.
-    * Only idle entries are evicted; a busy entry just loses our reference
-    * and stays alive through its batches.
-    */
-   while (ctx->idle_fb_bytes + bytes > POWERVR_FB_IDLE_MAX_BYTES) {
-      unsigned lru = powervr_idle_fb_lru(ctx);
-
-      if (lru == ARRAY_SIZE(ctx->idle_fb))
-         break;
-
-      ctx->idle_fb_bytes -= ctx->idle_fb[lru].bytes;
-      powervr_framebuffer_state_unref(ctx->idle_fb[lru].fb);
-      memset(&ctx->idle_fb[lru], 0, sizeof(ctx->idle_fb[lru]));
-   }
-
-   /* An empty slot first, otherwise the least recently used entry. */
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
-      if (!ctx->idle_fb[i].fb) {
-         slot = i;
-         break;
-      }
-   }
-
-   if (slot == ARRAY_SIZE(ctx->idle_fb))
-      slot = powervr_idle_fb_lru(ctx);
-
-   if (ctx->idle_fb[slot].fb) {
-      ctx->idle_fb_bytes -= ctx->idle_fb[slot].bytes;
-      powervr_framebuffer_state_unref(ctx->idle_fb[slot].fb);
-   }
-
-   ctx->idle_fb[slot] = (struct powervr_idle_fb){
-      .fb = state,
-      .bytes = bytes,
-      .last_used = ++ctx->idle_fb_clock,
-   };
-   ctx->idle_fb_bytes += bytes;
-}
-
-struct powervr_framebuffer_state *
-powervr_framebuffer_idle_lookup(struct powervr_context *ctx,
-                                const struct pipe_framebuffer_state *fb)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
-      struct powervr_idle_fb *idle = &ctx->idle_fb[i];
-      struct powervr_framebuffer_state *hit;
-
-      if (!idle->fb || !powervr_framebuffer_matches(&idle->fb->base, fb))
-         continue;
-
-      /* Only an entry whose sole remaining reference is ours may be reused:
-       * a batch still running on the dataset may write its rotating slots.
-       */
-      if (idle->fb->refcount != 1)
-         continue;
-
-      hit = idle->fb;
-      ctx->idle_fb_bytes -= idle->bytes;
-      memset(idle, 0, sizeof(*idle));
-      return hit;
-   }
-
-   return NULL;
-}
-
-void
-powervr_framebuffer_idle_fini(struct powervr_context *ctx)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
-      if (!ctx->idle_fb[i].fb)
-         continue;
-
-      powervr_framebuffer_state_unref(ctx->idle_fb[i].fb);
-      memset(&ctx->idle_fb[i], 0, sizeof(ctx->idle_fb[i]));
-   }
-
-   ctx->idle_fb_bytes = 0;
 }
 
 static bool
@@ -529,13 +454,13 @@ powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb)
 {
    struct powervr_framebuffer_state *state;
-   bool recover_budget = false;
 
    state = CALLOC_STRUCT(powervr_framebuffer_state);
    if (!state)
       return NULL;
 
    state->refcount = 1;
+   state->ctx = ctx;
    util_copy_framebuffer_state(&state->base, fb);
 
    state->nr_atts = MIN2(fb->nr_cbufs, PIPE_MAX_COLOR_BUFS);
@@ -567,30 +492,10 @@ powervr_framebuffer_state_create(struct powervr_context *ctx,
       const unsigned layers =
          state->nr_present || state->has_zs ? 1 : MAX2(fb->layers, 1);
 
-      state->rt = powervr_dataset_create(ctx,
-                                         fb->width,
-                                         fb->height,
-                                         MAX2(fb->samples, 1),
-                                         layers,
-                                         &recover_budget);
-      if (!state->rt && !recover_budget) {
-         /* A real allocation failure gets one bounded recovery and one
-          * retry. A proactive recovery already spent this attempt's budget.
-          */
-         powervr_resident_recover(ctx, 0, true);
-         recover_budget = true;
-         state->rt = powervr_dataset_create(ctx,
-                                            fb->width,
-                                            fb->height,
-                                            MAX2(fb->samples, 1),
-                                            layers,
-                                            &recover_budget);
-      }
-      if (!state->rt) {
-         util_unreference_framebuffer_state(&state->base);
-         FREE(state);
-         return NULL;
-      }
+      state->rt = powervr_dataset_get(ctx, fb->width, fb->height,
+                                      MAX2(fb->samples, 1), layers);
+      if (!state->rt)
+         goto err_free;
    }
 
    return state;
@@ -599,34 +504,6 @@ err_free:
    util_unreference_framebuffer_state(&state->base);
    FREE(state);
    return NULL;
-}
-
-/* Drop idle framebuffer states whose only owner is the idle list. A state
- * still referenced by a batch or its dataset is busy and stays untouched.
- */
-void powervr_framebuffer_trim_idle(struct powervr_context *ctx)
-{
-   bool removed;
-
-   do {
-      removed = false;
-
-      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_fb); i++) {
-         struct powervr_idle_fb *idle = &ctx->idle_fb[i];
-         struct powervr_framebuffer_state *fb = idle->fb;
-
-         if (!fb)
-            continue;
-
-         if (fb->refcount != 1)
-            continue;
-
-         ctx->idle_fb_bytes -= idle->bytes;
-         memset(idle, 0, sizeof(*idle));
-         powervr_framebuffer_state_unref(fb);
-         removed = true;
-      }
-   } while (removed);
 }
 
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb)
@@ -639,8 +516,14 @@ void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb)
    if (!fb || --fb->refcount)
       return;
 
-   if (fb->rt)
-      powervr_dataset_destroy(fb->rt);
+   /* The last batch using the dataset has completed: any render target of the
+    * same size can take it over.
+    */
+   if (fb->rt) {
+      list_add(&fb->rt->link, &fb->ctx->idle_datasets);
+      fb->ctx->num_idle_datasets++;
+      powervr_dataset_trim(fb->ctx, POWERVR_MAX_IDLE_DATASETS);
+   }
    util_unreference_framebuffer_state(&fb->base);
    FREE(fb);
 }
@@ -662,24 +545,14 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
    powervr_context_flush(ctx, NULL, 0);
 
    if (fb->nr_cbufs || fb->zsbuf.texture || fb->width || fb->height) {
-      /* Exact rebinds (A/B/A, multipass rotation) reuse the complete retired
-       * state, including its dataset index, once no batch uses it. Reap
-       * completed submissions first: their references are what make the
-       * sole-owner check below miss.
-       */
+      /* Completed batches return their datasets. */
       powervr_context_reap_completed(ctx);
-      state = powervr_framebuffer_idle_lookup(ctx, fb);
-      if (!state)
-         state = powervr_framebuffer_state_create(ctx, fb);
+      state = powervr_framebuffer_state_create(ctx, fb);
       if (!state)
          return;
    }
 
-   if (ctx->fb) {
-      powervr_framebuffer_idle_insert(ctx, ctx->fb);
-      ctx->fb = NULL;
-   }
-
+   powervr_framebuffer_state_unref(ctx->fb);
    ctx->fb = state;
    /* Attachment formats are variant inputs; the batch itself was flushed
     * above, so every shadowed group needs a fresh draw.
