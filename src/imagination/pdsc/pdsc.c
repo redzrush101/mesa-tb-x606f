@@ -353,17 +353,35 @@ void pdsc_patch_program(pdsc_program *p,
                         uint32_t *const_buffer)
 {
    BITSET_DECLARE(patched, PDSC_MAX_CONSTS);
+   uint8_t patch_indices[PDSC_MAX_CONSTS];
+   const bool many = num_patches >= 8;
 
    BITSET_ZERO(patched);
 
+   /* Descriptor programs patch dozens of constants at a time. Invert the
+    * layout once instead of walking it for each relocation. Build backwards
+    * so the first matching constant still wins if a patch ID is repeated.
+    */
+   if (many) {
+      memset(patch_indices, PDSC_CONST_INDEX_NOT_FOUND, sizeof(patch_indices));
+      unsigned count = util_dynarray_num_elements(&p->const_patch_ids, uint8_t);
+      while (count) {
+         unsigned index = --count;
+         uint8_t id = pdsc_get_const_patch_id(p, index);
+         if (id != PDSC_CONST_PATCH_ID_NONE)
+            patch_indices[id] = index;
+      }
+   }
+
    for (unsigned u = 0; u < num_patches; ++u) {
       const pdsc_patch *patch = &patches[u];
-      assert(patch->patch_id != PDSC_CONST_PATCH_ID_NONE);
+      assert(patch->patch_id < PDSC_MAX_CONSTS);
 
-      uint8_t const_index = pdsc_get_const_index(p, patch->patch_id);
+      uint8_t const_index = many ? patch_indices[patch->patch_id]
+                                 : pdsc_get_const_index(p, patch->patch_id);
       assert(const_index != PDSC_CONST_INDEX_NOT_FOUND);
 
-      bool is_64bit = pdsc_const_patch_id_is_64bit(p, patch->patch_id);
+      bool is_64bit = pdsc_const_index_is_64bit(p, const_index);
 
       BITSET_SET(patched, const_index);
       if (is_64bit)

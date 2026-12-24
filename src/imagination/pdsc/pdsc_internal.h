@@ -606,11 +606,9 @@ static inline uint8_t pdsc_get_const_index(const pdsc_program *p,
    return PDSC_CONST_INDEX_NOT_FOUND;
 }
 
-static inline bool pdsc_const_patch_id_is_64bit(const pdsc_program *p,
-                                                uint8_t patch_id)
+static inline bool pdsc_const_index_is_64bit(const pdsc_program *p,
+                                             uint8_t index)
 {
-   uint8_t index = pdsc_get_const_index(p, patch_id);
-
    if (index & 1)
       return false;
 

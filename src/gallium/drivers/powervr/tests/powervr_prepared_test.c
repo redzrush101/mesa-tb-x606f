@@ -22,6 +22,7 @@
 #include "common/pvr_device_info.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "nir_xfb_info.h"
+#include "pdsc/pdsc_internal.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/pdsc_precomp_programs.h"
 #include "pdsc/programs/pdsc_compute.h"
@@ -1188,6 +1189,33 @@ patch_test_pds(enum powervr_pds_template_kind kind, pdsc_program *program,
 }
 
 static void
+check_pds_patch_lookup(void)
+{
+   pdsc_program *program = pdsc_program_create(NULL, 0, "patch-lookup");
+   const pdsc_patch patches[] = {
+      {42, UINT64_C(0xaabbccddee989898)}, {5, 65},
+      {127, UINT64_C(0xfacefeedba987654)}, {10, 123},
+      {0, 3}, {80, 321}, {6, 456}, {101, 789},
+      {42, UINT64_C(0xc0ffee12decafbad)},
+   };
+   uint32_t expected[PDSC_MAX_CONSTS], actual[PDSC_MAX_CONSTS];
+   memset(expected, 0xa5, sizeof(expected));
+   memcpy(actual, expected, sizeof(actual));
+   pdsc_alloc_const32(program, "unpatched", PDSC_TYPE_IMM, PDSC_CONST_PATCH_ID_NONE);
+   for (unsigned i = 0; i < ARRAY_SIZE(patches) - 1; i++) {
+      if (i % 2 == 0)
+         pdsc_alloc_const64(program, "wide", PDSC_TYPE_IMM, patches[i].patch_id);
+      else
+         pdsc_alloc_const32(program, "narrow", PDSC_TYPE_IMM, patches[i].patch_id);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(patches); i++)
+      pdsc_patch_program(program, 1, &patches[i], expected);
+   pdsc_patch_program(program, ARRAY_SIZE(patches), patches, actual);
+   CHECK(!memcmp(expected, actual, sizeof(actual)));
+   ralloc_free(program);
+}
+
+static void
 test_pds_template_images(struct powervr_screen *screen)
 {
    struct powervr_context ctx = { .screen = screen };
@@ -1557,6 +1585,7 @@ int main(void)
    test_sparse_full_clear(&screen);
    test_stage_banks(&screen);
    simple_mtx_init(&screen.program_lock, mtx_plain);
+   check_pds_patch_lookup();
    test_pds_template_images(&screen);
    uploads = 0;
    simple_mtx_init(&screen.writer_lock, mtx_plain);
