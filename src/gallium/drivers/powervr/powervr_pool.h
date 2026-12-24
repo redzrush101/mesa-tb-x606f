@@ -152,8 +152,11 @@ enum powervr_arena_heap {
 #define POWERVR_ARENA_PDS_SIZE (16 * 1024)
 #define POWERVR_ARENA_USC_SIZE (16 * 1024)
 
-/* Fixed chunks retained per heap between batches. */
-#define POWERVR_ARENA_IDLE_MAX 2
+/* Fixed chunks retained per heap between batches. A frame with many render
+ * passes retires one chunk per pass and heap at once, so this covers a frame
+ * of passes; it bounds the idle memory to 6 MiB.
+ */
+#define POWERVR_ARENA_IDLE_MAX 64
 
 struct powervr_arena_chunk {
    struct powervr_arena_chunk *next;
