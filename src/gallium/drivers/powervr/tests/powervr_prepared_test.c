@@ -1556,6 +1556,74 @@ test_shader_private(struct powervr_batch *batch)
    arena_base = 0;
 }
 
+static bool
+arena_contains_words(unsigned begin, unsigned end, const uint32_t *words,
+                     unsigned size)
+{
+   for (unsigned i = align(begin, 4); i + size <= end; i += 4) {
+      if (!memcmp(arena + i, words, size))
+         return true;
+   }
+   return false;
+}
+
+static void
+check_fs_static_reuse(struct powervr_context *ctx, struct powervr_batch *batch,
+                      const struct pipe_draw_info *info,
+                      const struct pipe_draw_start_count_bias *draw)
+{
+   pco_common_data *common = &shader.fs_data.common;
+   const pco_descriptor_set_data old_set = common->desc_sets[0];
+   const unsigned old_shareds = common->shareds;
+   const pco_range old_meta = shader.fs_data.fs.meta;
+   const bool old_inline = shader.key.fs_ubo_inline;
+   uint32_t user[] = { 0xabcdef01, 0x12345678, 0xabcdef23, 0x23456789 };
+   const uint32_t first = user[0];
+   pco_binding_data bindings[2] = { { .range.count = ARRAY_SIZE(user) } };
+   common->desc_sets[0] = (pco_descriptor_set_data){
+      .used = true, .range.count = ARRAY_SIZE(user),
+      .bindings = bindings, .binding_count = ARRAY_SIZE(bindings),
+   };
+   common->shareds = ARRAY_SIZE(user) + 1;
+   shader.key.fs_ubo_inline = true;
+   shader.fs_data.fs.meta.start = ARRAY_SIZE(user);
+   const struct pipe_constant_buffer cb = {
+      .user_buffer = user, .buffer_size = sizeof(user),
+   };
+   ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, 0, &cb);
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+
+   const unsigned begin = cursor;
+   ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
+   const unsigned first_end = cursor;
+   const struct powervr_fs_pds old = batch->prepared.fs;
+   CHECK(arena_contains_words(begin, first_end, user, sizeof(user)));
+
+   /* No intervening bind: snapshot the new payload while retaining the
+    * kick and coefficient program and the previous user bytes.
+    */
+   user[0] ^= 0x11111111;
+   ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
+   const struct powervr_fs_pds *now = &batch->prepared.fs;
+   CHECK(now->kick_data == old.kick_data && now->coeff_data == old.coeff_data);
+   CHECK(now->desc_data != old.desc_data && now->sizeinfo1 == old.sizeinfo1);
+   CHECK(arena_contains_words(first_end, cursor, user, sizeof(user)));
+   user[0] = first;
+   CHECK(arena_contains_words(begin, first_end, user, sizeof(user)));
+
+   struct powervr_rasterizer_state rast = { .base.flatshade_first = true };
+   ctx->base.bind_rasterizer_state(&ctx->base, &rast);
+   ctx->base.draw_vbo(&ctx->base, info, 0, NULL, draw, 1);
+   CHECK(now->kick_data != old.kick_data && now->coeff_data != old.coeff_data);
+   ctx->base.bind_rasterizer_state(&ctx->base, NULL);
+   ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_FRAGMENT, 0, NULL);
+   common->desc_sets[0] = old_set;
+   common->shareds = old_shareds;
+   shader.fs_data.fs.meta = old_meta;
+   shader.key.fs_ubo_inline = old_inline;
+   powervr_dirty_mark(ctx, POWERVR_DIRTY_ALL);
+}
+
 int main(void)
 {
    test_internal_draw_visibility();
@@ -1625,7 +1693,7 @@ int main(void)
    const unsigned packet = batch.vdm.size;
    const unsigned cold = uploads;
    const struct powervr_prepared_draw *p = &batch.prepared;
-   CHECK(packet && p->valid == BITFIELD_MASK(6) && cold >= 5);
+   CHECK(packet && p->valid == PVR_DRAW_ALL && cold >= 5);
    batch.rt_discard_mask = 1;
    batch.discard_zs = true;
    ctx.base.draw_vbo(&ctx.base, &info, 0, NULL, draws, 100);
@@ -1710,6 +1778,7 @@ int main(void)
    shader.vs_data.common.vtxins = 4;
    powervr_dirty_mark(&ctx, POWERVR_DIRTY_ALL);
 
+   check_fs_static_reuse(&ctx, &batch, &info, draws);
    test_stencil_facing(&ctx, &batch);
    test_point_line_scissor(&ctx, &batch);
    test_late_clear(&ctx, &batch);

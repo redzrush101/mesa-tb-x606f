@@ -73,7 +73,7 @@ struct powervr_vs_pds_out {
 
 struct powervr_fs_pds {
    uint32_t kick_data, coeff_data, desc_code, desc_data;
-   uint32_t sizeinfo1, sizeinfo2;
+   uint32_t coeff_size, sizeinfo1, sizeinfo2;
 };
 
 enum powervr_product {
@@ -83,6 +83,8 @@ enum powervr_product {
    PVR_DRAW_VS_DESC = BITFIELD_BIT(3),
    PVR_DRAW_FS_PDS = BITFIELD_BIT(4),
    PVR_DRAW_PPP = BITFIELD_BIT(5),
+   PVR_DRAW_FS_STATIC_PDS = BITFIELD_BIT(6),
+   PVR_DRAW_ALL = BITFIELD_MASK(7),
 };
 
 /* A borrow from variants and immutable uploads owned by this batch only. */

@@ -1063,19 +1063,14 @@ powervr_fs_meta(struct powervr_context *ctx,
 }
 
 static bool
-powervr_emit_fs_pds(struct powervr_batch *batch,
-                    struct powervr_variant *variant,
-                    uint32_t fs_meta,
-                    uint32_t ff_op,
-                    uint32_t flat_shademodel,
-                    bool depth_bias,
-                    struct powervr_fs_pds *out)
+powervr_emit_fs_static_pds(struct powervr_batch *batch,
+                           const struct powervr_variant *variant,
+                           uint32_t flat_shademodel, bool depth_bias,
+                           struct powervr_fs_pds *out)
 {
-   struct powervr_context *ctx = batch->ctx;
-   struct powervr_screen *screen = ctx->screen;
-   pco_data *fs_data = &variant->fs_data;
-   struct powervr_pds_upload kick, coeff, descriptor;
-   unsigned desc_temps;
+   struct powervr_screen *screen = batch->ctx->screen;
+   const pco_data *fs_data = &variant->fs_data;
+   struct powervr_pds_upload kick, coeff;
 
    /* FS kick: data at 0, code at +32. */
    {
@@ -1177,6 +1172,24 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       pdsc_patch_coeff_loading(p, coeff.map, num_iterations, doutis);
    }
 
+   out->kick_data = kick.data_offset;
+   out->coeff_data = coeff.data_offset;
+   out->coeff_size = coeff.data_size;
+   return true;
+}
+
+static bool
+powervr_emit_fs_descriptors(struct powervr_batch *batch,
+                            const struct powervr_variant *variant,
+                            uint32_t fs_meta, uint32_t ff_op,
+                            struct powervr_fs_pds *out)
+{
+   struct powervr_context *ctx = batch->ctx;
+   struct powervr_screen *screen = ctx->screen;
+   const pco_data *fs_data = &variant->fs_data;
+   struct powervr_pds_upload descriptor;
+   unsigned desc_temps;
+
    /* Descriptor program: meta + UBO. */
    {
       pdsc_program *p;
@@ -1245,8 +1258,6 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       desc_temps = pdsc_program_temps_used(p);
    }
 
-   out->kick_data = kick.data_offset;
-   out->coeff_data = coeff.data_offset;
    out->desc_code = descriptor.code_offset;
    out->desc_data = descriptor.data_offset;
 
@@ -1263,7 +1274,7 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
          ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_UNIFORMSIZE_UNIT_SIZE);
       info1.pds_texturestatesize = 0;
       info1.pds_varyingsize = DIV_ROUND_UP(
-         coeff.data_size,
+         out->coeff_size,
          ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_VARYINGSIZE_UNIT_SIZE);
       info1.usc_varyingsize = DIV_ROUND_UP(
          fs_data->common.coeffs,
@@ -1831,8 +1842,12 @@ powervr_select_products(struct powervr_batch *batch,
       p->valid &= ~PVR_DRAW_VS_IMAGE;
    if (dirty & POWERVR_DIRTY_VS_DESC)
       p->valid &= ~PVR_DRAW_VS_DESC;
-   if ((dirty & (POWERVR_DIRTY_FS_DESC | POWERVR_DIRTY_FS_DYNAMIC)) ||
-       p->prim != params->prim)
+   /* Rasterizer changes (including shading and depth bias) set FS_DYNAMIC.
+    * CB, sampler, image and SSBO changes do not affect the kick/coefficients.
+    */
+   if ((dirty & POWERVR_DIRTY_FS_DYNAMIC) || p->prim != params->prim)
+      p->valid &= ~(PVR_DRAW_FS_STATIC_PDS | PVR_DRAW_FS_PDS | PVR_DRAW_PPP);
+   if (dirty & POWERVR_DIRTY_FS_DESC)
       p->valid &= ~(PVR_DRAW_FS_PDS | PVR_DRAW_PPP);
    if ((dirty & POWERVR_DIRTY_PPP_MISC) || p->clip_halfz != cls->clip_halfz)
       p->valid &= ~PVR_DRAW_PPP;
@@ -1897,11 +1912,16 @@ powervr_record_draw(struct powervr_batch *batch,
    struct powervr_depth_bias bias;
    const bool biased = !(p.valid & PVR_DRAW_PPP) &&
                        powervr_get_depth_bias(batch, objtype, &bias);
+   if (!(p.valid & PVR_DRAW_FS_STATIC_PDS) &&
+       !powervr_emit_fs_static_pds(batch, variant,
+                                   powervr_flat_shademodel(ctx, p.prim),
+                                   biased, &p.fs))
+      goto fail;
    if (!(p.valid & PVR_DRAW_FS_PDS)) {
       unsigned meta = powervr_fs_meta(ctx, &variant->fs_data,
                                       MAX2(batch->fb->base.samples, 1));
-      if (!powervr_emit_fs_pds(batch, variant, meta, powervr_ff_op(ctx, p.prim),
-                               powervr_flat_shademodel(ctx, p.prim), biased, &p.fs))
+      if (!powervr_emit_fs_descriptors(batch, variant, meta,
+                                       powervr_ff_op(ctx, p.prim), &p.fs))
          goto fail;
    }
 
@@ -1989,7 +2009,7 @@ powervr_record_draw(struct powervr_batch *batch,
       powervr_batch_note_color(batch, variant->fs_rt_mask & present, 0);
    }
    powervr_xfb_commit_draw(ctx, &plan);
-   p.valid = cls->reuse ? BITFIELD_MASK(6) : PVR_DRAW_VARIANT;
+   p.valid = cls->reuse ? PVR_DRAW_ALL : PVR_DRAW_VARIANT;
    batch->prepared = p;
    ctx->draw_dirty &= ~dirty;
    return DRAW_COMMITTED;
@@ -2514,13 +2534,11 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    fs_meta = powervr_fs_meta(ctx, &clear_variant.fs_data,
                              MAX2(fb->base.samples, 1));
 
-   if (!powervr_emit_fs_pds(batch,
-                            &clear_variant,
-                            fs_meta,
-                            PCO_FRONT_FACE_OP_TRUE,
-                            PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2,
-                            false,
-                            &fs)) {
+   if (!powervr_emit_fs_static_pds(batch, &clear_variant,
+                                   PDSC_DOUTI_SHADEMODEL_FLAT_VERTEX2, false,
+                                   &fs) ||
+       !powervr_emit_fs_descriptors(batch, &clear_variant, fs_meta,
+                                     PCO_FRONT_FACE_OP_TRUE, &fs)) {
       ralloc_free(clear_usc.shader);
       return false;
    }
