@@ -57,7 +57,7 @@ static struct pvr_device_info dev;
 static struct powervr_variant shader;
 static unsigned probes, uploads, cursor, fail_at, bo_refs;
 static uint64_t arena_base;
-static alignas(64) uint8_t arena[65536];
+static alignas(64) uint8_t arena[131072];
 static int mock_fd, wait_ret, wait_once_ret;
 static unsigned handles, live_handles, waits;
 static uint64_t waited_point, waited_deadline;
@@ -1495,11 +1495,33 @@ test_shader_private(struct powervr_batch *batch)
       end = desc + sizeof(words);
    }
 
+   /* Another draw shares the storage if it fits, but not across stages. */
+   struct pdsc_descriptor_arguments next = { 0 };
+   unsigned next_count = 0;
+   data.common.scratch = 4;
+   CHECK(powervr_emit_stage_banks(batch, &data, MESA_SHADER_VERTEX, false,
+                                  &next, &next_count));
+   CHECK(next_count == 2 && uploads == saved_uploads + 4);
+   for (unsigned i = 0; i < next_count; i++)
+      CHECK(next.buffer[i].addr == args.buffer[i].addr);
+   data.common.spilled_temps = 2;
+   next_count = 0;
+   CHECK(powervr_emit_stage_banks(batch, &data, MESA_SHADER_VERTEX, false,
+                                  &next, &next_count));
+   CHECK(uploads == saved_uploads + 6);
+   CHECK(next.buffer[0].addr == args.buffer[0].addr);
+   CHECK(next.buffer[1].addr != args.buffer[1].addr);
+   next_count = 0;
+   CHECK(powervr_emit_stage_banks(batch, &data, MESA_SHADER_FRAGMENT, false,
+                                  &next, &next_count));
+   CHECK(uploads == saved_uploads + 10);
+
    /* A backing allocation without its DMA source must not publish a span. */
+   memset(batch->private_memory, 0, sizeof(batch->private_memory));
    fail_at = uploads + 2;
    CHECK(!powervr_emit_stage_banks(batch, &data, MESA_SHADER_VERTEX, false,
                                   &args, &count));
-   CHECK(count == 2);
+   CHECK(count == 2 && !batch->private_memory[MESA_SHADER_VERTEX][0].stride);
    fail_at = 0;
    cursor = saved_cursor;
    uploads = saved_uploads;

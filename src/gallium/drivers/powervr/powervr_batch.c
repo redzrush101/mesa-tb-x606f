@@ -184,6 +184,7 @@ powervr_batch_refs_init(struct powervr_batch *batch)
    batch->bo_set = (struct powervr_batch_ref_set){ 0 };
    batch->bo_set_incomplete = false;
    batch->arena = (struct powervr_batch_arena){ 0 };
+   memset(batch->private_memory, 0, sizeof(batch->private_memory));
 
    util_dynarray_init(&batch->resources, NULL);
    util_dynarray_init(&batch->bos, NULL);

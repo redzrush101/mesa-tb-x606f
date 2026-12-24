@@ -485,6 +485,7 @@ powervr_emit_image_bank(struct powervr_batch *batch,
 /* Publish the per-instance scratch and spill storage of one stage. */
 static bool
 powervr_emit_shader_private(struct powervr_batch *batch, const pco_common_data *common,
+                            mesa_shader_stage stage,
                             struct pdsc_descriptor_arguments *args, unsigned *buffer)
 {
    if (!common->scratch_info.count && !common->spill_info.count)
@@ -503,11 +504,21 @@ powervr_emit_shader_private(struct powervr_batch *batch, const pco_common_data *
       if (!ranges[i].count || !stride[i])
          continue;
 
-      struct powervr_pool_alloc backing, descriptor;
       if (ranges[i].count != 3 || !instances ||
           stride[i] > UINT32_MAX || stride[i] > SIZE_MAX / instances ||
           *buffer >= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS)
          return false;
+
+      /* Blocks belong to running instances, not to draws. */
+      struct powervr_private_memory *mem = &batch->private_memory[stage][i];
+      if (mem->stride >= stride[i]) {
+         if (!powervr_emit_desc_buffer(args, buffer, ranges[i].start,
+                                       ranges[i].count, mem->descriptor.addr))
+            return false;
+         continue;
+      }
+
+      struct powervr_pool_alloc backing, descriptor;
 
       /* One block for each value of LOCAL_ADDR_INST_NUM, as in Vulkan.
        * The batch arena owns both the backing and the DMA source until
@@ -527,6 +538,11 @@ powervr_emit_shader_private(struct powervr_batch *batch, const pco_common_data *
       if (!powervr_emit_desc_buffer(args, buffer, ranges[i].start,
                                     ranges[i].count, descriptor.dev_addr.addr))
          return false;
+
+      *mem = (struct powervr_private_memory){
+         .descriptor = descriptor.dev_addr,
+         .stride = stride[i],
+      };
    }
    return true;
 }
@@ -549,7 +565,7 @@ powervr_emit_stage_banks(struct powervr_batch *batch, const pco_data *data,
           (compute || powervr_emit_ssbo_bank(batch, &common->desc_sets[1], st,
                                              args, buffer)) &&
           powervr_emit_image_bank(batch, common, st, args, buffer) &&
-          powervr_emit_shader_private(batch, common, args, buffer);
+          powervr_emit_shader_private(batch, common, stage, args, buffer);
 }
 
 bool

@@ -11,6 +11,7 @@
 
 #include "pipe/p_state.h"
 
+#include "compiler/shader_enums.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
 
@@ -108,6 +109,14 @@ powervr_reserve(struct util_dynarray *array, unsigned bytes)
           util_dynarray_ensure_cap(array, array->size + bytes);
 }
 
+/* Scratch or spill storage, reusable by every draw of a stage that needs no
+ * more than stride bytes per instance.
+ */
+struct powervr_private_memory {
+   pvr_dev_addr_t descriptor;
+   uint32_t stride;
+};
+
 struct powervr_batch {
    struct powervr_prepared_draw prepared;
    struct powervr_context *ctx;
@@ -177,6 +186,7 @@ struct powervr_batch {
    struct util_dynarray depth_bias_rows;
 
    uint32_t max_shared_regs;
+   struct powervr_private_memory private_memory[MESA_SHADER_STAGES][2];
 
    /* USC cache slots referenced by this batch, pinned until the batch
     * completes. One bit per slot of the shared cache.
