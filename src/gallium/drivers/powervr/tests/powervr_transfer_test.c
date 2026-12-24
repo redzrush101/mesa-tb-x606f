@@ -12,11 +12,15 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 
 #include "winsys/pvr_drm_private.h"
 
 static bool shared, deny_map, deny_order, deny_staging, failed;
 static unsigned count_order, count_maps, count_unmaps, count_dma;
+static unsigned count_exports;
+static uint64_t sync_flags[8];
+static int deny_sync, last_export_fd;
 static bool last_write, last_dontblock;
 static enum powervr_wait_reason last_reason;
 static uint8_t backing[4096];
@@ -69,7 +73,8 @@ int pvr_drm_bo_unmap(struct pvr_drm_bo *bo, bool reserve)
 bool pvr_drm_bo_is_shared(const struct pvr_drm_bo *bo) { return shared; }
 int pvr_drm_bo_export(struct pvr_drm_bo *bo, int *out)
 {
-   *out = open("/dev/null", O_RDWR);
+   count_exports++;
+   *out = last_export_fd = open("/dev/null", O_RDWR);
    return *out < 0 ? -errno : 0;
 }
 void powervr_wait_record(struct powervr_sync_file *file,
@@ -83,21 +88,93 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 {
    assert(count_order > 0);
    assert(request == DMA_BUF_IOCTL_SYNC);
-   count_dma++;
+   va_list args;
+   va_start(args, request);
+   const struct dma_buf_sync *sync = va_arg(args, void *);
+   va_end(args);
+   assert(count_dma < ARRAY_SIZE(sync_flags));
+   sync_flags[count_dma++] = sync->flags;
+   if (deny_sync) {
+      errno = deny_sync;
+      return -1;
+   }
    return 0;
 }
 
 static void reset(void)
 {
-   count_order = count_maps = count_unmaps = count_dma = 0;
+   count_order = count_maps = count_unmaps = count_dma = count_exports = 0;
+   deny_sync = 0;
    shared = deny_map = deny_order = deny_staging = failed = false;
    last_write = last_dontblock = false;
    last_reason = 0;
    memset(backing, 0x11, sizeof(backing));
 }
 
+static void
+check_buffer_map_cache(void)
+{
+   struct powervr_screen screen = {0};
+   struct powervr_context ctx = {.screen = &screen};
+   struct powervr_resource res = {.bo = &mock_bo, .size = sizeof(backing)};
+   res.base.target = PIPE_BUFFER;
+   res.base.width0 = sizeof(backing);
+   pipe_reference_init(&res.base.reference, 1);
+   const struct pipe_box box = { .x = 16, .width = 16, .height = 1, .depth = 1 };
+   const struct pipe_box flush = { .width = 4, .height = 1, .depth = 1 };
+   struct pipe_transfer *transfer;
+
+   reset();
+   assert(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+                              &transfer) == backing + box.x);
+   const int idle_fd = last_export_fd;
+   powervr_transfer_unmap(&ctx.base, transfer);
+   assert(count_order == 1 && count_maps == 1 && count_exports == 1 &&
+          count_dma == 2 && !count_unmaps);
+
+   /* A cached pointer cannot bypass a conflicting draw, including a
+    * nonblocking request. A successful remap must enter a fresh epoch.
+    */
+   deny_order = true;
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0,
+                               PIPE_MAP_WRITE | PIPE_MAP_DONTBLOCK, &box,
+                               &transfer));
+   assert(!transfer && count_order == 2 && last_dontblock && count_dma == 2);
+   deny_order = false;
+   assert(powervr_buffer_map(&ctx.base, &res.base, 0,
+                              PIPE_MAP_WRITE | PIPE_MAP_FLUSH_EXPLICIT, &box,
+                              &transfer) == backing + box.x);
+   powervr_transfer_flush_region(&ctx.base, transfer, &flush);
+   powervr_transfer_unmap(&ctx.base, transfer);
+   assert(count_order == 3 && count_maps == 1 && count_exports == 1 &&
+          count_dma == 6 && !count_unmaps);
+   for (unsigned i = 0; i < count_dma; i++)
+      assert(sync_flags[i] == (DMA_BUF_SYNC_WRITE |
+                               (i % 2 ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START)));
+
+   /* Late sharing keeps using the external BO path and its sync ioctls. */
+   shared = true;
+   assert(powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+                              &transfer));
+   powervr_transfer_unmap(&ctx.base, transfer);
+   assert(count_order == 4 && count_maps == 2 && count_exports == 2 &&
+          count_dma == 8 && count_unmaps == 1);
+   powervr_transfer_cache_fini(&ctx);
+   assert(count_unmaps == 2 && fcntl(idle_fd, F_GETFD) == -1 && errno == EBADF);
+
+   reset();
+   deny_sync = EIO;
+   assert(!powervr_buffer_map(&ctx.base, &res.base, 0, PIPE_MAP_WRITE, &box,
+                               &transfer));
+   assert(!transfer && count_dma == 1 && count_unmaps == 1 &&
+          fcntl(last_export_fd, F_GETFD) == -1 && errno == EBADF);
+   powervr_transfer_cache_fini(&ctx);
+   assert(count_unmaps == 1);
+}
+
 int main(void)
 {
+   check_buffer_map_cache();
    struct powervr_screen screen = {0};
    struct powervr_context ctx = {.screen = &screen};
    struct powervr_resource res = {.bo = &mock_bo};

@@ -42,6 +42,7 @@ struct powervr_cpu_access {
    int fd;
    uint64_t flags;
    bool started;
+   bool cacheable;
 };
 
 struct powervr_transfer {
@@ -187,31 +188,6 @@ powervr_cpu_end(struct powervr_cpu_access *cpu)
    return ok;
 }
 
-static bool
-powervr_cpu_begin(struct powervr_context *ctx, struct powervr_cpu_access *cpu,
-                  struct pvr_drm_bo *bo, unsigned usage, bool ordered)
-{
-   *cpu = (struct powervr_cpu_access){
-      .stats = ctx->screen->wait_stats ? ctx->screen->sync_file : NULL,
-      .bo = bo,
-      .fd = -1,
-   };
-
-   if (!bo || powervr_context_reset_status(ctx) != PIPE_NO_RESET)
-      return false;
-
-   if (pvr_drm_bo_map(bo, NULL, &cpu->map))
-      return false;
-
-   if (!powervr_cpu_start(cpu, powervr_transfer_sync_flags(usage), ordered)) {
-      pvr_drm_bo_unmap(bo, false);
-      cpu->map = NULL;
-      return false;
-   }
-
-   return true;
-}
-
 static void
 powervr_cpu_fini(struct powervr_cpu_access *cpu)
 {
@@ -226,6 +202,88 @@ powervr_cpu_fini(struct powervr_cpu_access *cpu)
    *cpu = (struct powervr_cpu_access){
       .fd = -1,
    };
+}
+
+static void
+powervr_evict_idle_map(struct powervr_idle_map *idle)
+{
+   if (!idle->bo)
+      return;
+
+   close(idle->fd);
+   pvr_drm_bo_unmap(idle->bo, false);
+   idle->bo = NULL;
+}
+
+void
+powervr_transfer_cache_fini(struct powervr_context *ctx)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++)
+      powervr_evict_idle_map(&ctx->idle_maps[i]);
+}
+
+static void
+powervr_cpu_cache_idle(struct powervr_context *ctx,
+                        struct powervr_cpu_access *cpu)
+{
+   if (!cpu->cacheable || cpu->fd < 0 || pvr_drm_bo_is_shared(cpu->bo))
+      return;
+
+   struct powervr_idle_map *idle = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+      if (ctx->idle_maps[i].bo == cpu->bo)
+         return;
+      if (!ctx->idle_maps[i].bo && !idle)
+         idle = &ctx->idle_maps[i];
+   }
+   if (!idle) {
+      idle = &ctx->idle_maps[ctx->idle_map_next];
+      ctx->idle_map_next = (ctx->idle_map_next + 1) % ARRAY_SIZE(ctx->idle_maps);
+      powervr_evict_idle_map(idle);
+   }
+
+   assert(!cpu->started);
+   *idle = (struct powervr_idle_map){ cpu->bo, cpu->map, cpu->fd };
+   cpu->map = NULL;
+   cpu->fd = -1;
+}
+
+static bool
+powervr_cpu_begin(struct powervr_context *ctx, struct powervr_cpu_access *cpu,
+                  struct pvr_drm_bo *bo, unsigned usage, bool ordered,
+                  bool cacheable)
+{
+   *cpu = (struct powervr_cpu_access){
+      .stats = ctx->screen->wait_stats ? ctx->screen->sync_file : NULL,
+      .bo = bo,
+      .fd = -1,
+      .cacheable = cacheable,
+   };
+
+   if (!bo || powervr_context_reset_status(ctx) != PIPE_NO_RESET)
+      return false;
+
+   if (cacheable) {
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->idle_maps); i++) {
+         struct powervr_idle_map *idle = &ctx->idle_maps[i];
+         if (idle->bo == bo) {
+            cpu->map = idle->map;
+            cpu->fd = idle->fd;
+            idle->bo = NULL;
+            break;
+         }
+      }
+   }
+
+   if (!cpu->map && pvr_drm_bo_map(bo, NULL, &cpu->map))
+      return false;
+
+   if (!powervr_cpu_start(cpu, powervr_transfer_sync_flags(usage), ordered)) {
+      powervr_cpu_fini(cpu);
+      return false;
+   }
+
+   return true;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -389,9 +447,20 @@ powervr_transfer_create(struct pipe_context *pctx,
       ordered = true;
    }
 
+   /* Keep at most four idle native buffer maps of 1 MiB or less. Special
+    * transfers use no context-local cache (THREAD_SAFE can be concurrent).
+    * Neither the wait above nor the sync epoch below is cached.
+    */
+   const unsigned cache_flags = staged_write_flags | PIPE_MAP_DIRECTLY |
+      PIPE_MAP_UNSYNCHRONIZED;
+   const bool cacheable = is_buffer && (usage & PIPE_MAP_WRITE) &&
+      !(usage & (~cache_flags | PIPE_MAP_ONCE)) && res->size <= 1024 * 1024 &&
+      !(pres->flags & special_storage) && !(pres->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT)) &&
+      res->bo && !pvr_drm_bo_is_shared(res->bo);
+   trans->sync_flags = powervr_transfer_sync_flags(usage);
    if (!powervr_cpu_begin(ctx, &trans->cpu, res->bo,
                           is_buffer || !res->layout.twiddled ? usage : 0,
-                          ordered))
+                          ordered, cacheable))
       goto fail_transfer;
 
    if (is_buffer) {
@@ -450,7 +519,6 @@ powervr_transfer_create(struct pipe_context *pctx,
    trans->base.layer_stride =
       pres->target == PIPE_TEXTURE_3D ? pitch * mip->height
                                      : layout->layer_stride;
-   trans->sync_flags = powervr_transfer_sync_flags(usage);
 
    {
       const uint64_t layer_offset =
@@ -647,6 +715,8 @@ powervr_transfer_unmap(struct pipe_context *pctx,
       if (!powervr_cpu_end(&trans->cpu)) {
          mesa_loge("powervr: transfer end-of-access failed");
          powervr_context_mark_sync_failed(ctx);
+      } else if (trans->cpu.cacheable && powervr_context_reset_status(ctx) == PIPE_NO_RESET) {
+         powervr_cpu_cache_idle(ctx, &trans->cpu);
       }
    }
 
@@ -828,7 +898,7 @@ powervr_texture_subdata(struct pipe_context *pctx,
       if (ordered) {
          struct powervr_cpu_access cpu;
 
-         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true)) {
+         if (powervr_cpu_begin(ctx, &cpu, res->bo, PIPE_MAP_WRITE, true, false)) {
             if (powervr_source_aliases_bo(src, last, cpu.map,
                                           res->cpu_offset,
                                           layout->total_size)) {
@@ -1423,8 +1493,9 @@ powervr_blit_cpu(struct pipe_context *pctx, const struct pipe_blit_info *info)
        !powervr_context_sync_bo(ctx, dst->bo, true, false, POWERVR_WAIT_CPU_RESOLVE))
       return false;
 
-   if (powervr_cpu_begin(ctx, &src_cpu, src->bo, PIPE_MAP_READ, true) &&
-       powervr_cpu_begin(ctx, &dst_cpu, dst->bo, PIPE_MAP_READ | PIPE_MAP_WRITE, true)) {
+   if (powervr_cpu_begin(ctx, &src_cpu, src->bo, PIPE_MAP_READ, true, false) &&
+       powervr_cpu_begin(ctx, &dst_cpu, dst->bo, PIPE_MAP_READ | PIPE_MAP_WRITE,
+                         true, false)) {
       ok = powervr_blit_cpu_copy(info, (uint8_t *)dst_cpu.map + dst->cpu_offset,
                                 (const uint8_t *)src_cpu.map + src->cpu_offset);
       ok = powervr_cpu_end(&src_cpu) && ok;

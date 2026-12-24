@@ -101,6 +101,16 @@ struct powervr_context {
    bool barrier_needs_wait;
    bool indirect_draw_readback;
 
+   /* Idle CPU mappings only; each entry owns one winsys map reference and
+    * one PRIME fd, but never an active DMA-BUF sync epoch.
+    */
+   struct powervr_idle_map {
+      struct pvr_drm_bo *bo;
+      void *map;
+      int fd;
+   } idle_maps[4];
+   unsigned idle_map_next;
+
    struct powervr_shader_state *vs;
    struct powervr_shader_state *fs;
    struct powervr_shader_state *cs;

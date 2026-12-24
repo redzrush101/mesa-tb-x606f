@@ -34,6 +34,8 @@ static void
 powervr_context_destroy(struct pipe_context *pctx)
 {
    struct powervr_context *ctx = powervr_context(pctx);
+   powervr_transfer_cache_fini(ctx);
+
    /* Do not wait on a point that may never have been installed. If we
     * cannot prove quiescence we retain every owner, including the screen.
     */
