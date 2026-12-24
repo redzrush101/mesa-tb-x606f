@@ -1999,22 +1999,7 @@ fail:
    return DRAW_FAILED;
 }
 
-/* Total PBE source registers the present color targets need. A value above
- * the hardware window cannot be emitted in one fragment job.
- */
-static unsigned
-powervr_fb_color_dwords(const struct powervr_framebuffer_state *fb)
-{
-   unsigned dwords = 0;
-
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present)
-         dwords += powervr_pbe_accum_dwords(fb->att[i].format);
-   }
-
-   return dwords;
-}
-
+/* A framebuffer wider than the PBE source window cannot emit in one job. */
 static bool
 powervr_wide_mrt_replay_needed(const struct powervr_context *ctx)
 {
@@ -2022,7 +2007,7 @@ powervr_wide_mrt_replay_needed(const struct powervr_context *ctx)
    const unsigned max_src_regs =
       PVR_HAS_FEATURE(dev_info, eight_output_registers) ? 8 : 4;
 
-   return ctx->fb && powervr_fb_color_dwords(ctx->fb) > max_src_regs;
+   return ctx->fb && ctx->fb->color_dwords > max_src_regs;
 }
 
 static bool
@@ -2501,30 +2486,17 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
    struct powervr_variant clear_variant = { 0 };
    struct powervr_fs_pds fs = { 0 };
    uint32_t fs_meta;
-   unsigned rt_count = 0, reg = 0;
-   void *map;
+   unsigned rt_count = 0;
 
-   for (unsigned i = 0; i < fb->nr_atts && rt_count < PVR_MAX_COLOR_ATTACHMENTS;
-        i++) {
-      const struct powervr_attachment *att = &fb->att[i];
-
-      if (!att->present)
-         continue;
-
-      const uint32_t dwords =
-         MAX2(powervr_pbe_accum_dwords(att->format), 1);
-
-      if (rt_mask & BITFIELD_BIT(i)) {
-         rts[rt_count] = (struct pvr_clear_rt){
-            .format = powervr_fs_output_format(att->format),
-            .reg = reg,
-            .dwords = dwords,
-            .colormask = (color_mask >> (4 * i)) & 0xf,
-         };
-         rt_count++;
-      }
-
-      reg += dwords;
+   STATIC_ASSERT(PIPE_MAX_COLOR_BUFS <= PVR_MAX_COLOR_ATTACHMENTS);
+   u_foreach_bit(i, rt_mask & fb->color_mask) {
+      const struct powervr_color_slot *slot = &fb->color[i];
+      rts[rt_count++] = (struct pvr_clear_rt){
+         .format = slot->format,
+         .reg = slot->clear_reg,
+         .dwords = slot->dwords,
+         .colormask = (color_mask >> (4 * i)) & 0xf,
+      };
    }
 
    if (!rt_count)
@@ -2534,17 +2506,11 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
                                     &clear_usc))
       return false;
 
-   map = powervr_batch_upload(batch,
-                              &screen->usc_pool,
-                              clear_usc.code_size_B + 32,
-                              64,
-                              &code_alloc);
-   if (!map) {
+   if (!powervr_batch_upload_usc(batch, clear_usc.code, clear_usc.code_size_B,
+                                 &code_alloc)) {
       ralloc_free(clear_usc.shader);
       return false;
    }
-   memcpy(map, clear_usc.code, clear_usc.code_size_B);
-   memset((uint8_t *)map + clear_usc.code_size_B, 0, 32);
 
    clear_variant.fs_data = *pco_shader_data(clear_usc.shader);
    /* Ordinary variants reserve the FS meta register in setup_fs_data. */
@@ -2658,20 +2624,9 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
 
    /* VS passthrough USC program. */
    precomp = (const pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
-   {
-      const uint32_t size = precomp->size_dwords * sizeof(uint32_t);
-      void *map = powervr_batch_upload(batch,
-                                       &screen->usc_pool,
-                                       size + 32,
-                                       64,
-                                       &usc_alloc);
-
-      if (!map)
-         return false;
-
-      memcpy(map, precomp->binary, size);
-      memset((uint8_t *)map + size, 0, 32);
-   }
+   if (!powervr_batch_upload_usc(batch, precomp->binary,
+                                 PVR_DW_TO_BYTES(precomp->size_dwords), &usc_alloc))
+      return false;
 
    /* Vertex PDS program: four vertices of three floats. */
    vertex_shader = powervr_pds_template_get(screen, POWERVR_PDS_TEMPLATE_CLEAR_VS, 0);

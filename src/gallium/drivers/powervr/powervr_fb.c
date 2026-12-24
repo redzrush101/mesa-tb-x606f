@@ -25,6 +25,7 @@
 #include "winsys/pvr_drm.h"
 
 #include "powervr_context.h"
+#include "powervr_format.h"
 #include "powervr_screen.h"
 #include "powervr_resource.h"
 
@@ -536,6 +537,26 @@ powervr_attachment_init(struct powervr_attachment *att,
    return true;
 }
 
+/* Build the prefixes in ascending Gallium slot order, excluding holes. */
+void
+powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i)
+{
+   const enum pipe_format format = fb->att[i].format;
+   const unsigned dwords = powervr_pbe_accum_dwords(format);
+   fb->color[i] = (struct powervr_color_slot){
+      .format = powervr_fs_output_format(format),
+      .reg = fb->color_dwords,
+      .clear_reg = fb->clear_dwords,
+      .dwords = MAX2(dwords, 1),
+   };
+   fb->color_dwords += dwords;
+   /* Keep the clear generator's minimum of one output dword per slot. */
+   fb->clear_dwords += fb->color[i].dwords;
+   fb->att[i].present = true;
+   fb->color_mask |= BITFIELD_BIT(i);
+   fb->nr_present++;
+}
+
 struct powervr_framebuffer_state *
 powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb)
@@ -558,8 +579,7 @@ powervr_framebuffer_state_create(struct powervr_context *ctx,
       if (!powervr_attachment_init(&state->att[i], &fb->cbufs[i]))
          goto err_free;
 
-      state->att[i].present = true;
-      state->nr_present++;
+      powervr_fb_add_color_slot(state, i);
    }
 
    if (fb->zsbuf.texture) {

@@ -780,7 +780,7 @@ bool powervr_batch_clear(struct powervr_batch *batch,
    powervr_batch_cancel_discard(batch);
    batch->has_clear = true;
    batch->has_color_writes = true;
-   batch->clear_dwords = powervr_clear_color_dwords(format);
+   batch->clear_dwords = batch->fb->color[slot].dwords;
    /* The sole attachment uses PIXOUT0 regardless of its Gallium slot. */
    powervr_batch_note_color(batch, BITFIELD_BIT(slot), BITFIELD_BIT(slot));
    powervr_get_hw_clear_color(format, color, batch->clear_color);
@@ -827,12 +827,12 @@ powervr_pbe_source_format(enum pipe_format format)
 
 static void
 powervr_get_pbe_surf_params(const struct powervr_attachment *att,
+                            enum pipe_format format,
                             const struct pipe_scissor_state *bounds,
                             struct pvr_rogue_pbe_surf_params *surf,
                             struct pvr_rogue_pbe_render_params *render,
                             unsigned mrt_index)
 {
-   const enum pipe_format format = powervr_fs_output_format(att->format);
    const struct util_format_description *desc =
       util_format_description(att->format);
    const bool is_srgb = util_format_is_srgb(att->format);
@@ -874,58 +874,9 @@ powervr_get_pbe_surf_params(const struct powervr_attachment *att,
    };
 }
 
-/* Dwords of accumulated color the background clear program stores for a
- * format: the accumulator is four bytes per dword at most, and the program
- * always writes at least one dword.
+/* Set up the initial or PR-resume background tag. The clear and preserving
+ * load share the kick/texture-uniform/BGRND tail, but not their cache keys.
  */
-uint32_t powervr_clear_color_dwords(enum pipe_format format)
-{
-   return MAX2(DIV_ROUND_UP(powervr_pbe_accum_format_size(format),
-                           sizeof(uint32_t)),
-               1);
-}
-
-/* Set up the background tag for either a full clear or a load of the first
- * present render target. Both share the kick/texture-uniform/BGRND tail; the
- * USC program, constants record and shared-register minimum differ, and the
- * two keys stay distinct (bit 63 marks a clear program).
- */
-/* Dense register plan for a sparse background load mask. Present attachments
- * consume accumulator dwords in order even when they are not loaded, so a
- * target's output register range is its prefix sum among present targets.
- */
-unsigned
-powervr_bg_load_plan(const struct powervr_attachment *atts,
-                     unsigned nr_atts,
-                     uint32_t load_mask,
-                     struct pvr_rogue_bg_load_rt *rts,
-                     unsigned max_rts)
-{
-   uint32_t reg = 0;
-   unsigned count = 0;
-
-   for (unsigned i = 0; i < nr_atts; i++) {
-      const struct powervr_attachment *att = &atts[i];
-
-      if (!att->present)
-         continue;
-
-      if ((load_mask & BITFIELD_BIT(i)) && count < max_rts) {
-         rts[count] = (struct pvr_rogue_bg_load_rt){
-            .format = powervr_fs_output_format(att->format),
-            .reg = reg,
-            .dwords = MAX2(powervr_pbe_accum_dwords(att->format), 1),
-            .is_3d = att->phys_depth != 0,
-         };
-         count++;
-      }
-
-      reg += powervr_pbe_accum_dwords(att->format);
-   }
-
-   return count;
-}
-
 static bool
 powervr_batch_setup_background(struct powervr_batch *batch,
                                uint32_t load_mask,
@@ -959,26 +910,14 @@ powervr_batch_setup_background(struct powervr_batch *batch,
       };
       struct powervr_sampler_state sampler = { 0 };
       struct powervr_pool_alloc const_alloc;
-      unsigned count = 0;
       uint32_t *constants;
       void *map;
 
       powervr_pack_sampler(&sampler, &templ);
 
-      /* Dense list of the sparse load mask, in attachment order. */
-      {
-         uint32_t mask = load_mask;
-
-         for (unsigned i = 0; i < fb->nr_atts; i++) {
-            if (!fb->base.cbufs[i].texture)
-               mask &= ~BITFIELD_BIT(i);
-         }
-
-         count = powervr_bg_load_plan(fb->att, fb->nr_atts, mask, rts,
-                                      ARRAY_SIZE(rts));
-      }
-
-      if (!count || count > PVR_MAX_COLOR_ATTACHMENTS)
+      load_mask &= fb->color_mask;
+      const unsigned count = util_bitcount(load_mask);
+      if (!count || count > ARRAY_SIZE(rts))
          return false;
 
       load_count = count;
@@ -995,23 +934,18 @@ powervr_batch_setup_background(struct powervr_batch *batch,
 
       unsigned slot = 0;
 
-      for (unsigned i = 0; i < fb->nr_atts; i++) {
+      u_foreach_bit(i, load_mask) {
          const struct powervr_attachment *att = &fb->att[i];
+         const struct powervr_color_slot *color = &fb->color[i];
          struct powervr_sampler_view view = { 0 };
-         struct pipe_resource *texture;
+         struct pipe_resource *texture = fb->base.cbufs[i].texture;
 
-         if (!att->present)
-            continue;
-
-         if (!(load_mask & BITFIELD_BIT(i)) ||
-             !fb->base.cbufs[i].texture) {
-            continue;
-         }
-
-         if (slot >= count)
-            break;
-
-         texture = fb->base.cbufs[i].texture;
+         rts[slot] = (struct pvr_rogue_bg_load_rt){
+            .format = color->format,
+            .reg = color->reg,
+            .dwords = color->dwords,
+            .is_3d = att->phys_depth != 0,
+         };
 
          {
             const struct pipe_sampler_view view_templ = {
@@ -1076,7 +1010,7 @@ powervr_batch_setup_background(struct powervr_batch *batch,
        * else is generated privately to avoid a truncated key. */
       if (count == 1 && rts[0].reg == 0) {
          cacheable = true;
-         format = powervr_fs_output_format(rts[0].format);
+         format = rts[0].format;
          dwords = rts[0].dwords;
          /* Bit 63 is clear for load programs. Bits 31 and 30 mark the
           * multisample and 3D variants; Z is not part of the key.
@@ -1394,6 +1328,20 @@ unlock:
    return stored;
 }
 
+bool
+powervr_batch_upload_usc(struct powervr_batch *batch, const void *code,
+                         uint32_t size, struct powervr_pool_alloc *alloc)
+{
+   void *map = powervr_batch_upload(batch, &batch->ctx->screen->usc_pool,
+                                    (uint64_t)size + 32, 64, alloc);
+   if (!map)
+      return false;
+
+   memcpy(map, code, size);
+   memset((uint8_t *)map + size, 0, 32);
+   return true;
+}
+
 /* Private upload for a program that cannot be canonicalized (multi-emit EOT)
  * or when every cache slot is pinned.
  */
@@ -1403,16 +1351,8 @@ powervr_usc_cache_fallback(struct powervr_batch *batch,
                            struct powervr_usc_info *info)
 {
    struct powervr_pool_alloc alloc;
-   void *map = powervr_batch_upload(batch,
-                                   &batch->ctx->screen->usc_pool,
-                                   usc->code_size_B + 32,
-                                   64,
-                                   &alloc);
-   if (!map)
+   if (!powervr_batch_upload_usc(batch, usc->code, usc->code_size_B, &alloc))
       return false;
-
-   memcpy(map, usc->code, usc->code_size_B);
-   memset((uint8_t *)map + usc->code_size_B, 0, 32);
 
    *info = (struct powervr_usc_info){
       .code = alloc,
@@ -1817,36 +1757,32 @@ powervr_batch_pbe(struct powervr_batch *batch,
    uint32_t states[PVR_MAX_COLOR_ATTACHMENTS * ROGUE_NUM_PBESTATE_STATE_WORDS];
    const unsigned max_src_regs =
       PVR_HAS_FEATURE(dev_info, eight_output_registers) ? 8 : 4;
-   unsigned emit = 0, output_reg = 0;
+   const struct powervr_framebuffer_state *fb = batch->fb;
+   unsigned emit = 0;
 
+   STATIC_ASSERT(PIPE_MAX_COLOR_BUFS <= PVR_MAX_COLOR_ATTACHMENTS);
    memset(frag->pbe_reg_words, 0, sizeof(frag->pbe_reg_words));
-   for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
-      const struct powervr_attachment *att = &batch->fb->att[i];
-      if (!att->present)
-         continue;
+   /* Dropping a PBE emit must not move any USC output register. */
+   u_foreach_bit(i, stores & fb->color_mask) {
+      const struct powervr_color_slot *color = &fb->color[i];
+      struct pvr_rogue_pbe_surf_params surf;
+      struct pvr_rogue_pbe_render_params render;
 
-      if ((stores & BITFIELD_BIT(i)) && emit < PVR_MAX_COLOR_ATTACHMENTS) {
-         struct pvr_rogue_pbe_surf_params surf;
-         struct pvr_rogue_pbe_render_params render;
-
-         if (output_reg >= max_src_regs) {
-            mesa_loge("powervr: color target %u starts at register %u, past "
-                      "the %u-register PBE source window", i, output_reg,
-                      max_src_regs);
-            return false;
-         }
-
-         powervr_get_pbe_surf_params(att, bounds, &surf, &render, emit);
-         render.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + output_reg;
-         render.z_only_render = !batch->has_color_writes;
-         pvr_rogue_setup_pbe_state(dev_info, &surf, &render,
-                                  &states[emit * ROGUE_NUM_PBESTATE_STATE_WORDS],
-                                  frag->pbe_reg_words[emit]);
-         emit++;
+      if (color->reg >= max_src_regs) {
+         mesa_loge("powervr: color target %u starts at register %u, past "
+                   "the %u-register PBE source window", i, color->reg,
+                   max_src_regs);
+         return false;
       }
 
-      /* Dropping a PBE emit must not move any USC output register. */
-      output_reg += powervr_pbe_accum_dwords(att->format);
+      powervr_get_pbe_surf_params(&fb->att[i], color->format, bounds,
+                                 &surf, &render, emit);
+      render.source_start = PVR_ROGUE_PBE_STARTPOS_BIT0 + color->reg;
+      render.z_only_render = !batch->has_color_writes;
+      pvr_rogue_setup_pbe_state(dev_info, &surf, &render,
+                               &states[emit * ROGUE_NUM_PBESTATE_STATE_WORDS],
+                               frag->pbe_reg_words[emit]);
+      emit++;
    }
 
    if (!emit) {
@@ -1855,7 +1791,7 @@ powervr_batch_pbe(struct powervr_batch *batch,
       emit = 1;
    }
 
-   *pixel_width = MAX2(output_reg, 2);
+   *pixel_width = MAX2(fb->color_dwords, 2);
    return powervr_batch_setup_eot(batch, states, emit, &frag->eot_pds_data_offset);
 }
 

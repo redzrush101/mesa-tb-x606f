@@ -257,7 +257,6 @@ test_clear_color(void)
    /* The A1R5G5B5 PBE pack happens after the RGBA8 tile clear. */
    powervr_get_hw_clear_color(PIPE_FORMAT_B5G5R5A1_UNORM, &color, packed);
    CHECK_EQ(packed[0], 0xff8000ff);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_B5G5R5A1_UNORM), 1);
 
    color = (union pipe_color_union){ .ui = { 1, 2, 3, 2 } };
    powervr_get_hw_clear_color(PIPE_FORMAT_R10G10B10A2_UINT, &color, packed);
@@ -1550,18 +1549,6 @@ test_pds_size_units(void)
    CHECK(!powervr_pds_upload_layout(0, 0, 0, &layout));
 }
 
-/* The background clear uploads one dword per four accumulator bytes and
- * never less than one dword.
- */
-static void
-test_clear_upload_size(void)
-{
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8G8B8A8_UNORM), 1);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R16G16B16A16_FLOAT), 2);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R32G32B32A32_FLOAT), 4);
-   CHECK_EQ(powervr_clear_color_dwords(PIPE_FORMAT_R8_UNORM), 1);
-}
-
 /* DRM_FORMAT_BGRA8888 maps to A8R8G8B8_UNORM. The shared Rogue table has no
  * entry for it, so the Gallium driver supplies one; the TPU and PBE only
  * encode component sizes and the channel order stays in the format swizzle.
@@ -2398,42 +2385,48 @@ test_xfb_counts(void)
    }
 }
 
-/* Sparse MRT load plan: register ranges follow the prefix sum over present
- * attachments, and untouched slots produce no record. */
+/* Omitting slots from a load, store or clear cannot renumber the output
+ * registers. Holes, on the other hand, consume no registers.
+ */
 static void
-test_bg_load_plan(void)
+test_fb_color_plan(void)
 {
-   const struct powervr_attachment atts[4] = {
-      { .present = true, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
-      { .present = false, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
-      { .present = true, .format = PIPE_FORMAT_R16G16B16A16_FLOAT },
-      { .present = true, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
+   struct powervr_framebuffer_state fb = { .nr_atts = 8 };
+   const struct {
+      unsigned slot;
+      enum pipe_format format, output;
+      unsigned reg, dwords;
+   } cases[] = {
+      { 1, PIPE_FORMAT_R8G8B8X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1 },
+      { 3, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 1, 2 },
+      { 4, PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM, 3, 1 },
+      { 6, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8_UNORM, 4, 1 },
+      { 7, PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R32G32B32A32_UINT, 5, 4 },
    };
-   struct pvr_rogue_bg_load_rt rts[4];
+   for (unsigned j = 0; j < ARRAY_SIZE(cases); j++) {
+      const unsigned i = cases[j].slot;
+      fb.att[i].format = cases[j].format;
+      powervr_fb_add_color_slot(&fb, i);
+      CHECK_EQ(fb.color[i].format, cases[j].output);
+      CHECK_EQ(fb.color[i].reg, cases[j].reg);
+      CHECK_EQ(fb.color[i].clear_reg, cases[j].reg);
+      CHECK_EQ(fb.color[i].dwords, cases[j].dwords);
+   }
+   CHECK_EQ(fb.color_mask, 0xda);
+   CHECK_EQ(fb.nr_present, ARRAY_SIZE(cases));
+   CHECK_EQ(fb.color_dwords, 9);
 
-   CHECK_EQ(powervr_bg_load_plan(atts, 4, BITFIELD_BIT(2) | BITFIELD_BIT(3),
-                                rts, ARRAY_SIZE(rts)),
-            2);
-   CHECK_EQ(rts[0].format, PIPE_FORMAT_R16G16B16A16_FLOAT);
-   CHECK_EQ(rts[0].reg, 1);
-   CHECK_EQ(rts[0].dwords, 2);
-   CHECK_EQ(rts[1].reg, 3);
-   CHECK_EQ(rts[1].dwords, 1);
-
-   /* Slot 3 alone still starts at its prefix register, not zero. */
-   CHECK_EQ(powervr_bg_load_plan(atts, 4, BITFIELD_BIT(3), rts,
-                                ARRAY_SIZE(rts)),
-            1);
-   CHECK_EQ(rts[0].reg, 3);
-
-   CHECK_EQ(powervr_bg_load_plan(atts, 4, 0, rts, ARRAY_SIZE(rts)), 0);
-
-   /* A bounded output array never overflows. */
-   CHECK_EQ(powervr_bg_load_plan(atts, 4,
-                                BITFIELD_BIT(0) | BITFIELD_BIT(2) |
-                                   BITFIELD_BIT(3),
-                                rts, 1),
-            1);
+   /* An unsupported accumulator consumes no PBE registers, but explicit
+    * clear still reserves its minimum one-dword slot.
+    */
+   struct powervr_framebuffer_state zero = { .nr_atts = 2 };
+   zero.att[0].format = PIPE_FORMAT_NONE;
+   zero.att[1].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   powervr_fb_add_color_slot(&zero, 0);
+   powervr_fb_add_color_slot(&zero, 1);
+   CHECK_EQ(zero.color[0].dwords, 1);
+   CHECK_EQ(zero.color[1].reg, 0);
+   CHECK_EQ(zero.color[1].clear_reg, 1);
 }
 
 /* Bump arena reservation, chunk sizing and the shared PDS layout. */
@@ -3074,12 +3067,11 @@ int main(void)
    test_blit_integer_color();
    test_transfer_sync_flags();
    test_xfb_counts();
-   test_bg_load_plan();
+   test_fb_color_plan();
    test_point_sampler();
    test_sampler_lod();
    test_x8_formats();
    test_pds_size_units();
-   test_clear_upload_size();
    test_a8r8g8b8_format();
    test_native_rt_formats();
    test_layered_attachment_formats();

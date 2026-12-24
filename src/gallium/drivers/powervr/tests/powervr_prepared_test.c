@@ -291,6 +291,7 @@ static int mock_submit_ret;
 static bool mock_submit_uncertain;
 static bool mock_distinct_final;
 static unsigned batch_destroys;
+static uint8_t (*captured_color)[POWERVR_FRAG_STREAM_SIZE];
 
 WRAP(powervr_batch_submit);
 bool __wrap_powervr_batch_submit(struct powervr_batch *batch)
@@ -310,6 +311,13 @@ int __wrap_pvr_drm_render_submit_checked(struct pvr_drm_ctx *ctx,
                                      bool *uncertain)
 {
    mock_distinct_final = submit->frag.bytes != submit->pr.bytes;
+   if (captured_color) {
+      CHECK(submit->frag.size_B == POWERVR_FRAG_STREAM_SIZE);
+      CHECK(submit->pr.size_B == submit->frag.size_B);
+      memcpy(captured_color[0], submit->pr.bytes, submit->pr.size_B);
+      memcpy(captured_color[1], submit->frag.bytes, submit->frag.size_B);
+      captured_color = NULL;
+   }
    check_submit_syncs(&submit->geom_syncs);
    *uncertain = mock_submit_uncertain;
    return mock_submit_ret;
@@ -937,9 +945,9 @@ test_sparse_full_clear(struct powervr_screen *screen)
    struct powervr_framebuffer_state fb = {
       .base = { .width = 64, .height = 64 },
       .nr_atts = 2,
-      .nr_present = 1,
-      .att[1] = { .present = true, .format = PIPE_FORMAT_R32G32_FLOAT },
+      .att[1] = { .format = PIPE_FORMAT_R32G32_FLOAT },
    };
+   powervr_fb_add_color_slot(&fb, 1);
    struct powervr_batch batch = { .fb = &fb };
    struct powervr_context ctx = { .screen = screen, .fb = &fb, .recording = &batch };
    batch.ctx = &ctx;
@@ -952,6 +960,91 @@ test_sparse_full_clear(struct powervr_screen *screen)
          batch.clear_color[1] == fui(0.5f));
    CHECK(batch.rt_defined_mask == BITFIELD_BIT(1) &&
          batch.rt_store_mask == BITFIELD_BIT(1) && !batch.rt_load_mask);
+}
+
+static void
+test_color_resume(struct powervr_screen *screen)
+{
+   struct pvr_drm drm = { .runtime = {
+      .total_reserved_partition_size = 1024 * 1024, .num_phantoms = 1,
+   } };
+   struct powervr_context ctx = { .screen = screen, .base.screen = &screen->base };
+   struct powervr_dataset rt = { 0 };
+   struct powervr_framebuffer_state fb = {
+      .rt = &rt, .base = { .width = 64, .height = 64 }, .nr_atts = 4,
+   };
+   struct powervr_resource res[2] = { { .base = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 1,
+   }, .dev_addr = PVR_DEV_ADDR(0x8000) } };
+   CHECK(powervr_layout_init(&res[0].layout, res[0].base.format, 64, 64, 1, 1,
+                             0, true, 16, 1));
+   res[1] = res[0];
+   res[1].dev_addr = PVR_DEV_ADDR(0xc000);
+   screen->drm = &drm;
+   screen->pco = pco_ctx_create(&dev, &drm.runtime, NULL);
+   CHECK(screen->pco);
+   pdsc_program *event = pdsc_precomp_pixel_event_variant(NULL, 0);
+   CHECK(event);
+   screen->pixel_event_data_dwords = pdsc_program_data_size(event) / sizeof(uint32_t);
+   ralloc_free(event);
+   mock_submit_ret = -EIO; /* Capture before any accepted-submit bookkeeping. */
+   mock_submit_uncertain = false;
+   list_inithead(&ctx.submitted);
+
+   /* Sparse singleton clear, clear + draws, mixed-load MRT, then the same
+    * MRT with the first output dropped from the final store only.
+    */
+   for (unsigned c = 0; c < 4; c++) {
+      const unsigned slot = c >= 2 ? 3 : 1;
+      if (c == 0 || c == 2) {
+         const unsigned r = c == 2;
+         fb.base.cbufs[slot].texture = &res[r].base;
+         fb.att[slot] = (struct powervr_attachment){
+            .format = res[r].base.format, .addr = res[r].dev_addr,
+            .pitch = 256, .width = 64, .height = 64,
+            .phys_width = 64, .phys_height = 64, .twiddled = true,
+         };
+         powervr_fb_add_color_slot(&fb, slot);
+      }
+      struct powervr_batch batch = { .ctx = &ctx, .fb = &fb, .rt = &rt,
+                                     .vis_slot = UINT32_MAX };
+      powervr_batch_refs_init(&batch);
+      const union pipe_color_union color = { .f = { 0.25, 0.5, 0.75, 1 } };
+      if (c >= 2) {
+         powervr_batch_note_color(&batch, BITFIELD_BIT(1) | BITFIELD_BIT(3),
+                                  BITFIELD_BIT(3));
+         batch.has_color_writes = true;
+      } else {
+         CHECK(powervr_batch_clear(&batch, &color, slot));
+      }
+      batch.has_draws = c != 0;
+      if (c == 3)
+         batch.rt_discard_mask = BITFIELD_BIT(1);
+      uint8_t frag[2][POWERVR_FRAG_STREAM_SIZE];
+      captured_color = frag;
+      cursor = 64;
+      memset(arena + cursor, 0, sizeof(arena) - cursor);
+      extern bool __real_powervr_batch_submit(struct powervr_batch *);
+      CHECK(!__real_powervr_batch_submit(&batch) && !captured_color);
+      CHECK(mock_distinct_final == (c == 3));
+      /* Independent KMD layout: PBE at 56, normal/PR tags at 256/280. */
+      CHECK((memcmp(frag[0] + 256, frag[0] + 280, 24) != 0) == batch.has_draws);
+      CHECK(!memcmp(frag[0] + 256, frag[1] + 256, 48));
+      const uint8_t empty_emit[24] = { 0 };
+      CHECK((memcmp(frag[0] + 80, empty_emit, 24) != 0) == (c >= 2));
+      CHECK((memcmp(frag[1] + 80, empty_emit, 24) != 0) == (c == 2));
+      if (c == 3)
+         CHECK(!memcmp(frag[0] + 80, frag[1] + 56, 24));
+      else
+         CHECK(!memcmp(frag[0], frag[1], sizeof(frag[0])));
+      screen->base.fence_reference(&screen->base, &batch.fence, NULL);
+      powervr_batch_refs_fini(&batch);
+      util_dynarray_fini(&batch.vdm);
+   }
+   ralloc_free(screen->pco);
+   screen->pco = NULL;
+   screen->drm = NULL;
 }
 
 /* Exercise the exact DMA order, addresses and contents of all four banks,
@@ -1454,6 +1547,8 @@ int main(void)
    test_geom_overlap_waits(&screen);
    test_invalidate(&screen);
    test_submit_ownership(&screen);
+   test_color_resume(&screen);
+   uploads = 0;
    ctx.screen = &screen;
    list_inithead(&ctx.submitted);
    ctx.recording = &batch;

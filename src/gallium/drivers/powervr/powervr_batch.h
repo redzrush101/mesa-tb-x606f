@@ -318,16 +318,9 @@ bool powervr_pack_cb_address_record(uint32_t record[4],
                                     uint64_t offset,
                                     uint32_t range);
 
-/* Dwords of accumulated color stored by the background clear program. */
-uint32_t powervr_clear_color_dwords(enum pipe_format format);
-
-/* Dense register plan for a sparse background load: fills rts[] in attachment
- * order and returns the number of entries. */
-unsigned powervr_bg_load_plan(const struct powervr_attachment *atts,
-                              unsigned nr_atts,
-                              uint32_t load_mask,
-                              struct pvr_rogue_bg_load_rt *rts,
-                              unsigned max_rts);
+/* Batch-owned USC image with the required zero guard bytes. */
+bool powervr_batch_upload_usc(struct powervr_batch *batch, const void *code,
+                              uint32_t size, struct powervr_pool_alloc *alloc);
 
 /* A NULL section source reserves writable bytes without initializing them. */
 bool powervr_batch_pds_sections(struct powervr_batch *batch,

@@ -91,12 +91,26 @@ struct powervr_idle_fb {
    uint64_t last_used;
 };
 
+/* Output register layout is immutable for the lifetime of the framebuffer.
+ * Batch load/store masks select slots without changing their prefixes.
+ */
+struct powervr_color_slot {
+   enum pipe_format format;
+   uint8_t reg;
+   uint8_t clear_reg;
+   uint8_t dwords;
+};
+
 struct powervr_framebuffer_state {
    struct pipe_framebuffer_state base;
    unsigned refcount;
 
    struct powervr_dataset *rt;
    struct powervr_attachment att[PIPE_MAX_COLOR_BUFS];
+   struct powervr_color_slot color[PIPE_MAX_COLOR_BUFS];
+   uint32_t color_mask;
+   unsigned color_dwords;
+   unsigned clear_dwords;
    /* Gallium color buffer span (holes included). */
    unsigned nr_atts;
    /* Number of non-hole attachments. */
@@ -120,6 +134,7 @@ void powervr_framebuffer_state_set(struct pipe_context *pctx,
 struct powervr_framebuffer_state *
 powervr_framebuffer_state_create(struct powervr_context *ctx,
                                  const struct pipe_framebuffer_state *fb);
+void powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i);
 void powervr_framebuffer_state_ref(struct powervr_framebuffer_state *fb);
 void powervr_framebuffer_state_unref(struct powervr_framebuffer_state *fb);
 
