@@ -136,6 +136,24 @@ powervr_emit_desc_buffer(struct pdsc_descriptor_arguments *args,
    return true;
 }
 
+static bool
+powervr_upload_desc_data(struct powervr_batch *batch, pco_range range,
+                          const uint32_t *data, unsigned count,
+                          struct pdsc_descriptor_arguments *args,
+                          unsigned *buffer)
+{
+   struct powervr_pool_alloc alloc;
+   const unsigned bytes = count * sizeof(*data);
+   void *map = powervr_batch_upload(batch, &batch->ctx->screen->general_pool,
+                                    bytes, 4, &alloc);
+   if (!map)
+      return false;
+
+   memcpy(map, data, bytes);
+   return powervr_emit_desc_buffer(args, buffer, range.start, range.count,
+                                   alloc.dev_addr.addr);
+}
+
 static uint32_t *
 powervr_upload_desc_bank(struct powervr_batch *batch, pco_range range,
                           struct pdsc_descriptor_arguments *args,
@@ -1153,31 +1171,16 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
                                       0, 0, &descriptor, &p))
          return false;
 
-      /* Meta word. */
-      {
-         struct powervr_pool_alloc meta_alloc;
-         /* Standard packed 2x and 4x sample locations, as in Vulkan. */
-         const uint32_t words[] = { fs_meta, 0x000044cc, 0xeaa26e26 };
-         const unsigned count = 1 + fs_data->fs.sample_locations.count;
-         if (count > ARRAY_SIZE(words) ||
-             (count > 1 && fs_data->fs.sample_locations.start !=
-                              fs_data->fs.meta.start + 1))
-            return false;
-         void *map = powervr_batch_upload(batch, &screen->general_pool,
-                                          count * sizeof(*words), 4, &meta_alloc);
-         if (!map) {
-            return false;
-         }
-
-         memcpy(map, words, count * sizeof(*words));
-
-         if (!powervr_emit_desc_buffer(&args, &buffer,
-                                        fs_data->fs.meta.start,
-                                        count,
-                                        meta_alloc.dev_addr.addr)) {
-            return false;
-         }
-      }
+      /* FS meta followed by the standard packed 2x/4x sample locations. */
+      const uint32_t words[] = { fs_meta, 0x000044cc, 0xeaa26e26 };
+      const pco_range meta = {
+         .start = fs_data->fs.meta.start,
+         .count = 1 + fs_data->fs.sample_locations.count,
+      };
+      if (meta.count > ARRAY_SIZE(words) ||
+          (meta.count > 1 && fs_data->fs.sample_locations.start != meta.start + 1) ||
+          !powervr_upload_desc_data(batch, meta, words, meta.count, &args, &buffer))
+         return false;
 
       if (!powervr_emit_stage_banks(batch, fs_data, MESA_SHADER_FRAGMENT,
                                     variant->key.fs_ubo_inline, &args, &buffer))
@@ -1216,27 +1219,10 @@ powervr_emit_fs_pds(struct powervr_batch *batch,
       /* Front-facing shared op: PCO lowers gl_FrontFacing to a select on
        * this value, so it must be uploaded whenever the sysval is read.
        */
-      if (fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count) {
-         struct powervr_pool_alloc ff_alloc;
-         void *map = powervr_batch_upload(batch,
-                                           &screen->general_pool,
-                                           sizeof(ff_op),
-                                           4,
-                                           &ff_alloc);
-         if (!map) {
-            return false;
-         }
-
-         memcpy(map, &ff_op, sizeof(ff_op));
-
-         if (!powervr_emit_desc_buffer(
-                &args, &buffer,
-                fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start,
-                fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count,
-                ff_alloc.dev_addr.addr)) {
-            return false;
-         }
-      }
+      const pco_range face = fs_data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE];
+      if (face.count &&
+          !powervr_upload_desc_data(batch, face, &ff_op, 1, &args, &buffer))
+         return false;
 
       args.sec_shader_addr = 0;
       pdsc_patch_descriptor(p, &args, descriptor.map);
@@ -1470,6 +1456,18 @@ powervr_draw_disables_pixel_merge(const struct powervr_variant *variant,
           powervr_fs_writes_color(variant, fb, true);
 }
 
+static void
+powervr_ppp_set_fs_pds(struct powervr_ppp_params *params,
+                       const struct powervr_fs_pds *fs)
+{
+   params->pds_shader_base = fs->kick_data;
+   params->pds_texunicode_base = fs->desc_code;
+   params->pds_varying_base = fs->coeff_data;
+   params->pds_uniform_base = fs->desc_data;
+   params->pds_sizeinfo1 = fs->sizeinfo1;
+   params->pds_sizeinfo2 = fs->sizeinfo2;
+}
+
 static bool
 powervr_prepare_ppp(struct powervr_batch *batch,
                     struct powervr_prepared_draw *p,
@@ -1482,7 +1480,6 @@ powervr_prepare_ppp(struct powervr_batch *batch,
                     const struct powervr_ppp_stream_out *so)
 {
    struct powervr_variant *variant = p->variant;
-   const struct powervr_fs_pds *fs = &p->fs;
    struct powervr_context *ctx = batch->ctx;
    struct powervr_framebuffer_state *fb = batch->fb;
    struct powervr_pool_alloc ppp_alloc;
@@ -1526,12 +1523,6 @@ powervr_prepare_ppp(struct powervr_batch *batch,
          a2,
          m2,
       },
-      .pds_shader_base = fs->kick_data,
-      .pds_texunicode_base = fs->desc_code,
-      .pds_varying_base = fs->coeff_data,
-      .pds_uniform_base = fs->desc_data,
-      .pds_sizeinfo1 = fs->sizeinfo1,
-      .pds_sizeinfo2 = fs->sizeinfo2,
       .vtxsize = variant->vs_data.vs.vtxouts,
       .varying_f32_linear = variant->vs_data.vs.f32_smooth,
       .varying_f32_flat = variant->vs_data.vs.f32_flat,
@@ -1542,6 +1533,7 @@ powervr_prepare_ppp(struct powervr_batch *batch,
       .has_psiz = variant->vs_data.vs.varyings[VARYING_SLOT_PSIZ].count > 0,
    };
 
+   powervr_ppp_set_fs_pds(&params, &p->fs);
    powervr_dsa_params(ctx, &params);
 
    /* Skipping the FS is only safe when it cannot produce an observable
@@ -2450,16 +2442,6 @@ powervr_draw_vbo(struct pipe_context *pctx,
    powervr_draw_direct(pctx, info, drawid_offset, draws, num_draws, DRAW_DIRECT);
 }
 
-struct powervr_clear_fs_pds {
-   bool has_fs;
-   uint32_t shader_base;
-   uint32_t texunicode_base;
-   uint32_t varying_base;
-   uint32_t uniform_base;
-   uint32_t sizeinfo1;
-   uint32_t sizeinfo2;
-};
-
 /* Build the constant-color fragment program of a masked color clear and its
  * PDS state. color_mask holds four mask bits per Gallium color buffer slot
  * and rt_mask selects the slots to clear. */
@@ -2468,7 +2450,7 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
                          const union pipe_color_union *color,
                          uint32_t color_mask,
                          uint32_t rt_mask,
-                         struct powervr_clear_fs_pds *out)
+                         struct powervr_ppp_params *params)
 {
    struct powervr_context *ctx = batch->ctx;
    struct powervr_screen *screen = ctx->screen;
@@ -2530,15 +2512,8 @@ powervr_clear_prepare_fs(struct powervr_batch *batch,
 
    ralloc_free(clear_usc.shader);
 
-   *out = (struct powervr_clear_fs_pds){
-      .has_fs = true,
-      .shader_base = fs.kick_data,
-      .texunicode_base = fs.desc_code,
-      .varying_base = fs.coeff_data,
-      .uniform_base = fs.desc_data,
-      .sizeinfo1 = fs.sizeinfo1,
-      .sizeinfo2 = fs.sizeinfo2,
-   };
+   params->has_fs = true;
+   powervr_ppp_set_fs_pds(params, &fs);
 
    return true;
 }
@@ -2568,10 +2543,8 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    const struct pvr_device_info *dev_info = pvr_drm_info(screen->drm);
    struct powervr_pool_alloc valloc, usc_alloc, ppp_alloc;
    struct powervr_pds_upload raw;
-   struct powervr_clear_fs_pds fs_pds = { 0 };
    struct powervr_vdm_vs vdm_vs;
    struct powervr_vdm_index index;
-   struct powervr_ppp_params params = { 0 };
    pdsc_program *vertex_shader;
    const pco_precomp_data *precomp;
    uint32_t x0 = 0, y0 = 0, x1 = fb->base.width, y1 = fb->base.height;
@@ -2655,11 +2628,25 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
                                   &vdm_vs.cam_size,
                                   &vdm_vs.max_instances);
 
-   if (has_color) {
-      if (!powervr_clear_prepare_fs(batch, color, color_mask, color_rt_mask,
-                                     &fs_pds))
-         return false;
-   }
+   struct powervr_ppp_params params = {
+      .dcmpmode = ROGUE_TA_CMPMODE_ALWAYS,
+      .dwritedisable = !has_depth,
+      .face[0] = {
+         .sref = has_stencil ? (stencil & 0xff) : 0,
+         .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
+         .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+         .sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP,
+         .sop3 = has_stencil ? ROGUE_TA_ISPB_STENCILOP_REPLACE
+                             : ROGUE_TA_ISPB_STENCILOP_KEEP,
+         .swmask = has_stencil ? (stencil_mask & 0xff) : 0,
+         .scmpmask = 0xff,
+      },
+      .tagwrite_disable = !has_color,
+   };
+   if (has_color &&
+       !powervr_clear_prepare_fs(batch, color, color_mask, color_rt_mask,
+                                  &params))
+      return false;
 
    /* PPP pointer, VS state without cut index, non-indexed single draw. */
    if (!powervr_reserve(&batch->vdm, (2 + 5 + 2) * sizeof(uint32_t)))
@@ -2674,29 +2661,6 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
 
       if (!ppp)
          return false;
-
-      params = (struct powervr_ppp_params){
-         .dcmpmode = ROGUE_TA_CMPMODE_ALWAYS,
-         .dwritedisable = !has_depth,
-         .face[0] = {
-            .sref = has_stencil ? (stencil & 0xff) : 0,
-            .scmpmode = ROGUE_TA_CMPMODE_ALWAYS,
-            .sop1 = ROGUE_TA_ISPB_STENCILOP_KEEP,
-            .sop2 = ROGUE_TA_ISPB_STENCILOP_KEEP,
-            .sop3 = has_stencil ? ROGUE_TA_ISPB_STENCILOP_REPLACE
-                                : ROGUE_TA_ISPB_STENCILOP_KEEP,
-            .swmask = has_stencil ? (stencil_mask & 0xff) : 0,
-            .scmpmask = 0xff,
-         },
-         .tagwrite_disable = !has_color,
-         .has_fs = fs_pds.has_fs,
-         .pds_shader_base = fs_pds.shader_base,
-         .pds_texunicode_base = fs_pds.texunicode_base,
-         .pds_varying_base = fs_pds.varying_base,
-         .pds_uniform_base = fs_pds.uniform_base,
-         .pds_sizeinfo1 = fs_pds.sizeinfo1,
-         .pds_sizeinfo2 = fs_pds.sizeinfo2,
-      };
 
       word_count = powervr_ppp_pack_clear(ppp, &params);
       powervr_vdm_emit_ppp(&batch->vdm, ppp_alloc.dev_addr, word_count);
