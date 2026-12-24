@@ -466,52 +466,55 @@ powervr_layout_element_offset(const struct powervr_layout *layout,
    return base + index * layout->block_bytes;
 }
 
-void
-powervr_layout_copy_in(const struct powervr_layout *layout,
-                       void *map,
-                       unsigned level,
-                       unsigned layer,
-                       unsigned x,
-                       unsigned y,
-                       unsigned z,
-                       unsigned width,
-                       unsigned height,
-                       unsigned depth,
-                       const void *src,
-                       uint64_t src_stride,
-                       uint64_t src_layer_stride)
+/* Keep direction constant in the copy loops, including the 2x2 upload path. */
+static ALWAYS_INLINE void
+powervr_layout_copy(const struct powervr_layout *layout, uint8_t *dst,
+                     const uint8_t *src, unsigned level, unsigned layer,
+                     unsigned x, unsigned y, unsigned z, unsigned width,
+                     unsigned height, unsigned depth, uint64_t linear_stride,
+                     uint64_t linear_layer_stride, bool upload)
 {
-   const uint8_t *src_bytes = src;
    const unsigned bb = layout->block_bytes;
    const unsigned lvl_index = layout->levels ? MIN2(level, layout->levels - 1)
                                              : 0;
-   const bool is_3d = layout->volume;
-   const bool scalar_only =
-      is_3d || util_format_is_compressed(layout->format);
 
    if (!width || !height || !depth)
       return;
 
    for (unsigned dz = 0; dz < depth; dz++) {
-      /* For arrays the box depth walks layers; for volumes it walks slices.
-       * A singleton array passes layer zero and uses the volume axis.
-       */
-      const unsigned elem_layer =
-         layout->array_size > 1 ? layer + dz : layer;
+      /* For arrays depth walks layers; for volumes it walks slices. */
+      const unsigned elem_layer = layout->array_size > 1 ? layer + dz : layer;
       const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
-      const uint8_t *layer_src =
-         src_bytes + (uint64_t)dz * src_layer_stride;
+      const uint64_t linear_layer = (uint64_t)dz * linear_layer_stride;
 
       if (!layout->twiddled) {
-         /* Linear: each row is contiguous, so one copy per row/layer. */
          for (unsigned dy = 0; dy < height; dy++) {
             const uint64_t offset =
                powervr_layout_element_offset(layout, level, elem_layer, elem_z,
                                              x, y + dy);
+            const uint64_t row = linear_layer + (uint64_t)dy * linear_stride;
+            const uint64_t bytes = (uint64_t)width * bb;
+            if (upload)
+               memcpy(dst + offset, src + row, bytes);
+            else
+               memcpy(dst + row, src + offset, bytes);
+         }
+         continue;
+      }
 
-            memcpy((uint8_t *)map + offset,
-                   layer_src + (uint64_t)dy * src_stride,
-                   (uint64_t)width * bb);
+      if (layout->volume) {
+         for (unsigned dy = 0; dy < height; dy++) {
+            const uint64_t row = linear_layer + (uint64_t)dy * linear_stride;
+            for (unsigned dx = 0; dx < width; dx++) {
+               const uint64_t offset =
+                  powervr_layout_element_offset(layout, level, elem_layer,
+                                                elem_z, x + dx, y + dy);
+               const uint64_t elem = row + (uint64_t)dx * bb;
+               if (upload)
+                  powervr_copy_elem(dst + offset, src + elem, bb);
+               else
+                  powervr_copy_elem(dst + elem, src + offset, bb);
+            }
          }
          continue;
       }
@@ -520,48 +523,36 @@ powervr_layout_copy_in(const struct powervr_layout *layout,
       const uint64_t base =
          lvl->offset + (uint64_t)elem_layer * layout->layer_stride;
       struct powervr_twiddle2d_ctx tc;
-
       powervr_twiddle2d_init(&tc, base, lvl->width, lvl->height);
 
-      if (scalar_only) {
-         if (!is_3d) {
-            for (unsigned dy = 0; dy < height; dy++) {
-               const uint32_t py = y + dy;
-               const uint64_t y_hi = tc.use_lut
-                  ? ((uint64_t)(py >> tc.common) << (2u * tc.common))
-                  : 0;
-               const uint64_t y_lo = tc.use_lut
-                  ? (uint64_t)powervr_morton_spread16(py & tc.mask)
-                  : 0;
-               const uint8_t *row = layer_src + (uint64_t)dy * src_stride;
-
-               for (unsigned dx = 0; dx < width; dx++) {
-                  const uint32_t px = x + dx;
-                  const uint64_t index = tc.use_lut
-                     ? (y_lo | ((uint64_t)powervr_morton_spread16(px & tc.mask) << 1) |
-                        y_hi | ((uint64_t)(px >> tc.common) << (2u * tc.common)))
-                     : powervr_twiddle2d_index(&tc, px, py);
-
-                  powervr_copy_elem((uint8_t *)map + tc.base + index * bb,
-                                    row + (uint64_t)dx * bb, bb);
-               }
-            }
-            continue;
-         }
-
+      if (!upload || util_format_is_compressed(layout->format)) {
          for (unsigned dy = 0; dy < height; dy++) {
+            const uint32_t py = y + dy;
+            const uint64_t y_part = tc.use_lut
+               ? ((uint64_t)powervr_morton_spread16(py & tc.mask) |
+                  ((uint64_t)(py >> tc.common) << (2u * tc.common)))
+               : 0;
+            const uint64_t row = linear_layer + (uint64_t)dy * linear_stride;
             for (unsigned dx = 0; dx < width; dx++) {
-               const uint64_t offset =
-                  powervr_layout_element_offset(layout, level, elem_layer,
-                                                elem_z, x + dx, y + dy);
-               const uint8_t *src_elem =
-                  layer_src + (uint64_t)dy * src_stride + (uint64_t)dx * bb;
-
-               powervr_copy_elem((uint8_t *)map + offset, src_elem, bb);
+               const uint32_t px = x + dx;
+               const uint64_t index = tc.use_lut
+                  ? (y_part | ((uint64_t)powervr_morton_spread16(px & tc.mask) << 1) |
+                     ((uint64_t)(px >> tc.common) << (2u * tc.common)))
+                  : powervr_twiddle2d_index(&tc, px, py);
+               const uint64_t offset = tc.base + index * bb;
+               const uint64_t elem = row + (uint64_t)dx * bb;
+               if (upload)
+                  powervr_copy_elem(dst + offset, src + elem, bb);
+               else
+                  powervr_copy_elem(dst + elem, src + offset, bb);
             }
          }
          continue;
       }
+
+      uint8_t *map = dst;
+      const uint8_t *layer_src = src + linear_layer;
+      const uint64_t src_stride = linear_stride;
 
       /* 2D twiddled: aligned 2x2 blocks are four consecutive Morton elements
        * in [s00, s01, s10, s11] order. Peel fringes until the origin and both
@@ -664,88 +655,23 @@ powervr_layout_copy_in(const struct powervr_layout *layout,
 }
 
 void
-powervr_layout_copy_out(const struct powervr_layout *layout,
-                        const void *map,
-                        unsigned level,
-                        unsigned layer,
-                        unsigned x,
-                        unsigned y,
-                        unsigned z,
-                        unsigned width,
-                        unsigned height,
-                        unsigned depth,
-                        void *dst,
-                        uint64_t dst_stride,
+powervr_layout_copy_in(const struct powervr_layout *layout, void *map,
+                       unsigned level, unsigned layer, unsigned x, unsigned y,
+                       unsigned z, unsigned width, unsigned height,
+                       unsigned depth, const void *src, uint64_t src_stride,
+                       uint64_t src_layer_stride)
+{
+   powervr_layout_copy(layout, map, src, level, layer, x, y, z, width, height,
+                        depth, src_stride, src_layer_stride, true);
+}
+
+void
+powervr_layout_copy_out(const struct powervr_layout *layout, const void *map,
+                        unsigned level, unsigned layer, unsigned x, unsigned y,
+                        unsigned z, unsigned width, unsigned height,
+                        unsigned depth, void *dst, uint64_t dst_stride,
                         uint64_t dst_layer_stride)
 {
-   uint8_t *dst_bytes = dst;
-   const unsigned bb = layout->block_bytes;
-
-   if (!width || !height || !depth)
-      return;
-
-   for (unsigned dz = 0; dz < depth; dz++) {
-      const unsigned elem_layer =
-         layout->array_size > 1 ? layer + dz : layer;
-      const unsigned elem_z = layout->array_size > 1 ? z : z + dz;
-      uint8_t *layer_dst = dst_bytes + (uint64_t)dz * dst_layer_stride;
-
-      if (!layout->twiddled) {
-         /* Linear source rows are contiguous. */
-         for (unsigned dy = 0; dy < height; dy++) {
-            const uint64_t offset =
-               powervr_layout_element_offset(layout, level, elem_layer, elem_z,
-                                             x, y + dy);
-
-            memcpy(layer_dst + (uint64_t)dy * dst_stride,
-                   (const uint8_t *)map + offset, (uint64_t)width * bb);
-         }
-         continue;
-      }
-
-      const unsigned lvl_index = layout->levels ? MIN2(level, layout->levels - 1)
-                                                : 0;
-      const struct powervr_mip_level *lvl = &layout->level[lvl_index];
-
-      if (!layout->volume) {
-         const uint64_t base =
-            lvl->offset + (uint64_t)elem_layer * layout->layer_stride;
-         struct powervr_twiddle2d_ctx tc;
-
-         powervr_twiddle2d_init(&tc, base, lvl->width, lvl->height);
-         for (unsigned dy = 0; dy < height; dy++) {
-            const uint32_t py = y + dy;
-            const uint64_t y_part = tc.use_lut
-               ? ((uint64_t)powervr_morton_spread16(py & tc.mask) |
-                  ((uint64_t)(py >> tc.common) << (2u * tc.common)))
-               : 0;
-            uint8_t *row = layer_dst + (uint64_t)dy * dst_stride;
-
-            for (unsigned dx = 0; dx < width; dx++) {
-               const uint32_t px = x + dx;
-               const uint64_t index = tc.use_lut
-                  ? (y_part | ((uint64_t)powervr_morton_spread16(px & tc.mask) << 1) |
-                     ((uint64_t)(px >> tc.common) << (2u * tc.common)))
-                  : powervr_twiddle2d_index(&tc, px, py);
-
-               powervr_copy_elem(row + (uint64_t)dx * bb,
-                                 (const uint8_t *)map + tc.base + index * bb,
-                                 bb);
-            }
-         }
-         continue;
-      }
-
-      for (unsigned dy = 0; dy < height; dy++) {
-         for (unsigned dx = 0; dx < width; dx++) {
-            const uint64_t offset =
-               powervr_layout_element_offset(layout, level, elem_layer, elem_z,
-                                             x + dx, y + dy);
-            uint8_t *dst_elem =
-               layer_dst + (uint64_t)dy * dst_stride + (uint64_t)dx * bb;
-
-            powervr_copy_elem(dst_elem, (const uint8_t *)map + offset, bb);
-         }
-      }
-   }
+   powervr_layout_copy(layout, dst, map, level, layer, x, y, z, width, height,
+                        depth, dst_stride, dst_layer_stride, false);
 }

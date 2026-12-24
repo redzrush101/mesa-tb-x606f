@@ -2836,9 +2836,8 @@ twiddle_reference_copy_in(const struct powervr_layout *layout,
    }
 }
 
-/* One fast-path case: fill the source with a position-dependent pattern,
- * copy through the optimized path and compare every byte against the scalar
- * oracle while untouched destination bytes keep their canary.
+/* Compare upload and readback with the scalar oracle, checking canaries
+ * in untouched texture storage and in the linear row/layer padding.
  */
 static const char *twiddle_case;
 
@@ -2859,15 +2858,24 @@ check_twiddle_upload(const struct powervr_layout *layout,
    const uint64_t src_size =
       (depth - 1) * src_layer_stride + (height - 1) * src_stride + width * bb;
    uint8_t *src = malloc(MAX2(src_size, 1));
+   uint8_t *back = malloc(MAX2(src_size, 1));
    uint8_t *dst = malloc(MAX2(layout->total_size, 1));
    uint8_t *ref = malloc(MAX2(layout->total_size, 1));
 
-   CHECK(src && dst && ref);
-   if (!src || !dst || !ref)
+   CHECK(src && back && dst && ref);
+   if (!src || !back || !dst || !ref)
       goto out;
 
    for (uint64_t i = 0; i < src_size; i++)
       src[i] = (uint8_t)(i * 37 + 11);
+
+   memcpy(back, src, src_size);
+   for (unsigned dz = 0; dz < depth; dz++) {
+      for (unsigned dy = 0; dy < height; dy++) {
+         const uint64_t row = dz * src_layer_stride + dy * src_stride;
+         memset(back + row, 0x3c, (uint64_t)width * bb);
+      }
+   }
 
    memset(dst, 0xa5, layout->total_size);
    memset(ref, 0xa5, layout->total_size);
@@ -2884,8 +2892,14 @@ check_twiddle_upload(const struct powervr_layout *layout,
 
    CHECK(memcmp(dst, ref, layout->total_size) == 0);
 
+   powervr_layout_copy_out(layout, ref, level, layer, x, y, z,
+                           width, height, depth, back, src_stride,
+                           src_layer_stride);
+   CHECK(memcmp(back, src, src_size) == 0);
+
 out:
    free(src);
+   free(back);
    free(dst);
    free(ref);
 }
