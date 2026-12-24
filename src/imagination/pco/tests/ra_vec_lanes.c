@@ -144,6 +144,17 @@ test_spill_operands(pco_ctx *ctx)
    pco_instr *add = pco_fadd(&b, sum, pco_ref_neg(x), y);
    pco_instr *mul =
       pco_fmul(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), sum, v);
+   pco_ref addr = pco_ref_new_ssa(func, 32, 2);
+   pco_ref addr_comps[] = {
+      pco_ref_hwreg(3, PCO_REG_CLASS_SHARED),
+      pco_ref_hwreg(4, PCO_REG_CLASS_SHARED),
+   };
+   pco_vec(&b, addr, ARRAY_SIZE(addr_comps), addr_comps);
+   pco_ld(&b,
+          pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT),
+          pco_ref_drc(PCO_DRC_0),
+          pco_ref_imm8(1),
+          addr);
    pco_index(shader, false);
 
    const uint64_t debug = pco_debug;
@@ -158,6 +169,21 @@ test_spill_operands(pco_ctx *ctx)
    /* The base, address and data registers stay reserved. */
    for (unsigned i = 0; i < 2; ++i)
       CHECK(add->src[i].val >= 5 && mul->src[i].val >= 5);
+
+   /* Only allocated registers move past them, and all of them are counted. */
+   unsigned addr_srcs = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_MBYP &&
+          pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_SHARED) {
+         CHECK(instr->src[0].val == 3 + addr_srcs);
+         ++addr_srcs;
+      }
+      pco_foreach_instr_dest (pdest, instr) {
+         if (pco_ref_is_temp(*pdest))
+            CHECK(pdest->val + pco_ref_get_chans(*pdest) <= func->temps);
+      }
+   }
+   CHECK(addr_srcs == 2);
 
    ralloc_free(shader);
 }
