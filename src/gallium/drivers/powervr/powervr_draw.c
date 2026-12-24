@@ -1907,7 +1907,10 @@ powervr_record_draw(struct powervr_batch *batch,
    struct powervr_ppp_stream_out so = { 0 };
    if (capture && !powervr_xfb_prepare_draw(batch, &plan, &xfb_init, &so))
       goto fail;
-   so.ta_output = !empty;
+   /* Stream-out reads the vertex the TA processed, so keep it enabled for an
+    * empty rectangle too: the empty scissor rejects all fragments.
+    */
+   so.ta_output = true;
 
    if (!(p.valid & PVR_DRAW_PPP)) {
       uint32_t bias_index = UINT32_MAX;

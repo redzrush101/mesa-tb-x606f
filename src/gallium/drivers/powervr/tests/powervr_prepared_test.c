@@ -787,7 +787,7 @@ test_xfb_packets(struct powervr_context *ctx, struct powervr_batch *batch,
 
       const uint32_t *ppp = ppp_record(vdm + 5, &count);
       CHECK(count > 3);
-      code = stream_out_program(ppp + count - 3, false, i == 0, &data);
+      code = stream_out_program(ppp + count - 3, false, true, &data);
       CHECK(pdsc_op_decode(code[0]) == PDSC_OP_LIMM);
       CHECK(pdsc_op_decode(code[3]) == PDSC_OP_STM);
       CHECK(pdsc_op_decode(code[5]) == PDSC_OP_HALT);
