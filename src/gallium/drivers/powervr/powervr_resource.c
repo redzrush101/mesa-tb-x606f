@@ -145,6 +145,42 @@ powervr_resource_layout(struct pipe_screen *pscreen,
    return true;
 }
 
+static struct powervr_resource *
+powervr_resource_alloc(struct pipe_screen *pscreen,
+                        const struct pipe_resource *templ)
+{
+   struct powervr_resource *res = CALLOC_STRUCT(powervr_resource);
+   if (!res)
+      return NULL;
+
+   res->base = *templ;
+   res->base.screen = pscreen;
+   pipe_reference_init(&res->base.reference, 1);
+   return res;
+}
+
+static bool
+powervr_resource_map_bo(struct powervr_resource *res, struct pvr_drm_heap *heap,
+                         uint32_t page_size)
+{
+   /* Reserve only the resource and its intra-page offset. Take the returned
+    * VA from vma_map, which already accounts for the physical offset.
+    */
+   const uint64_t size = ALIGN_POT((res->cpu_offset & (page_size - 1)) +
+                                   res->size, page_size);
+   if (pvr_drm_vma_alloc(heap, size, page_size, &res->vma))
+      return false;
+
+   if (pvr_drm_vma_map(res->vma, res->bo, res->cpu_offset, res->size,
+                        &res->dev_addr)) {
+      pvr_drm_vma_free(res->vma);
+      res->vma = NULL;
+      return false;
+   }
+
+   return true;
+}
+
 static void
 powervr_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
 {
@@ -254,22 +290,17 @@ powervr_resource_create(struct pipe_screen *pscreen,
 {
    struct powervr_screen *screen = powervr_screen(pscreen);
    struct pvr_drm_heap *heap;
-   struct powervr_resource *res;
-   uint64_t size, vma_size;
+   struct powervr_resource *res = powervr_resource_alloc(pscreen, templat);
+   uint64_t size;
    uint32_t page_size;
    int ret;
 
-   res = CALLOC_STRUCT(powervr_resource);
    if (!res)
       return NULL;
-
-   res->base = *templat;
-   res->base.screen = pscreen;
-   pipe_reference_init(&res->base.reference, 1);
    res->modifier = DRM_FORMAT_MOD_LINEAR;
 
    if (!powervr_resource_layout(pscreen, templat, res, &size))
-      goto err_free;
+      goto fail;
 
    heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
    page_size = pvr_drm_heap_page_size(heap);
@@ -282,21 +313,16 @@ powervr_resource_create(struct pipe_screen *pscreen,
       scanout_templat.screen = pscreen;
       res->scanout = renderonly_scanout_for_resource(&scanout_templat,
                                                      screen->ro, &handle);
-      if (!res->scanout)
-         goto err_free;
-
-      if (handle.type != WINSYS_HANDLE_TYPE_FD)
-         goto err_scanout;
+      if (!res->scanout || handle.type != WINSYS_HANDLE_TYPE_FD)
+         goto fail;
 
       fd = handle.handle;
       ret = pvr_drm_bo_import(screen->drm, fd, &res->bo);
       close(fd);
-      if (ret)
-         goto err_scanout;
-
-      if (!powervr_resource_adopt_linear_handle(res, &handle, page_size,
+      if (ret ||
+          !powervr_resource_adopt_linear_handle(res, &handle, page_size,
                                                 pvr_drm_bo_size(res->bo)))
-         goto err_bo;
+         goto fail;
 
       /* Imported for rendering only: the display owns the buffer. */
       pvr_drm_bo_mark_shared(res->bo);
@@ -306,42 +332,17 @@ powervr_resource_create(struct pipe_screen *pscreen,
                               DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
                               &res->bo);
       if (ret)
-         goto err_free;
+         goto fail;
    }
 
    res->size = size;
-
-   /* Reserve only the span the VMA actually maps: intra-page physical offset
-    * plus the resource, not the full physical offset.
-    */
-   vma_size = ALIGN_POT((res->cpu_offset & (page_size - 1)) + res->size,
-                       page_size);
-
-   ret = pvr_drm_vma_alloc(heap, vma_size, page_size, &res->vma);
-   if (ret)
-      goto err_bo;
-
-   ret = pvr_drm_vma_map(res->vma, res->bo, res->cpu_offset, res->size,
-                         &res->dev_addr);
-   if (ret)
-      goto err_vma;
+   if (!powervr_resource_map_bo(res, heap, page_size))
+      goto fail;
 
    return &res->base;
 
-err_vma:
-   pvr_drm_vma_free(res->vma);
-   res->vma = NULL;
-
-err_bo:
-   pvr_drm_bo_unref(res->bo);
-   res->bo = NULL;
-
-err_scanout:
-   if (res->scanout)
-      renderonly_scanout_destroy(res->scanout, screen->ro);
-
-err_free:
-   FREE(res);
+fail:
+   powervr_resource_destroy(pscreen, &res->base);
    return NULL;
 }
 
@@ -374,12 +375,6 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
                              UNUSED unsigned usage)
 {
    struct powervr_screen *screen = powervr_screen(pscreen);
-   struct pvr_drm_heap *heap;
-   struct powervr_resource *res;
-   uint32_t page_size;
-   uint64_t vma_size;
-   int ret;
-
    if (handle->type != WINSYS_HANDLE_TYPE_FD)
       return NULL;
 
@@ -393,42 +388,22 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
                                      templat->bind))
       return NULL;
 
-   res = CALLOC_STRUCT(powervr_resource);
+   struct powervr_resource *res = powervr_resource_alloc(pscreen, templat);
    if (!res)
       return NULL;
 
-   res->base = *templat;
-   res->base.screen = pscreen;
-   pipe_reference_init(&res->base.reference, 1);
+   if (pvr_drm_bo_import(screen->drm, handle->handle, &res->bo))
+      goto fail;
 
-   ret = pvr_drm_bo_import(screen->drm, handle->handle, &res->bo);
-   if (ret)
-      goto err_free;
-
-   heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
-   page_size = pvr_drm_heap_page_size(heap);
-
+   struct pvr_drm_heap *heap = pvr_drm_heap(screen->drm, DRM_PVR_HEAP_GENERAL);
+   const uint32_t page_size = pvr_drm_heap_page_size(heap);
    if (!powervr_resource_adopt_linear_handle(res, handle, page_size,
                                              pvr_drm_bo_size(res->bo)))
-      goto err_bo;
+      goto fail;
 
    pvr_drm_bo_mark_shared(res->bo);
-
-   vma_size = ALIGN_POT((res->cpu_offset & (page_size - 1)) + res->size,
-                       page_size);
-
-   ret = pvr_drm_vma_alloc(heap, vma_size, page_size, &res->vma);
-   if (ret)
-      goto err_bo;
-
-   /* The kernel places the physical page offset itself and only adds the
-    * intra-page offset, so capture the returned address instead of adding
-    * the full physical offset a second time.
-    */
-   ret = pvr_drm_vma_map(res->vma, res->bo, res->cpu_offset, res->size,
-                         &res->dev_addr);
-   if (ret)
-      goto err_vma;
+   if (!powervr_resource_map_bo(res, heap, page_size))
+      goto fail;
 
    if (screen->ro) {
       /* Give renderonly a handle in the display fd. Importing a
@@ -440,16 +415,8 @@ powervr_resource_from_handle(struct pipe_screen *pscreen,
 
    return &res->base;
 
-err_vma:
-   pvr_drm_vma_free(res->vma);
-   res->vma = NULL;
-
-err_bo:
-   pvr_drm_bo_unref(res->bo);
-   res->bo = NULL;
-
-err_free:
-   FREE(res);
+fail:
+   powervr_resource_destroy(pscreen, &res->base);
    return NULL;
 }
 
