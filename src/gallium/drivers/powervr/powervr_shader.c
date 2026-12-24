@@ -259,12 +259,9 @@ powervr_variant_key_init(struct powervr_context *ctx,
     * outputs and blend state are indexed by Gallium slot.
     */
    const unsigned nr_rt = ctx->fb ? MIN2(ctx->fb->nr_atts, PIPE_MAX_COLOR_BUFS) : 0;
-   for (unsigned i = 0; i < nr_rt; i++) {
-      if (!ctx->fb->att[i].present)
-         continue;
-      key->fs_output_format[i] =
-         powervr_fs_output_format(ctx->fb->att[i].format);
-   }
+   const uint32_t color_mask = ctx->fb ? ctx->fb->color_mask : 0;
+   u_foreach_bit(i, color_mask)
+      key->fs_output_format[i] = ctx->fb->color[i].format;
 
    if (ctx->blend) {
       const struct pipe_blend_state *blend = &ctx->blend->base;

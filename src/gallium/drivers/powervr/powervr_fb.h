@@ -77,7 +77,6 @@ struct powervr_attachment {
 
    bool is_x8;
    bool twiddled;
-   bool present;
 };
 
 /* Retired framebuffer states kept for exact rebinds (A/B/A and multipass

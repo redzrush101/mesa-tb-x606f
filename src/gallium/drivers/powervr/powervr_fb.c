@@ -552,7 +552,6 @@ powervr_fb_add_color_slot(struct powervr_framebuffer_state *fb, unsigned i)
    fb->color_dwords += dwords;
    /* Keep the clear generator's minimum of one output dword per slot. */
    fb->clear_dwords += fb->color[i].dwords;
-   fb->att[i].present = true;
    fb->color_mask |= BITFIELD_BIT(i);
    fb->nr_present++;
 }

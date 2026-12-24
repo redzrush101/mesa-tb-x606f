@@ -561,11 +561,10 @@ struct powervr_batch *powervr_batch_create(struct powervr_context *ctx)
     * for a clear-only batch and before a CPU map can race recording.
     */
    const struct pipe_framebuffer_state *fb = &batch->fb->base;
-   for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
-      if (batch->fb->att[i].present &&
-          (!fb->cbufs[i].texture ||
-           !powervr_batch_add_bo(batch, powervr_resource(fb->cbufs[i].texture)->bo,
-                                 true)))
+   u_foreach_bit(i, batch->fb->color_mask) {
+      if (!fb->cbufs[i].texture ||
+          !powervr_batch_add_bo(batch, powervr_resource(fb->cbufs[i].texture)->bo,
+                                true))
          goto fail;
    }
    if (batch->fb->has_zs && fb->zsbuf.texture &&
@@ -775,7 +774,7 @@ bool powervr_batch_clear(struct powervr_batch *batch,
    if (batch->has_draws)
       return false;
 
-   assert(batch->fb->nr_present == 1 && batch->fb->att[slot].present);
+   assert(batch->fb->color_mask == BITFIELD_BIT(slot));
    const enum pipe_format format = batch->fb->att[slot].format;
    powervr_batch_cancel_discard(batch);
    batch->has_clear = true;

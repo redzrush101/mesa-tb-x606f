@@ -1448,9 +1448,8 @@ powervr_fs_writes_color(const struct powervr_variant *variant,
                         const struct powervr_framebuffer_state *fb,
                         bool blend_only)
 {
-   for (unsigned i = 0; i < fb->nr_atts; i++) {
-      if (fb->att[i].present && (variant->fs_rt_mask & BITFIELD_BIT(i)) &&
-          variant->fs_data.fs.blend_opts.rt[i].colormask &&
+   u_foreach_bit(i, fb->color_mask & variant->fs_rt_mask) {
+      if (variant->fs_data.fs.blend_opts.rt[i].colormask &&
           (!blend_only || variant->key.logicop_enable ||
            variant->key.blend_rt[i].blend_enable))
          return true;
@@ -1973,11 +1972,7 @@ powervr_record_draw(struct powervr_batch *batch,
    batch->has_draws = true;
    if (!empty) {
       powervr_batch_note_raster(batch, &rect);
-      unsigned present = 0;
-      for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
-         if (batch->fb->att[i].present)
-            present |= BITFIELD_BIT(i);
-      }
+      const uint32_t present = batch->fb->color_mask;
       batch->has_color_writes |= present != 0;
       powervr_batch_note_color(batch, variant->fs_rt_mask & present, 0);
    }
@@ -2017,8 +2012,8 @@ powervr_replay_bo_is_attachment(struct powervr_context *ctx,
    if (!bo)
       return false;
 
-   for (unsigned j = 0; j < ctx->fb->nr_atts; j++) {
-      if (ctx->fb->att[j].present && ctx->fb->base.cbufs[j].texture &&
+   u_foreach_bit(j, ctx->fb->color_mask) {
+      if (ctx->fb->base.cbufs[j].texture &&
           powervr_resource(ctx->fb->base.cbufs[j].texture)->bo == bo)
          return true;
    }
@@ -2045,12 +2040,9 @@ powervr_can_replay_wide_mrt(struct powervr_context *ctx,
    if (powervr_xfb_active(ctx) || powervr_xfb_query_active(ctx))
       return false;
 
-   for (unsigned i = 0; i < ctx->fb->nr_atts; i++) {
-      if (!ctx->fb->att[i].present)
-         continue;
-      for (unsigned j = 0; j < i; j++) {
-         if (ctx->fb->att[j].present &&
-             powervr_resource(ctx->fb->base.cbufs[i].texture)->bo ==
+   u_foreach_bit(i, ctx->fb->color_mask) {
+      u_foreach_bit(j, ctx->fb->color_mask & BITFIELD_MASK(i)) {
+         if (powervr_resource(ctx->fb->base.cbufs[i].texture)->bo ==
                 powervr_resource(ctx->fb->base.cbufs[j].texture)->bo)
             return false;
       }
@@ -2207,10 +2199,7 @@ powervr_replay_wide_mrt(struct powervr_context *ctx,
    /* The idle list may evict the original while the passes run. */
    powervr_framebuffer_state_ref(orig);
 
-   for (unsigned slot = 0; slot < orig->nr_atts; slot++) {
-      if (!orig->att[slot].present)
-         continue;
-
+   u_foreach_bit(slot, orig->color_mask) {
       struct pipe_framebuffer_state narrow = powervr_replay_fb(orig);
       narrow.nr_cbufs = slot + 1;
       /* Borrow the surface for the duration of the call: the framebuffer
@@ -2732,14 +2721,10 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
    const struct pipe_scissor_state rect = { x0, y0, x1, y1 };
    powervr_batch_note_raster(batch, &rect);
    if (has_color && color_mask) {
-      uint32_t present = 0, overwrite = 0;
+      const uint32_t stores = color_rt_mask & fb->color_mask;
+      uint32_t overwrite = 0;
 
-      for (unsigned i = 0; i < batch->fb->nr_atts; i++) {
-         if (!batch->fb->att[i].present)
-            continue;
-         present |= BITFIELD_BIT(i);
-         if (!(color_rt_mask & BITFIELD_BIT(i)))
-            continue;
+      u_foreach_bit(i, stores) {
          if (((color_mask >> (4 * i)) & 0xf) != 0xf)
             batch->has_blend = true;
          else if (first_full_mrt_clear)
@@ -2747,7 +2732,7 @@ powervr_emit_clear_draw(struct powervr_context *ctx,
       }
 
       batch->has_color_writes = true;
-      powervr_batch_note_color(batch, color_rt_mask & present, overwrite);
+      powervr_batch_note_color(batch, stores, overwrite);
    }
 
    return true;
@@ -2776,15 +2761,8 @@ powervr_clear(struct pipe_context *pctx,
    /* The background shader only writes PIXOUT0. A single attachment
     * occupies it even if its Gallium slot is not zero.
     */
-   unsigned clear_slot = PIPE_MAX_COLOR_BUFS;
-   if (has_color && ctx->fb->nr_present == 1) {
-      for (unsigned i = 0; i < ctx->fb->nr_atts; i++) {
-         if (ctx->fb->att[i].present) {
-            clear_slot = i;
-            break;
-         }
-      }
-   }
+   const unsigned clear_slot = has_color && ctx->fb->nr_present == 1
+      ? util_logbase2(ctx->fb->color_mask) : PIPE_MAX_COLOR_BUFS;
    const bool color_full = clear_slot < PIPE_MAX_COLOR_BUFS &&
       (rt_mask & BITFIELD_BIT(clear_slot)) &&
       ((color_clear_mask >> (4 * clear_slot)) & 0xf) == 0xf;
@@ -2799,9 +2777,7 @@ powervr_clear(struct pipe_context *pctx,
       struct pipe_framebuffer_state narrow = powervr_replay_fb(orig);
       powervr_framebuffer_state_ref(orig);
 
-      for (unsigned slot = 0; slot < orig->nr_atts; slot++) {
-         if (!(rt_mask & BITFIELD_BIT(slot)) || !orig->att[slot].present)
-            continue;
+      u_foreach_bit(slot, rt_mask & orig->color_mask) {
          narrow.nr_cbufs = 1;
          narrow.cbufs[0] = orig->base.cbufs[slot];
          powervr_framebuffer_state_set(pctx, &narrow);

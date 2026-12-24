@@ -456,7 +456,7 @@ test_pixel_merge(void)
    const struct powervr_framebuffer_state fb = {
       .nr_atts = 2,
       .nr_present = 1,
-      .att[0].present = true,
+      .color_mask = BITFIELD_BIT(0),
    };
    struct powervr_variant variant = { 0 };
    variant.key.blend_rt[1].blend_enable = true;
