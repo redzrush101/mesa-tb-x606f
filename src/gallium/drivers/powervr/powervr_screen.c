@@ -102,16 +102,6 @@ powervr_screen_get_fd(struct pipe_screen *pscreen)
    return powervr_screen(pscreen)->drm_fd;
 }
 
-static bool
-powervr_format_supported(enum pipe_format format)
-{
-   /* A color target must be representable by the PBE. This covers the
-    * ES 2.0 set plus the sRGB, R/RG, packed-float, 16/32-bit float and
-    * integer formats the hardware table knows.
-    */
-   return powervr_format_is_renderable(format);
-}
-
 bool
 powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
                             enum pipe_format format,
@@ -178,31 +168,18 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
    if (!pvr_format)
       return false;
 
-   if (bind & PIPE_BIND_SAMPLER_VIEW) {
-      if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW))
-         return false;
+   if ((bind & PIPE_BIND_SAMPLER_VIEW) &&
+       !(pvr_format->bind & PVR_BIND_SAMPLER_VIEW))
+      return false;
 
-      switch (target) {
-      case PIPE_TEXTURE_2D:
-      case PIPE_TEXTURE_2D_ARRAY:
-      case PIPE_TEXTURE_CUBE:
-      case PIPE_TEXTURE_CUBE_ARRAY:
-      case PIPE_TEXTURE_3D:
-         break;
-      default:
-         return false;
-      }
-   }
+   /* The TPU needs a writable encoding for storage images. GLES 3.1 does
+    * not require multisampled storage images.
+    */
+   if ((bind & PIPE_BIND_SHADER_IMAGE) &&
+       (!(pvr_format->bind & PVR_BIND_STORAGE_IMAGE) || sample_count > 1))
+      return false;
 
-   if (bind & PIPE_BIND_SHADER_IMAGE) {
-      /* Storage images are read and written through the TPU. Require a format
-       * the shared table marks as image-capable: that excludes depth/stencil
-       * and compressed formats, which have no writable image encoding.
-       * Multisampled storage images are not part of GLES 3.1.
-       */
-      if (!(pvr_format->bind & PVR_BIND_STORAGE_IMAGE) || sample_count > 1)
-         return false;
-
+   if (bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE)) {
       switch (target) {
       case PIPE_TEXTURE_2D:
       case PIPE_TEXTURE_2D_ARRAY:
@@ -224,7 +201,7 @@ powervr_is_format_supported(UNUSED struct pipe_screen *pscreen,
       if (bind & PIPE_BIND_DEPTH_STENCIL) {
          if (!(pvr_format->bind & PVR_BIND_DEPTH_STENCIL))
             return false;
-      } else if (!powervr_format_supported(format)) {
+      } else if (!powervr_format_is_renderable(format)) {
          return false;
       }
    }
@@ -242,7 +219,7 @@ powervr_query_dmabuf_modifiers(UNUSED struct pipe_screen *pscreen,
                               unsigned int *external_only,
                               int *count)
 {
-   if (!powervr_format_supported(format)) {
+   if (!powervr_format_is_renderable(format)) {
       *count = 0;
       return;
    }
@@ -267,7 +244,7 @@ powervr_is_dmabuf_modifier_supported(UNUSED struct pipe_screen *pscreen,
                                     bool *external_only)
 {
    if (modifier != DRM_FORMAT_MOD_LINEAR ||
-       !powervr_format_supported(format))
+       !powervr_format_is_renderable(format))
       return false;
 
    if (external_only)
