@@ -24,203 +24,68 @@
 #include "csbgen/rogue/pbestate.h"
 #include "csbgen/rogue/texstate.h"
 
-/* Native ASTC 2D LDR is exposed by the Gallium powervr driver only. Keeping
- * the entries here leaves the shared Rogue table (and with it the Vulkan pvr
- * driver's advertised format list) untouched. The TEXFORMAT codes are the
- * FORMAT_COMPRESSED values 0..13, one per 2D footprint.
+#define TEX_FORMAT(hw, binds)                              \
+   {                                                       \
+      .tex_format = ROGUE_TEXSTATE_FORMAT_##hw,             \
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,    \
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,  \
+      .bind = (binds),                                     \
+   }
+
+#define ASTC_FORMAT(pipe, hw)                                  \
+   [PIPE_FORMAT_ASTC_##pipe] =                                 \
+      TEX_FORMAT(COMPRESSED_ASTC_##hw, PVR_BIND_SAMPLER_VIEW),  \
+   [PIPE_FORMAT_ASTC_##pipe##_SRGB] =                          \
+      TEX_FORMAT(COMPRESSED_ASTC_##hw, PVR_BIND_SAMPLER_VIEW)
+
+#define X8_FORMAT                                                    \
+   TEX_FORMAT(U8U8U8U8, PVR_BIND_VERTEX_BUFFER | PVR_BIND_SAMPLER_VIEW | \
+                         PVR_BIND_RENDER_TARGET)
+
+/* Keep these additions local to Gallium so Vulkan's advertised formats do
+ * not change.
  */
-#define ASTC_FORMAT(tex_fmt)                                   \
-   {                                                           \
-      .tex_format = ROGUE_TEXSTATE_FORMAT_COMPRESSED_##tex_fmt, \
-      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,        \
-      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,      \
-      .bind = PVR_BIND_SAMPLER_VIEW,                            \
-   }
+static const struct pvr_format powervr_formats[] = {
+   ASTC_FORMAT(4x4, 4X4),
+   ASTC_FORMAT(5x4, 5X4),
+   ASTC_FORMAT(5x5, 5X5),
+   ASTC_FORMAT(6x5, 6X5),
+   ASTC_FORMAT(6x6, 6X6),
+   ASTC_FORMAT(8x5, 8X5),
+   ASTC_FORMAT(8x6, 8X6),
+   ASTC_FORMAT(8x8, 8X8),
+   ASTC_FORMAT(10x5, 10X5),
+   ASTC_FORMAT(10x6, 10X6),
+   ASTC_FORMAT(10x8, 10X8),
+   ASTC_FORMAT(10x10, 10X10),
+   ASTC_FORMAT(12x10, 12X10),
+   ASTC_FORMAT(12x12, 12X12),
 
-static const struct pvr_format powervr_astc_ldr_formats[] = {
-   [0] = ASTC_FORMAT(ASTC_4X4),
-   [1] = ASTC_FORMAT(ASTC_5X4),
-   [2] = ASTC_FORMAT(ASTC_5X5),
-   [3] = ASTC_FORMAT(ASTC_6X5),
-   [4] = ASTC_FORMAT(ASTC_6X6),
-   [5] = ASTC_FORMAT(ASTC_8X5),
-   [6] = ASTC_FORMAT(ASTC_8X6),
-   [7] = ASTC_FORMAT(ASTC_8X8),
-   [8] = ASTC_FORMAT(ASTC_10X5),
-   [9] = ASTC_FORMAT(ASTC_10X6),
-   [10] = ASTC_FORMAT(ASTC_10X8),
-   [11] = ASTC_FORMAT(ASTC_10X10),
-   [12] = ASTC_FORMAT(ASTC_12X10),
-   [13] = ASTC_FORMAT(ASTC_12X12),
-};
+   /* The format swizzle supplies alpha=1 for the unused X byte. */
+   [PIPE_FORMAT_B8G8R8X8_UNORM] = X8_FORMAT,
+   [PIPE_FORMAT_R8G8B8X8_UNORM] = X8_FORMAT,
+   [PIPE_FORMAT_X8R8G8B8_UNORM] = X8_FORMAT,
+   [PIPE_FORMAT_X8B8G8R8_UNORM] = X8_FORMAT,
+   [PIPE_FORMAT_A8R8G8B8_UNORM] =
+      TEX_FORMAT(U8U8U8U8, PVR_BIND_SAMPLER_VIEW | PVR_BIND_RENDER_TARGET),
 
-#undef ASTC_FORMAT
+   /* The desktop GL state tracker uses A8 for polygon stipple emulation. */
+   [PIPE_FORMAT_A8_UNORM] = TEX_FORMAT(U8, PVR_BIND_SAMPLER_VIEW),
 
-static const struct pvr_format *
-powervr_astc_ldr_format(enum pipe_format format)
-{
-   unsigned footprint;
-
-   switch (format) {
-   case PIPE_FORMAT_ASTC_4x4:
-   case PIPE_FORMAT_ASTC_4x4_SRGB:
-      footprint = 0;
-      break;
-   case PIPE_FORMAT_ASTC_5x4:
-   case PIPE_FORMAT_ASTC_5x4_SRGB:
-      footprint = 1;
-      break;
-   case PIPE_FORMAT_ASTC_5x5:
-   case PIPE_FORMAT_ASTC_5x5_SRGB:
-      footprint = 2;
-      break;
-   case PIPE_FORMAT_ASTC_6x5:
-   case PIPE_FORMAT_ASTC_6x5_SRGB:
-      footprint = 3;
-      break;
-   case PIPE_FORMAT_ASTC_6x6:
-   case PIPE_FORMAT_ASTC_6x6_SRGB:
-      footprint = 4;
-      break;
-   case PIPE_FORMAT_ASTC_8x5:
-   case PIPE_FORMAT_ASTC_8x5_SRGB:
-      footprint = 5;
-      break;
-   case PIPE_FORMAT_ASTC_8x6:
-   case PIPE_FORMAT_ASTC_8x6_SRGB:
-      footprint = 6;
-      break;
-   case PIPE_FORMAT_ASTC_8x8:
-   case PIPE_FORMAT_ASTC_8x8_SRGB:
-      footprint = 7;
-      break;
-   case PIPE_FORMAT_ASTC_10x5:
-   case PIPE_FORMAT_ASTC_10x5_SRGB:
-      footprint = 8;
-      break;
-   case PIPE_FORMAT_ASTC_10x6:
-   case PIPE_FORMAT_ASTC_10x6_SRGB:
-      footprint = 9;
-      break;
-   case PIPE_FORMAT_ASTC_10x8:
-   case PIPE_FORMAT_ASTC_10x8_SRGB:
-      footprint = 10;
-      break;
-   case PIPE_FORMAT_ASTC_10x10:
-   case PIPE_FORMAT_ASTC_10x10_SRGB:
-      footprint = 11;
-      break;
-   case PIPE_FORMAT_ASTC_12x10:
-   case PIPE_FORMAT_ASTC_12x10_SRGB:
-      footprint = 12;
-      break;
-   case PIPE_FORMAT_ASTC_12x12:
-   case PIPE_FORMAT_ASTC_12x12_SRGB:
-      footprint = 13;
-      break;
-   default:
-      return NULL;
-   }
-
-   return &powervr_astc_ldr_formats[footprint];
-}
-
-/* X8 RGBX/BGRX/XRGB/XBGR scanout formats. The shared Rogue table has no X8
- * entries because the Vulkan driver does not expose them, but wlroots and
- * phoc allocate DRM_FORMAT_XRGB8888 and expect it to be renderable,
- * sampleable and exportable. The TPU format only encodes component sizes;
- * the channel order comes from the view swizzle, and the format
- * description's alpha swizzle is ONE so the unused X byte never becomes
- * alpha. The PBE path maps these to the matching A8 format through
- * powervr_fs_output_format().
- */
-#define X8_FORMAT(tex_fmt)                                    \
-   {                                                          \
-      .tex_format = ROGUE_TEXSTATE_FORMAT_##tex_fmt,          \
-      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,      \
-      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,    \
-      .bind = PVR_BIND_VERTEX_BUFFER | PVR_BIND_SAMPLER_VIEW | \
-              PVR_BIND_RENDER_TARGET,                         \
-   }
-
-static const struct pvr_format powervr_x8_formats[] = {
-   [PIPE_FORMAT_B8G8R8X8_UNORM] = X8_FORMAT(U8U8U8U8),
-   [PIPE_FORMAT_R8G8B8X8_UNORM] = X8_FORMAT(U8U8U8U8),
-   [PIPE_FORMAT_X8R8G8B8_UNORM] = X8_FORMAT(U8U8U8U8),
-   [PIPE_FORMAT_X8B8G8R8_UNORM] = X8_FORMAT(U8U8U8U8),
+   /* Stencil-only aliases; image view packing checks the resource format. */
+   [PIPE_FORMAT_X24S8_UINT] = TEX_FORMAT(U8X24, PVR_BIND_SAMPLER_VIEW),
+   [PIPE_FORMAT_X32_S8X24_UINT] = TEX_FORMAT(X24G8X32, PVR_BIND_SAMPLER_VIEW),
 };
 
 #undef X8_FORMAT
-
-/* DRM_FORMAT_BGRA8888 maps to A8R8G8B8_UNORM in the DRI image table. The
- * shared Rogue table covers its byte-reversed sibling A8B8G8R8 but not this
- * one, so phoc's BGRA scanout buffers failed format enumeration before the
- * render allowlist was consulted. The TPU format only encodes component
- * sizes; the channel order comes from the format swizzle, and the PBE
- * derives its packing from the same uniform 8-bit layout.
- */
-static const struct pvr_format powervr_a8r8g8b8_unorm_format = {
-   .tex_format = ROGUE_TEXSTATE_FORMAT_U8U8U8U8,
-   .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-   .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-   .bind = PVR_BIND_SAMPLER_VIEW | PVR_BIND_RENDER_TARGET,
-};
-
-/* Sampling-only A8_UNORM for util_pstipple_create_stipple_texture(): the
- * desktop GL state tracker always creates a 32x32 A8 stipple texture when
- * polygon stipple is emulated, and st_update_polygon_stipple() passes a NULL
- * texture into create_sampler_view() when allocation fails (causing SIGSEGV
- * at NULL+0x4e in glxgears, glxheads, eglgears_x11, supertux2 and Xwayland).
- */
-static const struct pvr_format powervr_a8_unorm_format = {
-   .tex_format = ROGUE_TEXSTATE_FORMAT_U8,
-   .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-   .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-   .bind = PVR_BIND_SAMPLER_VIEW,
-};
-
-/* Stencil-aspect sampler views of a packed depth/stencil resource. These are
- * sampling-only aliases: ST asks for them when GL_DEPTH_STENCIL_TEXTURE_MODE
- * selects the stencil aspect, and the TPU needs the stencil-only format
- * instead of the combined one. The matching depth formats are validated in
- * powervr_pack_image_view().
- */
-static const struct pvr_format powervr_stencil_formats[] = {
-   [PIPE_FORMAT_X24S8_UINT] = {
-      .tex_format = ROGUE_TEXSTATE_FORMAT_U8X24,
-      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-      .bind = PVR_BIND_SAMPLER_VIEW,
-   },
-   [PIPE_FORMAT_X32_S8X24_UINT] = {
-      .tex_format = ROGUE_TEXSTATE_FORMAT_X24G8X32,
-      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,
-      .bind = PVR_BIND_SAMPLER_VIEW,
-   },
-};
+#undef ASTC_FORMAT
+#undef TEX_FORMAT
 
 const struct pvr_format *
 powervr_rogue_format(enum pipe_format format)
 {
-   const struct pvr_format *astc = powervr_astc_ldr_format(format);
-
-   if (astc)
-      return astc;
-
-   if (format < ARRAY_SIZE(powervr_x8_formats) &&
-       powervr_x8_formats[format].bind)
-      return &powervr_x8_formats[format];
-
-   if (format == PIPE_FORMAT_A8R8G8B8_UNORM)
-      return &powervr_a8r8g8b8_unorm_format;
-
-   if (format == PIPE_FORMAT_A8_UNORM)
-      return &powervr_a8_unorm_format;
-
-   if (format < ARRAY_SIZE(powervr_stencil_formats) &&
-       powervr_stencil_formats[format].bind)
-      return &powervr_stencil_formats[format];
+   if (format < ARRAY_SIZE(powervr_formats) && powervr_formats[format].bind)
+      return &powervr_formats[format];
 
    return pvr_rogue_format(format);
 }
