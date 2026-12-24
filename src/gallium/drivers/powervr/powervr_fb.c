@@ -139,7 +139,7 @@ powervr_dataset_bo_create(struct powervr_context *ctx,
 
 static void powervr_dataset_destroy(struct powervr_dataset *rt);
 
-struct powervr_dataset *
+static struct powervr_dataset *
 powervr_dataset_create(struct powervr_context *ctx,
                        uint32_t width,
                        uint32_t height,
@@ -157,7 +157,7 @@ powervr_dataset_create(struct powervr_context *ctx,
    struct pvr_rt_mtile_info mtile;
    struct pvr_rogue_rt_vheap_rtc_info vheap_rtc;
    struct pvr_drm_hwrt_desc hwrt_desc;
-   uint64_t local_bytes, rgn_size;
+   uint64_t local_bytes, rgn_size, tpc_stride, tpc_size;
    uint32_t local_pages;
    int ret;
 
@@ -165,13 +165,9 @@ powervr_dataset_create(struct powervr_context *ctx,
    if (!rt)
       return NULL;
 
-   rt->screen = screen;
-   rt->width = width;
-   rt->height = height;
-   rt->samples = MAX2(samples, 1);
-   rt->layers = MAX2(layers, 1);
-
-   pvr_rogue_rt_mtile_info_setup(dev_info, &mtile, width, height, rt->samples);
+   samples = MAX2(samples, 1);
+   layers = MAX2(layers, 1);
+   pvr_rogue_rt_mtile_info_setup(dev_info, &mtile, width, height, samples);
 
    /* The KMD reports the minimum local free list in bytes. Round the byte
     * count to 64 KiB before converting it to pages.
@@ -192,7 +188,7 @@ powervr_dataset_create(struct powervr_context *ctx,
       goto err;
 
    /* Vheap and RTC share one allocation. RTC is zero for one layer. */
-   pvr_rogue_rt_vheap_rtc_info_init(dev_info, rt->layers, &vheap_rtc);
+   pvr_rogue_rt_vheap_rtc_info_init(dev_info, layers, &vheap_rtc);
    if (!powervr_dataset_bo_create(ctx,
                                   vheap_rtc.vheap_size + vheap_rtc.rtc_size,
                                   vheap_rtc.alignment,
@@ -200,53 +196,25 @@ powervr_dataset_create(struct powervr_context *ctx,
                                   recover_budget))
       goto err;
 
-   rt->vheap_addr = rt->vheap.addr;
+   /* The TPC stride is zero for a single layer, but the size is not. */
+   pvr_rogue_rt_get_tail_ptr_stride_size(dev_info, &mtile, layers,
+                                         &tpc_stride, &tpc_size);
+   if (!powervr_dataset_bo_create(ctx, ALIGN_POT(tpc_size, 64), 64, &rt->tpc,
+                                  recover_budget))
+      goto err;
 
-   {
-      uint64_t tpc_stride;
-
-      pvr_rogue_rt_get_tail_ptr_stride_size(dev_info,
-                                            &mtile,
-                                            rt->layers,
-                                            &tpc_stride,
-                                            &rt->tpc_size);
-      rt->tpc_stride = tpc_stride;
-   }
-   {
-      /* tpc_stride is zero for a single layer; the tail pointer cache is
-       * sized by tpc_size, so allocate that many bytes.
-       */
-      uint64_t tpc_alloc = ALIGN_POT(rt->tpc_size, 64);
-
-      if (!powervr_dataset_bo_create(ctx, tpc_alloc, 64, &rt->tpc,
-                                     recover_budget))
-         goto err;
-
-      rt->tpc_addr = rt->tpc.addr;
-   }
-
-   rt->mlist_size =
-      pvr_rogue_rt_get_mlist_size((uint64_t)screen->global_fl_max_pages *
-                                     page_size,
+   const uint64_t mlist_size =
+      pvr_rogue_rt_get_mlist_size((uint64_t)screen->global_fl_max_pages * page_size,
                                   (uint64_t)local_pages * page_size);
-   if (!powervr_dataset_bo_create(ctx, 2 * rt->mlist_size, page_size,
+   if (!powervr_dataset_bo_create(ctx, 2 * mlist_size, page_size,
                                   &rt->mlist, recover_budget))
       goto err;
 
-   rt->mlist_addr[0] = rt->mlist.addr;
-   rt->mlist_addr[1] = PVR_DEV_ADDR_OFFSET(rt->mlist_addr[0], rt->mlist_size);
-
-   pvr_rogue_rt_get_region_headers_stride_size(dev_info,
-                                               &mtile,
-                                               rt->layers,
-                                               &rt->rgn_stride,
-                                               &rgn_size);
+   pvr_rogue_rt_get_region_headers_stride_size(dev_info, &mtile, layers,
+                                               &rt->rgn_stride, &rgn_size);
    if (!powervr_dataset_bo_create(ctx, 2 * rgn_size + page_size, page_size,
                                   &rt->rgn, recover_budget))
       goto err;
-
-   rt->rgn_addr[0] = rt->rgn.addr;
-   rt->rgn_addr[1] = PVR_DEV_ADDR_OFFSET(rt->rgn_addr[0], rgn_size);
 
    hwrt_desc = (struct pvr_drm_hwrt_desc){
       .local = rt->local_fl,
@@ -254,28 +222,28 @@ powervr_dataset_create(struct powervr_context *ctx,
 
       .width = width,
       .height = height,
-      .samples = rt->samples,
-      .layers = rt->layers,
+      .samples = samples,
+      .layers = layers,
 
       /* GE8320 has no ISP merge fields (no ERN42307). */
 
-      .tpc_stride = rt->tpc_stride,
-      .tpc_size = rt->tpc_size,
+      .tpc_stride = tpc_stride,
+      .tpc_size = tpc_size,
 
-      .vheap_table = rt->vheap_addr,
+      .vheap_table = rt->vheap.addr,
       .rtc = PVR_DEV_ADDR_INVALID,
-      .tpc = rt->tpc_addr,
+      .tpc = rt->tpc.addr,
 
       .rt_data = {
          [0] = {
-            .pm_mlist = rt->mlist_addr[0],
+            .pm_mlist = rt->mlist.addr,
             .macrotile_array = PVR_DEV_ADDR_INVALID,
-            .rgn_header = rt->rgn_addr[0],
+            .rgn_header = rt->rgn.addr,
          },
          [1] = {
-            .pm_mlist = rt->mlist_addr[1],
+            .pm_mlist = PVR_DEV_ADDR_OFFSET(rt->mlist.addr, mlist_size),
             .macrotile_array = PVR_DEV_ADDR_INVALID,
-            .rgn_header = rt->rgn_addr[1],
+            .rgn_header = PVR_DEV_ADDR_OFFSET(rt->rgn.addr, rgn_size),
          },
       },
 

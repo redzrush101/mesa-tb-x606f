@@ -24,13 +24,6 @@ struct powervr_screen;
  * images, so geometry can only be repurposed when no batch is using it.
  */
 struct powervr_dataset {
-   struct powervr_screen *screen;
-
-   uint32_t width;
-   uint32_t height;
-   uint32_t samples;
-   uint32_t layers;
-
    struct pvr_drm_fl *local_fl;
    struct pvr_drm_vma *local_fl_vma;
    struct pvr_drm_hwrt *hwrt;
@@ -40,15 +33,7 @@ struct powervr_dataset {
    struct powervr_local_bo vheap;
    struct powervr_local_bo rgn;
 
-   uint64_t mlist_size;
-   uint64_t tpc_size;
    uint64_t rgn_stride;
-   uint32_t tpc_stride;
-
-   pvr_dev_addr_t vheap_addr;
-   pvr_dev_addr_t tpc_addr;
-   pvr_dev_addr_t mlist_addr[2];
-   pvr_dev_addr_t rgn_addr[2];
 
    /* Two data slots; rotate only after an accepted submit with a final
     * fragment job.
@@ -119,14 +104,6 @@ struct powervr_framebuffer_state {
    struct powervr_attachment zs;
    bool has_zs;
 };
-
-struct powervr_dataset *
-powervr_dataset_create(struct powervr_context *ctx,
-                       uint32_t width,
-                       uint32_t height,
-                       uint32_t samples,
-                       uint32_t layers,
-                       bool *recover_budget);
 
 void powervr_framebuffer_state_set(struct pipe_context *pctx,
                                    const struct pipe_framebuffer_state *fb);
