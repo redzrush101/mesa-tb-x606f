@@ -379,6 +379,28 @@ test_pressure(pco_ctx *ctx, unsigned chains, const char *name)
    return compile_corpus(ctx, name, b.shader, &data);
 }
 
+static void
+test_weighted(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(), "weighted");
+   b.shader->info.internal = false;
+   pco_data data = { 0 };
+   data.common.preamble.count = data.common.shareds = 110;
+   data.fs.outputs[FRAG_RESULT_DATA0].count = 4;
+   nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
+   for (unsigned t = 0; t < 11; t++) {
+      nir_def *tap = sample_2d(&b, 10 * t);
+      float weight = (1 + MIN2(t, 10 - t)) * 0.013437f;
+      sum = nir_ffma(&b, tap, nir_imm_float(&b, weight), sum);
+   }
+   for (unsigned i = 0; i < 4; i++)
+      nir_frag_store_pco(&b, nir_channel(&b, sum, i), .base = i);
+   struct corpus_result r = compile_corpus(ctx, "weighted", b.shader, &data);
+   CHECK(!r.spills && r.temps <= 24);
+   CHECK(r.groups <= 80 && r.bytes <= 960);
+}
+
 int
 main(void)
 {
@@ -395,6 +417,7 @@ main(void)
    test_pressure(ctx, 6, "pressure 6 chains dword pair");
    test_pressure(ctx, 8, "pressure 8 chains");
    test_pressure(ctx, 63, "pressure 63 chains spilling");
+   test_weighted(ctx);
 
    printf("corpus totals: shaders=%u groups=%u temps=%u spills=%u\n",
           corpus_shaders, corpus_total.groups, corpus_total.temps,
